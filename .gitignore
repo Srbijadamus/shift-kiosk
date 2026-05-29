@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+*.log
+pending_queue.json
+backup/
+diagnostic_*.log
+server_config.ini
