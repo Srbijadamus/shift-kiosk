@@ -127,10 +127,10 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            first_on.agent_timestamp AS checkin_time,
            last_off.agent_timestamp AS checkout_time,
            CASE
-             WHEN last_on.agent_timestamp > ISNULL(last_off.agent_timestamp, '1900-01-01') THEN 'ACTIVE'
-             WHEN last_off.agent_timestamp IS NOT NULL THEN 'DONE'
-             WHEN sl.status='SICK_LEAVE' THEN 'SICK'
+             WHEN sl.status IN ('OFF','AUTO_LOGOUT') THEN 'DONE'
              WHEN sl.status='EMERGENCY' THEN 'EMERGENCY'
+             WHEN sl.status='SICK_LEAVE' THEN 'SICK'
+             WHEN sl.status='ON_SHIFT' THEN 'ACTIVE'
              ELSE 'NOT_CHECKED_IN'
            END AS attendance_status,
            DATEDIFF(MINUTE, first_on.agent_timestamp,
@@ -486,7 +486,7 @@ async def manual_logout(payload: ManualActionPayload):
     full_name, win_usr, tl = agent
     note = f"Manual logout by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
-                   VALUES (?,?,?,?,GETDATE(),?)""", win_usr or full_name, 'MANUAL', 'OFF', note, payload.agent_id)
+                   VALUES (?,?,?,?,DATEADD(hour,2,GETDATE()),?)""", win_usr or full_name, 'MANUAL', 'OFF', note, payload.agent_id)
     cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
                 payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
     conn.commit(); conn.close()
@@ -877,6 +877,7 @@ async function manualCheckin(agentId){
   if(!confirm('Check in this agent? Performed by: '+pb))return;
   const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
   if(!r.ok)alert('Error: '+await r.text());
+  else{setTimeout(refreshData,500);}
 }
 
 async function manualLogout(agentId){
@@ -884,6 +885,7 @@ async function manualLogout(agentId){
   if(!confirm('Log off this agent? Performed by: '+pb))return;
   const r=await fetch('/api/manual-logout',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
   if(!r.ok)alert('Error: '+await r.text());
+  else{setTimeout(refreshData,500);}
 }
 
 async function ackEmergency(statusLogId){
