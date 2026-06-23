@@ -1,8 +1,8 @@
-# main_kiosk.py — Shift Kiosk Client Application
-# Language: English / German | Version: 2.1.0
+﻿# main_kiosk.py — Shift Kiosk Client Application
+# Language: English / German | Version: 2.1.1
 # Phase 1: Fullscreen startup block
 # Phase 2: Floating widget after ON SHIFT
-# v2.1 — Added real-time clock to Phase 2 widget (left zone, 160px)
+# v2.1.1 — Added drag&drop and clock-click toggle buttons
 
 import configparser
 import ctypes
@@ -119,7 +119,7 @@ def http_health():
 def send_status(status, note=""):
     payload = {"agent_username": USERNAME, "agent_hostname": HOSTNAME,
                "status": status, "note": note,
-               "timestamp": datetime.now().isoformat(), "client_version": "2.1.0"}
+               "timestamp": datetime.now().isoformat(), "client_version": "2.1.1"}
     if http_health():
         ok, _ = http_post(payload)
         if ok:
@@ -204,9 +204,6 @@ def _start_auto_timer(callback):
     _auto_timer.start()
     log("Auto-logout timer started (9h)")
 
-# ===========================================================================
-# PHASE 1
-# ===========================================================================
 class Phase1Kiosk:
     def __init__(self, on_shift_callback):
         self.root = tk.Tk()
@@ -333,12 +330,13 @@ class Phase1Kiosk:
         log(f"Phase1 started: {USERNAME} @ {HOSTNAME}")
         self.root.mainloop()
 
-# ===========================================================================
-# PHASE 2 — Floating widget with clock (v2.1)
-# ===========================================================================
 class Phase2Widget:
     def __init__(self):
         self.root = tk.Tk()
+        self.buttons_visible = True
+        self._drag_x = 0
+        self._drag_y = 0
+        self._drag_moved = False
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -364,36 +362,61 @@ class Phase2Widget:
         tk.Frame(r, bg="#2196F3", height=3).pack(fill="x")
         main_frame = tk.Frame(r, bg="#1a1a2e")
         main_frame.pack(fill="both", expand=True, padx=4, pady=3)
-
-        # LEFT — Clock zone 160px
         clock_frame = tk.Frame(main_frame, bg="#1a1a2e", width=160)
         clock_frame.pack(side="left", fill="y", padx=(2,0))
         clock_frame.pack_propagate(False)
         self.clock_time_lbl = tk.Label(clock_frame, text="--:--:--",
-            font=("Segoe UI", 20, "bold"), bg="#1a1a2e", fg=TEXT_COLOR, anchor="center")
+            font=("Segoe UI", 20, "bold"), bg="#1a1a2e", fg=TEXT_COLOR, anchor="center", cursor="fleur")
         self.clock_time_lbl.pack(side="top", expand=True, fill="both", pady=(4,0))
         self.clock_date_lbl = tk.Label(clock_frame, text="",
-            font=("Segoe UI", 11), bg="#1a1a2e", fg=SUBTEXT_COLOR, anchor="center")
+            font=("Segoe UI", 11), bg="#1a1a2e", fg=SUBTEXT_COLOR, anchor="center", cursor="fleur")
         self.clock_date_lbl.pack(side="top", fill="x", pady=(0,4))
         self.update_clock()
-
-        # Separator
-        tk.Frame(main_frame, bg="#30363D", width=1).pack(side="left", fill="y", padx=4)
-
-        # RIGHT — Buttons
-        btn_frame = tk.Frame(main_frame, bg="#1a1a2e")
-        btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
+        for w in (self.clock_time_lbl, self.clock_date_lbl, clock_frame):
+            w.bind("<ButtonPress-1>",   self._drag_start)
+            w.bind("<B1-Motion>",       self._drag_motion)
+            w.bind("<ButtonRelease-1>", self._drag_release)
+        self.separator = tk.Frame(main_frame, bg="#30363D", width=1)
+        self.separator.pack(side="left", fill="y", padx=4)
+        self.btn_frame = tk.Frame(main_frame, bg="#1a1a2e")
+        self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
         for i, (label, color, status) in enumerate([
             ("SICK LEAVE\nKrankmeldung", BTN_SICK,  "SICK_LEAVE"),
             ("EMERGENCY\nNotfall",       BTN_EMERG, "EMERGENCY"),
             ("OFF\nAbgemeldet",          BTN_OFF,   "OFF"),
         ]):
-            tk.Button(btn_frame, text=label, font=("Segoe UI", 9, "bold"),
+            tk.Button(self.btn_frame, text=label, font=("Segoe UI", 9, "bold"),
                       bg=color, fg=TEXT_COLOR, activebackground=color, activeforeground=TEXT_COLOR,
                       relief="flat", bd=0, cursor="hand2", wraplength=110,
                       command=lambda s=status: self._on_button(s)
                       ).grid(row=0, column=i, padx=3, pady=2, sticky="nsew", ipady=4)
-            btn_frame.grid_columnconfigure(i, weight=1)
+            self.btn_frame.grid_columnconfigure(i, weight=1)
+
+    def _drag_start(self, event):
+        self._drag_x = event.x_root - self.root.winfo_x()
+        self._drag_y = event.y_root - self.root.winfo_y()
+        self._drag_moved = False
+
+    def _drag_motion(self, event):
+        self._drag_moved = True
+        x = event.x_root - self._drag_x
+        y = event.y_root - self._drag_y
+        self.root.geometry(f"+{x}+{y}")
+
+    def _drag_release(self, event):
+        if not self._drag_moved:
+            self._toggle_buttons()
+
+    def _toggle_buttons(self):
+        if self.buttons_visible:
+            self.btn_frame.pack_forget()
+            self.separator.pack_forget()
+            self.root.geometry("165x80")
+        else:
+            self.separator.pack(side="left", fill="y", padx=4)
+            self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
+            self.root.geometry("520x80")
+        self.buttons_visible = not self.buttons_visible
 
     def update_clock(self):
         try:
@@ -473,5 +496,5 @@ if __name__ == "__main__":
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "ShiftKioskMutex_v21")
     if ctypes.windll.kernel32.GetLastError() == 183:
         log("Already running"); sys.exit(0)
-    log(f"Kiosk v2.1 started: {USERNAME} @ {HOSTNAME}")
+    log(f"Kiosk v2.1.1 started: {USERNAME} @ {HOSTNAME}")
     Phase1Kiosk(on_shift_callback=start_phase2).run()

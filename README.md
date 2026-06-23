@@ -1,0 +1,167 @@
+# ShiftKiosk
+
+ShiftKiosk is a two-part workforce attendance system for the **Infosys E.ON** GSD/WIC team. A fullscreen **kiosk client** (`main_kiosk.py`) runs on each agent's Windows workstation and sends shift-status events (On Shift, Sick Leave, Emergency, Off) to a central **FastAPI server** (`server.py`). The server stores events in SQL Server, broadcasts live updates over WebSocket, and serves a web dashboard at `/dashboard` that supervisors use to monitor real-time attendance, run manual check-ins/logouts, and export reports.
+
+---
+
+## Tech Stack
+
+| Component | Technology | Version |
+|-----------|-----------|---------|
+| Server framework | FastAPI | 0.115.x (latest) |
+| ASGI runner | Uvicorn | 0.30.x |
+| Database driver | pyodbc | 5.x |
+| Database | SQL Server Express | 2022, `localhost\SQLEXPRESS` |
+| Excel read | openpyxl | 3.1.x |
+| HTTP client (notifications) | httpx | optional |
+| Kiosk GUI | Python tkinter | stdlib |
+| Kiosk HTTP | requests | 2.x |
+| Python | CPython | 3.12 |
+
+Exact package versions are not pinned in a `requirements.txt`. Install with:
+```
+pip install fastapi uvicorn pyodbc openpyxl httpx requests
+```
+
+---
+
+## Installation and Running
+
+### 1. SQL Server
+
+Connect to `localhost\SQLEXPRESS` and create the database and required objects. The server expects:
+- Database: `ShiftKioskDB` (configurable in `server_config.ini`)
+- Tables: `agents`, `status_log`, `manual_actions`
+- Views: `vw_current_status`, `vw_shift_summary`
+- Windows Authentication (Trusted Connection)
+
+The schema SQL is not included in this repository — contact the project owner.
+
+### 2. Server
+
+```powershell
+cd C:\ShiftKiosk\server
+python server.py
+```
+
+Server starts on `0.0.0.0:8000` by default (configurable). Dashboard available at:
+- Local: http://localhost:8000/dashboard
+- Tunnel: https://ssr7tm2l-8000.euw.devtunnels.ms/dashboard
+
+### 3. Kiosk Client
+
+```powershell
+cd C:\ShiftKiosk\kiosk
+python main_kiosk.py
+```
+
+The kiosk runs on the agent's workstation. It reads `config.ini` to find the server URL.
+
+### 4. Deploy
+
+The `deploy/` folder contains a PowerShell deployment script for pushing the kiosk to workstations:
+
+```powershell
+Set-ExecutionPolicy -Scope Process Bypass
+.\deploy\Deploy-Application.ps1
+```
+
+---
+
+## Configuration
+
+### Server (`server/server_config.ini`)
+
+| Key | Default | Description |
+|-----|---------|-------------|
+| `[Server] host` | `0.0.0.0` | Bind address |
+| `[Server] port` | `8000` | Bind port |
+| `[Server] api_key` | — | Bearer key for all authenticated endpoints |
+| `[Database] server` | `localhost\SQLEXPRESS` | SQL Server instance |
+| `[Database] database` | `ShiftKioskDB` | Database name |
+| `[Database] driver` | `ODBC Driver 17 for SQL Server` | ODBC driver name |
+| `[Notifications] teams_enabled` | `False` | Send Teams adaptive cards |
+| `[Notifications] teams_webhook_url` | — | Power Automate webhook URL |
+| `[Notifications] email_enabled` | `False` | Send email notifications |
+| `[Notifications] notify_sick_leave` | `True` | Notify on sick leave events |
+| `[Notifications] notify_on_shift` | `False` | Notify on on-shift events |
+| `[Email] smtp_server` | `smtp.office365.com` | SMTP host |
+| `[Email] smtp_port` | `587` | SMTP port |
+| `[Email] sender_email` | — | Sender address |
+| `[Email] sender_password` | — | App password |
+| `[Email] recipient_email` | — | Notification recipient |
+
+### Kiosk (`kiosk/config.ini`)
+
+| Key | Description |
+|-----|-------------|
+| `[Company] name` | Company name shown in the kiosk header |
+| `[Server] url` | Base URL of the FastAPI server (tunnel or LAN) |
+| `[Server] api_key` | Must match `server_config.ini` api_key |
+| `[Security] supervisor_exit_shortcut` | Key combo to exit kiosk (default: Ctrl+Shift+Alt+A) |
+
+---
+
+## Pages / Views
+
+### `/dashboard` — Live Dashboard
+
+The main supervisor view. Contains four tabs:
+
+#### Live / Anwesenheit (Live Attendance)
+Real-time attendance table for all active agents, updated via WebSocket with a 60-second polling fallback. Shows each agent's check-in time, time on shift, check-out time, current status, and notes. Supports:
+- **TL Filter** — filter by team leader
+- **Status filter** — filter by attendance status
+- **Agent / Agent filter** — real-time name search (new)
+- **Manual check-in** — supervisor button to check in an agent who forgot
+- **Manual log-off** — supervisor button to log off an active or sick agent
+- **Emergency acknowledge** — acknowledge and log off an emergency alert
+
+#### Schicht / Uebersicht (Shift Summary)
+Historical daily summary per agent: start time, end time, total duration, auto-logout flag. Filterable by date.
+
+#### Import / Admin
+Upload a WIC Shift Plan Excel file (`.xlsx`) to bulk-import or update agent records. Supported columns: `Emp ID`, `Employee Name`, `Team Leader`, `WIC Location`, `Engagement`, `Windows Username`. Also shows the full agent list with TL filter and inactive toggle.
+
+#### Audit / Protokoll (Audit Log)
+Read-only log of all manual actions (supervisor check-ins, logouts, emergency acknowledgements) with timestamp, agent name, action type, and who performed it.
+
+---
+
+## Status Types
+
+| Internal Value | Attendance Status | Display Label | Meaning |
+|----------------|------------------|---------------|---------|
+| `ON_SHIFT` | `ACTIVE` | Active / Aktiv | Agent checked in and working |
+| `SICK_LEAVE` | `SICK` | Sick Leave / Krankmeldung | Agent reported sick |
+| `OFF` | `DONE` | Off / Abwesend | Agent checked out normally |
+| `AUTO_LOGOUT` | `DONE` | Off / Abwesend | Session auto-ended after 9h |
+| `EMERGENCY` | `EMERGENCY` | Emergency / Notfall | Agent pressed emergency button |
+| *(none today)* | `NOT_CHECKED_IN` | Not Checked In / Nicht eingecheckt | No event received today |
+
+---
+
+## Filter Options (Live Attendance Tab)
+
+| Filter | How it works |
+|--------|-------------|
+| **TL Filter / TL Filter** | Exact match on `team_leader` field; populated from DB |
+| **Status** | Exact match on `attendance_status` (ACTIVE, SICK, DONE, EMERGENCY, NOT_CHECKED_IN, AUTO_LOGOUT) |
+| **Agent / Agent** | Case-insensitive substring match on `full_name`; real-time as you type |
+| Counter tiles | Click any counter tile to quick-set the status filter |
+
+All three filters stack (AND logic). Clear the field to remove a filter.
+
+---
+
+## Theme
+
+The dashboard supports **dark mode** (default) and **light mode**. Click the **☀️ Hell / 🌙 Dunkel** button in the top navigation bar to toggle. The choice is saved in `localStorage` under the key `kiosk_theme`.
+
+---
+
+## Security
+
+The dashboard obtains a short-lived session token on page load from `GET /api/session`. All subsequent API calls use this token — the master API key is never sent to the browser. Tokens are HMAC-SHA256-signed with the master key and expire after 8 hours. Kiosk clients continue to authenticate with the master key via the `X-API-Key` header.
+
+The server is intended for internal network / dev-tunnel use. Do not expose it publicly without adding a login layer in front of `/api/session`.

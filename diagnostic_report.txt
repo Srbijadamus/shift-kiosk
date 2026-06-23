@@ -1,0 +1,361 @@
+**********************
+PowerShell transcript start
+Start time: 20260617131351
+Username: U-DOM1\S69307
+RunAs User: U-DOM1\S69307
+Configuration Name: 
+Machine: CPCS69307-SSJE1 (Microsoft Windows NT 10.0.26100.0)
+Host Application: C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.2.0_x64__8wekyb3d8bbwe\pwsh.dll
+Process ID: 6136
+PSVersion: 7.6.2
+PSEdition: Core
+GitCommitId: 7.6.2
+OS: Microsoft Windows 10.0.26100
+Platform: Win32NT
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1, 6.0, 7.0
+PSRemotingProtocolVersion: 2.4
+SerializationVersion: 1.1.0.1
+WSManStackVersion: 3.0
+**********************
+PS C:\Windows\System32> function Section($t) {
+  Write-Host ""
+  Write-Host ("=" * 72) -ForegroundColor Cyan
+  Write-Host "  $t" -ForegroundColor Cyan
+  Write-Host ("=" * 72) -ForegroundColor Cyan
+}
+PS C:\Windows\System32> function OK($m)    { Write-Host "  [OK]   $m"    -ForegroundColor Green }
+PS C:\Windows\System32> function WARN($m)  { Write-Host "  [WARN] $m"    -ForegroundColor Yellow }
+PS C:\Windows\System32> function FAIL($m)  { Write-Host "  [FAIL] $m"    -ForegroundColor Red }
+PS C:\Windows\System32> function INFO($m)  { Write-Host "  $m" }
+PS C:\Windows\System32> Write-Host ""
+
+PS C:\Windows\System32> Write-Host "ShiftKiosk diagnostic  —  $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')" -ForegroundColor White
+ShiftKiosk diagnostic  —  2026-06-17 13:13:51
+PS C:\Windows\System32> Write-Host "Host: $env:COMPUTERNAME   User: $env:USERNAME"
+Host: CPCS69307-SSJE1   User: S69307
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "1. FILES (postoje li i koliko su veliki)"
+
+========================================================================
+  1. FILES (postoje li i koliko su veliki)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> $files = @(
+  @{p=$ServerPy;  n="server.py (backend + embedded dashboard HTML)"},
+  @{p=$ConfigIni; n="server_config.ini"},
+  @{p=$ServerLog; n="server.log"},
+  @{p=$KioskPy;   n="kiosk/main_kiosk.py (kiosk client)"}
+)
+PS C:\Windows\System32> foreach ($f in $files) {
+  if (Test-Path $f.p) {
+    $fi = Get-Item $f.p
+    OK ("{0,-55} {1,8:N0} bytes  modified {2}" -f $f.n, $fi.Length, $fi.LastWriteTime.ToString("yyyy-MM-dd HH:mm"))
+  } else {
+    FAIL "$($f.n)  -> NOT FOUND at $($f.p)"
+  }
+}
+  [OK]   server.py (backend + embedded dashboard HTML)             79.178 bytes  modified 2026-06-17 12:41
+  [OK]   server_config.ini                                            599 bytes  modified 2026-05-28 15:56
+  [OK]   server.log                                                42.485 bytes  modified 2026-06-17 12:46
+  [OK]   kiosk/main_kiosk.py (kiosk client)                        19.991 bytes  modified 2026-06-02 11:57
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "2. PYTHON PROCESI (otkriva duple/rucne uvicorn instance)"
+
+========================================================================
+  2. PYTHON PROCESI (otkriva duple/rucne uvicorn instance)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> try {
+  $pyProcs = Get-CimInstance Win32_Process -Filter "Name='python.exe'" -ErrorAction Stop
+  if ($pyProcs) {
+    foreach ($pp in $pyProcs) {
+      INFO ("PID {0}: {1}" -f $pp.ProcessId, $pp.CommandLine)
+    }
+    INFO ""
+    INFO "Napomena: ako vidis VISE od jednog uvicorn-a na 8000 -> sukob."
+  } else {
+    WARN "Nema aktivnih python.exe procesa (server mozda nije podignut)."
+  }
+} catch {
+  WARN "Ne mogu da procitam Win32_Process: $($_.Exception.Message)"
+}
+  PID 19912: "C:\Python39\python.exe" -m uvicorn server.server:app
+
+  Napomena: ako vidis VISE od jednog uvicorn-a na 8000 -> sukob.
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "3. PORT 8000 — ko slusa"
+
+========================================================================
+  3. PORT 8000 — ko slusa
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> try {
+  $conns = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction Stop
+  if ($conns) {
+    foreach ($c in $conns) {
+      $proc = Get-Process -Id $c.OwningProcess -ErrorAction SilentlyContinue
+      OK ("Port {0} LISTEN  PID={1}  Process={2}" -f $Port, $c.OwningProcess, ($(if($proc){$proc.ProcessName}else{"?"})))
+      if ($proc -and $proc.Path) { INFO ("        Path: {0}" -f $proc.Path) }
+    }
+  } else {
+    FAIL "Niko ne slusa na portu $Port -> server nije podignut."
+  }
+} catch {
+  WARN "Port $Port: nije pronadjena LISTEN konekcija ($($_.Exception.Message))."
+}
+At line:13 char:14
++   WARN "Port $Port: nije pronadjena LISTEN konekcija ($($_.Exception. …
++              ~~~~~~
+Variable reference is not valid. ':' was not followed by a valid variable name character. Consider using ${} to delimit the name.
+ParserError: 
+Line |
+  13 |    WARN "Port $Port: nije pronadjena LISTEN konekcija ($($_.Exception. …
+     |               ~~~~~~
+     | Variable reference is not valid. ':' was not followed by a valid variable name character. Consider using ${} to
+     | delimit the name.
+
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "4. SCHEDULED TASKS (samo ShiftKiosk; ostale NE diram)"
+
+========================================================================
+  4. SCHEDULED TASKS (samo ShiftKiosk; ostale NE diram)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> foreach ($t in $ShiftTasks) {
+  $task = Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+  if ($task) {
+    $info = Get-ScheduledTaskInfo -TaskName $t -ErrorAction SilentlyContinue
+    OK ("{0,-18} State={1,-8} LastRun={2}  LastResult={3}" -f `
+        $t, $task.State, `
+        ($(if($info){$info.LastRunTime}else{"?"})), `
+        ($(if($info){("0x{0:X}" -f $info.LastTaskResult)}else{"?"})))
+  } else {
+    FAIL "$t -> NOT FOUND (task ne postoji pod ovim imenom)"
+  }
+}
+  [OK]   ShiftKioskServer   State=Ready    LastRun=17.06.2026 07:48:55  LastResult=0xFFFFFFFF
+  [OK]   ShiftKioskTunnel   State=Running  LastRun=17.06.2026 07:48:55  LastResult=0x41301
+  [OK]   ShiftKiosk         State=Ready    LastRun=17.06.2026 07:49:56  LastResult=0x0
+PS C:\Windows\System32> INFO ""
+
+PS C:\Windows\System32> INFO "Da bi se izmene u server.py videle, ShiftKioskServer mora da se RESTARTUJE:"
+  Da bi se izmene u server.py videle, ShiftKioskServer mora da se RESTARTUJE:
+PS C:\Windows\System32> INFO "  Stop-ScheduledTask  -TaskName ShiftKioskServer"
+    Stop-ScheduledTask  -TaskName ShiftKioskServer
+PS C:\Windows\System32> INFO "  Start-ScheduledTask -TaskName ShiftKioskServer"
+    Start-ScheduledTask -TaskName ShiftKioskServer
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "5. SERVER HEALTH (lokalno /health)"
+
+========================================================================
+  5. SERVER HEALTH (lokalno /health)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> $localHealth = $null
+PS C:\Windows\System32> try {
+  $r = Invoke-WebRequest -Uri "$LocalUrl/health" -UseBasicParsing -TimeoutSec 8
+  $localHealth = $r
+  OK "GET $LocalUrl/health  ->  HTTP $($r.StatusCode)"
+  INFO ("        Body: {0}" -f ($r.Content.Trim()))
+} catch {
+  FAIL "GET $LocalUrl/health  ->  $($_.Exception.Message)"
+}
+>> TerminatingError(Invoke-WebRequest): "The request was canceled due to the configured HttpClient.Timeout of 8 seconds elapsing."
+  [FAIL] GET http://127.0.0.1:8000/health  ->  The request was canceled due to the configured HttpClient.Timeout of 8 seconds elapsing.
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "6. DASHBOARD (lokalno) — da li RUNNING server servira tvoje izmene"
+
+========================================================================
+  6. DASHBOARD (lokalno) — da li RUNNING server servira tvoje izmene
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> try {
+  $d = Invoke-WebRequest -Uri "$LocalUrl/dashboard" -UseBasicParsing -TimeoutSec 12
+  OK "GET $LocalUrl/dashboard  ->  HTTP $($d.StatusCode), length=$($d.Content.Length)"
+  $markers = [ordered]@{
+    "Rename 'Off / Abwesend'"      = "Off / Abwesend"
+    "WIC Coverage tab"             = "WIC Coverage"
+    "Agent filter polje"           = "agentFilter"
+    "Dark/Light dugme (themeBtn)"  = "themeBtn"
+    "Session token (/api/session)" = "/api/session"
+  }
+  foreach ($m in $markers.GetEnumerator()) {
+    if ($d.Content -like "*$($m.Value)*") { OK   "$($m.Key) -> NADJENO u serviranom HTML" }
+    else                                  { WARN "$($m.Key) -> NEMA u serviranom HTML (server mozda nije restartovan)" }
+  }
+} catch {
+  FAIL "GET $LocalUrl/dashboard  ->  $($_.Exception.Message)"
+}
+>> TerminatingError(Invoke-WebRequest): "The request was canceled due to the configured HttpClient.Timeout of 12 seconds elapsing."
+  [FAIL] GET http://127.0.0.1:8000/dashboard  ->  The request was canceled due to the configured HttpClient.Timeout of 12 seconds elapsing.
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "7. TUNNEL ($TunnelUrl)"
+
+========================================================================
+  7. TUNNEL (https://ssr7tm2l-8000.euw.devtunnels.ms)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> try {
+  $th = Invoke-WebRequest -Uri "$TunnelUrl/health" -UseBasicParsing -TimeoutSec 15 -SkipCertificateCheck
+  OK "GET tunnel /health  ->  HTTP $($th.StatusCode)"
+  INFO ("        Body: {0}" -f ($th.Content.Trim()))
+} catch {
+  FAIL "GET tunnel /health  ->  $($_.Exception.Message)"
+  INFO "        (ako ovo pada a lokalni /health radi -> problem je tunel/ShiftKioskTunnel, ne server)"
+}
+>> TerminatingError(Invoke-WebRequest): "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing."
+  [FAIL] GET tunnel /health  ->  The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing.
+          (ako ovo pada a lokalni /health radi -> problem je tunel/ShiftKioskTunnel, ne server)
+PS C:\Windows\System32> try {
+  $td = Invoke-WebRequest -Uri "$TunnelUrl/dashboard" -UseBasicParsing -TimeoutSec 15 -SkipCertificateCheck
+  OK "GET tunnel /dashboard  ->  HTTP $($td.StatusCode), length=$($td.Content.Length)"
+} catch {
+  WARN "GET tunnel /dashboard  ->  $($_.Exception.Message)"
+}
+>> TerminatingError(Invoke-WebRequest): "The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing."
+  [WARN] GET tunnel /dashboard  ->  The request was canceled due to the configured HttpClient.Timeout of 15 seconds elapsing.
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "8. DATABASE (SQL Server, NE SQLite) — stvarni brojevi"
+
+========================================================================
+  8. DATABASE (SQL Server, NE SQLite) — stvarni brojevi
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> $python = "python"
+PS C:\Windows\System32> if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+  if (Test-Path "C:\Python39\python.exe") { $python = "C:\Python39\python.exe" }
+}
+PS C:\Windows\System32> $pyCode = @'
+import configparser, sys
+print("PYTHON:", sys.version.split()[0])
+cfg = configparser.ConfigParser()
+read = cfg.read(r"C:\ShiftKiosk\server\server_config.ini", encoding="utf-8")
+if not read:
+    print("CONFIG: server_config.ini NOT FOUND -> ne mogu da se povezem na bazu")
+    sys.exit(1)
+try:
+    server   = cfg["Database"]["server"]
+    database = cfg["Database"]["database"]
+    driver   = cfg["Database"].get("driver", "ODBC Driver 17 for SQL Server")
+except Exception as e:
+    print("CONFIG: nedostaje [Database] kljuc ->", e)
+    sys.exit(1)
+print(f"CONFIG: server={server}  database={database}  driver={driver}")
+try:
+    import pyodbc
+except ImportError:
+    print("pyodbc NIJE INSTALIRAN -> pip install pyodbc")
+    sys.exit(1)
+conn_str = f"DRIVER={{{driver}}};SERVER={server};DATABASE={database};Trusted_Connection=yes;"
+try:
+    conn = pyodbc.connect(conn_str, timeout=6)
+except Exception as e:
+    print("DB CONNECT FAILED:", e)
+    sys.exit(1)
+print("DB CONNECT: OK")
+cur = conn.cursor()
+cur.execute("SELECT name FROM sys.tables ORDER BY name")
+tables = [r[0] for r in cur.fetchall()]
+print("TABLES:", ", ".join(tables) if tables else "(none)")
+def cnt(t):
+    try:
+        cur.execute(f"SELECT COUNT(*) FROM [{t}]"); return cur.fetchone()[0]
+    except Exception as e:
+        return f"ERR {e}"
+for t in ("agents","status_log","wic_centers"):
+    print(f"COUNT {t}:", (cnt(t) if t in tables else "TABLE MISSING"))
+def cols(t):
+    cur.execute("SELECT name FROM sys.columns WHERE object_id = OBJECT_ID(?) ORDER BY column_id", t)
+    return [r[0] for r in cur.fetchall()]
+if "agents" in tables:
+    ac = cols("agents")
+    print("AGENTS COLUMNS:", ", ".join(ac))
+    for need in ("primary_kid","secondary_kid","infosys_email","eon_email","wic_location"):
+        print(f"   agents.{need}:", "PRESENT" if need in ac else "MISSING")
+if "wic_centers" in tables:
+    print("WIC_CENTERS COLUMNS:", ", ".join(cols("wic_centers")))
+if "status_log" in tables:
+    print("STATUS_LOG COLUMNS:", ", ".join(cols("status_log")))
+conn.close()
+print("DB CHECK: DONE")
+'@
+PS C:\Windows\System32> $pyFile = Join-Path $env:TEMP "shiftkiosk_dbcheck.py"
+PS C:\Windows\System32> try {
+  $pyCode | Out-File -FilePath $pyFile -Encoding utf8 -Force
+  & $python $pyFile 2>&1 | ForEach-Object { INFO $_ }
+} catch {
+  FAIL "DB provera nije mogla da se pokrene: $($_.Exception.Message)"
+} finally {
+  Remove-Item $pyFile -ErrorAction SilentlyContinue
+}
+  PYTHON: 3.9.7
+  CONFIG: server=localhost\SQLEXPRESS  database=ShiftKioskDB  driver=ODBC Driver 17 for SQL Server
+  DB CONNECT: OK
+  TABLES: agents, manual_actions, status_log, wic_centers
+  COUNT agents: 129
+  COUNT status_log: 371
+  COUNT wic_centers: 43
+  AGENTS COLUMNS: id, first_name, last_name, full_name, team_leader, employee_id, windows_username, location, engagement, active, created_at, updated_at, primary_kid, secondary_kid, infosys_email, eon_email, wic_location
+     agents.primary_kid: PRESENT
+     agents.secondary_kid: PRESENT
+     agents.infosys_email: PRESENT
+     agents.eon_email: PRESENT
+     agents.wic_location: PRESENT
+  WIC_CENTERS COLUMNS: id, city, location, address, monday, tuesday, wednesday, thursday, friday, saturday, sunday, active, created_at
+  STATUS_LOG COLUMNS: id, agent_username, agent_hostname, status, note, agent_timestamp, server_received, teams_sent, email_sent, ip_address, session_id, agent_id, emergency_acked, emergency_acked_by, emergency_acked_at
+  DB CHECK: DONE
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "9. SERVER LOG (zadnjih 25 linija)"
+
+========================================================================
+  9. SERVER LOG (zadnjih 25 linija)
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> if (Test-Path $ServerLog) {
+  Get-Content $ServerLog -Tail 25 | ForEach-Object { INFO $_ }
+} else {
+  WARN "server.log NOT FOUND ($ServerLog)"
+}
+  2026-06-16 15:52:18,269 [INFO] Manual logout: Jannik Borner by Supervisor
+  2026-06-16 15:52:20,877 [INFO] Manual logout: Kamil Filipowicz by Supervisor
+  2026-06-16 15:52:22,921 [INFO] Manual logout: Kavinraj Pathmanathan by Supervisor
+  2026-06-16 21:39:40,243 [INFO] WS connected. Total: 1
+  2026-06-17 07:49:28,078 [INFO] Starting Shift Kiosk Server v2.0 on 0.0.0.0:8000
+  2026-06-17 07:50:19,824 [INFO] Status: S69307 -> ON_SHIFT
+  2026-06-17 07:50:28,342 [INFO] Status: S69307 -> ON_SHIFT
+  2026-06-17 08:01:37,380 [INFO] WS connected. Total: 1
+  2026-06-17 11:00:27,861 [INFO] Manual checkin: Aakash Som by Supervisor
+  2026-06-17 11:08:33,989 [INFO] Status: S69307 -> OFF
+  2026-06-17 11:09:52,797 [INFO] Status: S69307 -> ON_SHIFT
+  2026-06-17 11:12:22,203 [INFO] Manual logout: Aakash Som by Supervisor
+  2026-06-17 11:12:26,588 [INFO] Manual logout: Stojnic Nebojsa by Supervisor
+  2026-06-17 11:13:26,522 [INFO] Manual checkin: Abdulrahman Aldera by Supervisor
+  2026-06-17 11:13:31,472 [INFO] Manual checkin: Ahmed Hasanovic by Supervisor
+  2026-06-17 11:13:34,385 [INFO] Manual checkin: Anifa Ngcongo by Supervisor
+  2026-06-17 11:13:37,332 [INFO] Manual checkin: Boris Kostov by Supervisor
+  2026-06-17 11:13:39,583 [INFO] Manual checkin: Darjusch Dropczinsky by Supervisor
+  2026-06-17 11:14:02,332 [INFO] Manual logout: Darjusch Dropczinsky by Supervisor
+  2026-06-17 11:14:04,909 [INFO] Manual logout: Boris Kostov by Supervisor
+  2026-06-17 11:14:08,142 [INFO] Manual logout: Anifa Ngcongo by Supervisor
+  2026-06-17 11:14:10,885 [INFO] Manual logout: Ahmed Hasanovic by Supervisor
+  2026-06-17 11:14:13,755 [INFO] Manual logout: Abdulrahman Aldera by Supervisor
+  2026-06-17 12:46:29,847 [INFO] Manual checkin: Aleksandrina Dencheva by Supervisor
+  2026-06-17 12:46:39,451 [INFO] Manual logout: Aleksandrina Dencheva by Supervisor
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Section "KRAJ"
+
+========================================================================
+  KRAJ
+========================================================================
+PS C:\Windows\System32> # =====================================================================
+PS C:\Windows\System32> Write-Host "  Izvestaj snimljen u: $Report" -ForegroundColor White
+  Izvestaj snimljen u: C:\ShiftKiosk\diagnostic_report.txt
+PS C:\Windows\System32> Write-Host "  Posalji taj fajl nazad." -ForegroundColor White
+  Posalji taj fajl nazad.
+PS C:\Windows\System32> Write-Host ""
+
+PS C:\Windows\System32> try { Stop-Transcript | Out-Null } catch { }
+**********************
+PowerShell transcript end
+End time: 20260617131452
+**********************

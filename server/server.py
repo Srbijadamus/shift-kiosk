@@ -1,7 +1,7 @@
 # server.py — Shift Kiosk FastAPI Server
 # Language: English / German | Version: 2.0.0
 
-import asyncio, configparser, csv, io, logging, openpyxl
+import asyncio, configparser, csv, hashlib, hmac, io, logging, openpyxl, re, time
 from datetime import datetime
 from typing import Optional, List
 import pyodbc, uvicorn
@@ -45,6 +45,26 @@ SENDER_PASS   = cfg["Email"].get("sender_password", "")
 RECIP_EMAIL   = cfg["Email"].get("recipient_email", "")
 
 # ---------------------------------------------------------------------------
+# Session Tokens (HMAC-signed, 8h TTL — dashboard uses these, kiosk uses master key)
+# ---------------------------------------------------------------------------
+SESSION_TTL = 28800  # 8 hours
+
+def _issue_session_token() -> str:
+    ts = str(int(time.time()))
+    sig = hmac.new(API_KEY.encode(), ts.encode(), hashlib.sha256).hexdigest()
+    return f"{ts}.{sig}"
+
+def _verify_session_token(token: str) -> bool:
+    try:
+        ts_str, sig = token.split(".", 1)
+        if time.time() - int(ts_str) > SESSION_TTL:
+            return False
+        expected = hmac.new(API_KEY.encode(), ts_str.encode(), hashlib.sha256).hexdigest()
+        return hmac.compare_digest(expected, sig)
+    except Exception:
+        return False
+
+# ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
 def get_conn():
@@ -63,7 +83,7 @@ def _rows(cur) -> list:
     for row in cur.fetchall():
         d = dict(zip(cols, row))
         for k, v in d.items():
-            if isinstance(v, (datetime, __import__('datetime').date)): d[k] = str(v)
+            if isinstance(v, (datetime, __import__('datetime').date, __import__('datetime').time)): d[k] = str(v)
         rows.append(d)
     return rows
 
@@ -120,9 +140,17 @@ def db_get_shift_summary(filter_date) -> list:
 
 def db_get_attendance(filter_date=None, filter_tl=None) -> list:
     conn = get_conn(); cur = conn.cursor()
+    # d is the SQL date expression; when a specific date is given, use a ? parameter
+    # (appears 5 times in subqueries so dp has 5 copies of filter_date)
+    if filter_date:
+        d = "CAST(? AS DATE)"
+        dp = [filter_date] * 5
+    else:
+        d = "CAST(GETDATE() AS DATE)"
+        dp = []
     q = """SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
            a.employee_id, a.location,
-           CAST(GETDATE() AS DATE) AS work_date,
+           {d} AS work_date,
            sl.status AS current_status, sl.agent_timestamp AS last_event_time,
            first_on.agent_timestamp AS checkin_time,
            last_off.agent_timestamp AS checkout_time,
@@ -140,39 +168,39 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            sl.emergency_acked_by, sl.id AS status_log_id
            FROM agents a
            LEFT JOIN (
-             SELECT agent_username, status, agent_timestamp, note,
+             SELECT agent_username, agent_id, status, agent_timestamp, note,
                     emergency_acked, emergency_acked_by, id,
-                    ROW_NUMBER() OVER (PARTITION BY agent_username ORDER BY server_received DESC) AS rn
+                    ROW_NUMBER() OVER (PARTITION BY agent_username ORDER BY agent_timestamp DESC, id DESC) AS rn
              FROM status_log
-             WHERE CAST(agent_timestamp AS DATE) = CAST(GETDATE() AS DATE)
-           ) sl ON a.windows_username=sl.agent_username AND sl.rn=1
+             WHERE CAST(agent_timestamp AS DATE) = {d}
+           ) sl ON (a.windows_username=sl.agent_username OR a.id=sl.agent_id) AND sl.rn=1
            LEFT JOIN (
-             SELECT agent_username, MIN(agent_timestamp) AS agent_timestamp
+             SELECT agent_username, agent_id, MIN(agent_timestamp) AS agent_timestamp
              FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
-             GROUP BY agent_username
-           ) first_on ON a.windows_username=first_on.agent_username
+             AND CAST(agent_timestamp AS DATE)={d}
+             GROUP BY agent_username, agent_id
+           ) first_on ON (a.windows_username=first_on.agent_username OR a.id=first_on.agent_id)
            LEFT JOIN (
-             SELECT agent_username, MAX(agent_timestamp) AS agent_timestamp
+             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
              FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
-             AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
-             GROUP BY agent_username
-           ) last_off ON a.windows_username=last_off.agent_username
+             AND CAST(agent_timestamp AS DATE)={d}
+             GROUP BY agent_username, agent_id
+           ) last_off ON (a.windows_username=last_off.agent_username OR a.id=last_off.agent_id)
            LEFT JOIN (
-             SELECT agent_username, MAX(agent_timestamp) AS agent_timestamp
+             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
              FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
-             GROUP BY agent_username
-           ) last_on ON a.windows_username=last_on.agent_username
-           WHERE a.active=1"""
-    p = []
+             AND CAST(agent_timestamp AS DATE)={d}
+             GROUP BY agent_username, agent_id
+           ) last_on ON (a.windows_username=last_on.agent_username OR a.id=last_on.agent_id)
+           WHERE a.active=1""".format(d=d)
+    p = dp[:]
     if filter_tl: q += " AND a.team_leader=?"; p.append(filter_tl)
     q += " ORDER BY CASE WHEN first_on.agent_timestamp IS NULL THEN 0 ELSE 1 END, a.full_name"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
 
 def db_get_teams() -> list:
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("SELECT DISTINCT team_leader FROM agents WHERE active=1 ORDER BY team_leader")
+    cur.execute("SELECT DISTINCT team_leader FROM agents WHERE active=1 AND team_leader IS NOT NULL AND team_leader != '' ORDER BY team_leader")
     teams = [r[0] for r in cur.fetchall()]; conn.close(); return teams
 
 def db_get_agents(filter_tl=None, active_only=True) -> list:
@@ -191,6 +219,134 @@ def db_get_audit_log() -> list:
                    JOIN agents a ON ma.agent_id=a.id
                    ORDER BY ma.performed_at DESC""")
     rows = _rows(cur); conn.close(); return rows
+
+# ---------------------------------------------------------------------------
+# WIC Centers
+# ---------------------------------------------------------------------------
+def db_init():
+    conn = get_conn(); cur = conn.cursor()
+    for col, defn in [
+        ("primary_kid",   "NVARCHAR(20)"),
+        ("secondary_kid", "NVARCHAR(20)"),
+        ("infosys_email", "NVARCHAR(200)"),
+        ("eon_email",     "NVARCHAR(200)"),
+        ("wic_location",  "NVARCHAR(500)"),
+    ]:
+        cur.execute(
+            f"IF NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('agents') AND name='{col}') "
+            f"ALTER TABLE agents ADD {col} {defn}")
+    # Drop old wic_centers schema (open_time/close_time) so new schema can be created
+    cur.execute(
+        "IF EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('wic_centers') AND name='open_time') "
+        "DROP TABLE wic_centers")
+    conn.commit()
+    cur.execute("""
+        IF NOT EXISTS (SELECT 1 FROM sys.tables WHERE name='wic_centers')
+        CREATE TABLE wic_centers (
+            id INT IDENTITY PRIMARY KEY,
+            city NVARCHAR(200) NOT NULL,
+            location NVARCHAR(500),
+            address NVARCHAR(500),
+            monday NVARCHAR(100), tuesday NVARCHAR(100), wednesday NVARCHAR(100),
+            thursday NVARCHAR(100), friday NVARCHAR(100),
+            saturday NVARCHAR(100), sunday NVARCHAR(100),
+            active BIT DEFAULT 1,
+            created_at DATETIME DEFAULT GETDATE()
+        )
+    """)
+    conn.commit()
+    # status_log column migrations — best-effort; skipped silently if table doesn't exist yet
+    for col, defn in [
+        ("server_received",   "DATETIME DEFAULT GETDATE()"),
+        ("emergency_acked",   "BIT DEFAULT 0"),
+        ("emergency_acked_by","NVARCHAR(200)"),
+        ("teams_sent",        "BIT DEFAULT 0"),
+        ("email_sent",        "BIT DEFAULT 0"),
+    ]:
+        try:
+            cur.execute(
+                f"IF OBJECT_ID('status_log', 'U') IS NOT NULL AND "
+                f"NOT EXISTS (SELECT 1 FROM sys.columns WHERE object_id=OBJECT_ID('status_log') AND name='{col}') "
+                f"ALTER TABLE status_log ADD {col} {defn}")
+            conn.commit()
+        except Exception:
+            try: conn.rollback()
+            except: pass
+    conn.close()
+
+def db_get_wic_centers() -> list:
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT * FROM wic_centers WHERE active=1 ORDER BY city, location")
+    rows = _rows(cur); conn.close(); return rows
+
+def db_get_wic_coverage(filter_date: str, wic_id: int):
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute(
+        "SELECT id, city, location, address, monday, tuesday, wednesday, thursday, friday, saturday, sunday "
+        "FROM wic_centers WHERE id=? AND active=1", wic_id)
+    wic_row = cur.fetchone()
+    if not wic_row:
+        conn.close(); return None
+    wic_city   = wic_row[1] or ""
+    wic_addr   = wic_row[3] or ""
+    day_cols   = ("monday","tuesday","wednesday","thursday","friday","saturday","sunday")
+    hours_map  = {day_cols[i]: (wic_row[4 + i] or "") for i in range(7)}
+    try:
+        d_obj    = datetime.strptime(filter_date, "%Y-%m-%d")
+        day_name = day_cols[d_obj.weekday()]
+    except Exception:
+        day_name = "monday"
+    hours_str     = hours_map.get(day_name, "")
+    times         = re.findall(r"\d{1,2}:\d{2}", hours_str)
+    wic_open_str  = times[0]  if len(times) >= 2 else ""
+    wic_close_str = times[-1] if len(times) >= 2 else ""
+    def _mins(s):
+        if not s: return None
+        h, m = map(int, s.split(":")); return h * 60 + m
+    wic_open_min  = _mins(wic_open_str)
+    wic_close_min = _mins(wic_close_str)
+    cur.execute("""
+        SELECT a.full_name, a.team_leader,
+               first_on.agent_timestamp AS checkin_time,
+               last_off.agent_timestamp AS checkout_time
+        FROM agents a
+        LEFT JOIN (
+          SELECT agent_username, agent_id, MIN(agent_timestamp) AS agent_timestamp
+          FROM status_log WHERE status='ON_SHIFT'
+          AND CAST(agent_timestamp AS DATE) = CAST(? AS DATE)
+          GROUP BY agent_username, agent_id
+        ) first_on ON (a.windows_username=first_on.agent_username OR a.id=first_on.agent_id)
+        LEFT JOIN (
+          SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
+          FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
+          AND CAST(agent_timestamp AS DATE) = CAST(? AS DATE)
+          GROUP BY agent_username, agent_id
+        ) last_off ON (a.windows_username=last_off.agent_username OR a.id=last_off.agent_id)
+        WHERE a.active=1
+        ORDER BY a.full_name
+    """, filter_date, filter_date)
+    agents = []
+    for row in cur.fetchall():
+        full_name, team_leader, checkin_dt, checkout_dt = row
+        covered = False
+        if checkin_dt and checkout_dt and wic_open_min is not None:
+            cin_min  = checkin_dt.hour  * 60 + checkin_dt.minute
+            cout_min = checkout_dt.hour * 60 + checkout_dt.minute
+            covered  = cin_min <= wic_open_min and cout_min >= wic_close_min
+        agents.append({
+            "full_name":    full_name    or "",
+            "team_leader":  team_leader  or "",
+            "checkin_time": str(checkin_dt)  if checkin_dt  else None,
+            "checkout_time":str(checkout_dt) if checkout_dt else None,
+            "wic_open":     wic_open_str,
+            "wic_close":    wic_close_str,
+            "covered":      covered,
+        })
+    conn.close()
+    return {"date": filter_date,
+            "wic": {"id": wic_id, "name": wic_city, "address": wic_addr},
+            "agents": agents,
+            "hours_str": hours_str}
 
 # ---------------------------------------------------------------------------
 # Excel Import
@@ -260,10 +416,11 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                 win_usr = str(row[idx_win]).strip()  if idx_win  is not None and row[idx_win]  else ''
 
                 # Clean up N/A values
-                for val in [emp_id, loc, eng, win_usr]:
-                    if val in ('#N/A','N/A','None','nan',''): val = ''
-                if loc in ('#N/A','N/A','None','nan'): loc = ''
-                if emp_id in ('#N/A','N/A','None','nan'): emp_id = ''
+                _na = ('#N/A', 'N/A', 'None', 'nan', '')
+                if emp_id  in _na: emp_id  = ''
+                if loc     in _na: loc     = ''
+                if eng     in _na: eng     = ''
+                if win_usr in _na: win_usr = ''
 
                 # Check if agent exists
                 existing = None
@@ -381,15 +538,26 @@ class ConnectionManager:
 
 manager = ConnectionManager()
 
+# Run DB migrations on startup
+try:
+    db_init()
+except Exception as e:
+    log.warning(f"DB init: {e}")
+
 # ---------------------------------------------------------------------------
 # FastAPI
 # ---------------------------------------------------------------------------
 app = FastAPI(title="Shift Kiosk Server", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
-async def verify_api_key(x_api_key: Optional[str] = Header(None)):
-    if not x_api_key or x_api_key != API_KEY:
-        raise HTTPException(status_code=401, detail="Invalid API key")
+async def verify_api_key(
+    x_api_key: Optional[str] = Header(None),
+    token: Optional[str] = Query(None)
+):
+    key = x_api_key or token
+    if key and (key == API_KEY or _verify_session_token(key)):
+        return
+    raise HTTPException(status_code=401, detail="Invalid API key")
 
 class StatusPayload(BaseModel):
     agent_username: str; agent_hostname: str; status: str
@@ -401,6 +569,12 @@ class ManualActionPayload(BaseModel):
 class AckPayload(BaseModel):
     acked_by: str
 
+class WicCenterPayload(BaseModel):
+    city: str
+    location: str = ""; address: str = ""
+    monday: str = ""; tuesday: str = ""; wednesday: str = ""; thursday: str = ""
+    friday: str = ""; saturday: str = ""; sunday: str = ""
+
 VALID_STATUSES = {"ON_SHIFT","SICK_LEAVE","OFF","EMERGENCY","AUTO_LOGOUT"}
 
 # ---------------------------------------------------------------------------
@@ -409,6 +583,10 @@ VALID_STATUSES = {"ON_SHIFT","SICK_LEAVE","OFF","EMERGENCY","AUTO_LOGOUT"}
 @app.get("/health")
 async def health():
     return {"status":"ok","server_time":datetime.now().isoformat()}
+
+@app.get("/api/session")
+async def get_session():
+    return {"token": _issue_session_token(), "expires_in": SESSION_TTL}
 
 @app.post("/api/status", dependencies=[Depends(verify_api_key)])
 async def receive_status(payload: StatusPayload):
@@ -457,7 +635,11 @@ async def get_teams():
 
 @app.get("/api/attendance")
 async def get_attendance(date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
-    return db_get_attendance(date, tl)
+    try:
+        return db_get_attendance(date, tl)
+    except Exception as e:
+        log.error(f"get_attendance error: {e}")
+        return []
 
 @app.post("/api/manual-checkin", dependencies=[Depends(verify_api_key)])
 async def manual_checkin(payload: ManualActionPayload):
@@ -468,7 +650,7 @@ async def manual_checkin(payload: ManualActionPayload):
     full_name, win_usr, tl = agent
     note = f"Manual check-in by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
-                   VALUES (?,?,?,?,GETDATE(),?)""", win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, payload.agent_id)
+                   VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(), payload.agent_id)
     cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
                 payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
     conn.commit(); conn.close()
@@ -486,7 +668,7 @@ async def manual_logout(payload: ManualActionPayload):
     full_name, win_usr, tl = agent
     note = f"Manual logout by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
-                   VALUES (?,?,?,?,DATEADD(hour,2,GETDATE()),?)""", win_usr or full_name, 'MANUAL', 'OFF', note, payload.agent_id)
+                   VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'OFF', note, datetime.now(), payload.agent_id)
     cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
                 payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
     conn.commit(); conn.close()
@@ -551,6 +733,177 @@ async def export_attendance_csv(tl: Optional[str]=Query(None)):
     return StreamingResponse(io.BytesIO(out.getvalue().encode("utf-8-sig")),
         media_type="text/csv", headers={"Content-Disposition":"attachment; filename=attendance.csv"})
 
+@app.get("/api/export/summary/csv", dependencies=[Depends(verify_api_key)])
+async def export_summary_csv(date: Optional[str]=Query(None)):
+    rows = db_get_shift_summary(date)
+    _LABELS = {
+        "agent_username": "Agent / Agent",
+        "agent_hostname": "Hostname / Hostname",
+        "work_date": "Date / Datum",
+        "shift_start": "Start / Beginn",
+        "shift_end": "End / Ende",
+        "duration_minutes": "Duration (min) / Dauer (min)",
+        "was_auto_logout": "Auto Logout / Auto Abmeldung",
+    }
+    out = io.StringIO()
+    if rows:
+        relabeled = [{_LABELS.get(k, k): v for k, v in r.items()} for r in rows]
+        w = csv.DictWriter(out, fieldnames=relabeled[0].keys())
+        w.writeheader(); w.writerows(relabeled)
+    out.seek(0)
+    fn = f"shift_summary_{date or 'today'}.csv"
+    return StreamingResponse(io.BytesIO(out.getvalue().encode("utf-8-sig")),
+        media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
+
+@app.get("/api/agents/export/csv", dependencies=[Depends(verify_api_key)])
+async def export_agents_csv(tl: Optional[str]=Query(None), active: bool=Query(True)):
+    rows = db_get_agents(tl, active)
+    _LABELS = {
+        "id": "ID",
+        "first_name": "First Name / Vorname",
+        "last_name": "Last Name / Nachname",
+        "full_name": "Full Name / Name",
+        "team_leader": "Team Leader / TL",
+        "employee_id": "Employee ID / Mitarb.-Nr.",
+        "windows_username": "Windows Username / Benutzername",
+        "location": "Location / Standort",
+        "engagement": "Engagement / Einsatz",
+        "active": "Active / Aktiv",
+        "created_at": "Created / Erstellt",
+        "updated_at": "Updated / Aktualisiert",
+    }
+    out = io.StringIO()
+    if rows:
+        relabeled = [{_LABELS.get(k, k): v for k, v in r.items()} for r in rows]
+        w = csv.DictWriter(out, fieldnames=relabeled[0].keys())
+        w.writeheader(); w.writerows(relabeled)
+    out.seek(0)
+    return StreamingResponse(io.BytesIO(out.getvalue().encode("utf-8-sig")),
+        media_type="text/csv", headers={"Content-Disposition": "attachment; filename=agents.csv"})
+
+@app.get("/api/wic-centers", dependencies=[Depends(verify_api_key)])
+async def get_wic_centers():
+    return db_get_wic_centers()
+
+@app.post("/api/wic-centers", dependencies=[Depends(verify_api_key)])
+async def create_wic_center(payload: WicCenterPayload):
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute(
+        "INSERT INTO wic_centers (city,location,address,monday,tuesday,wednesday,thursday,friday,saturday,sunday) "
+        "VALUES (?,?,?,?,?,?,?,?,?,?)",
+        payload.city, payload.location, payload.address,
+        payload.monday, payload.tuesday, payload.wednesday,
+        payload.thursday, payload.friday, payload.saturday, payload.sunday)
+    conn.commit(); conn.close()
+    log.info(f"WIC center created: {payload.city}")
+    return {"success": True}
+
+@app.put("/api/wic-centers/{wic_id}", dependencies=[Depends(verify_api_key)])
+async def update_wic_center(wic_id: int, payload: WicCenterPayload):
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute(
+        "UPDATE wic_centers SET city=?,location=?,address=?,monday=?,tuesday=?,wednesday=?,"
+        "thursday=?,friday=?,saturday=?,sunday=? WHERE id=?",
+        payload.city, payload.location, payload.address,
+        payload.monday, payload.tuesday, payload.wednesday,
+        payload.thursday, payload.friday, payload.saturday, payload.sunday, wic_id)
+    conn.commit(); conn.close()
+    log.info(f"WIC center updated: id={wic_id}")
+    return {"success": True}
+
+@app.delete("/api/wic-centers/{wic_id}", dependencies=[Depends(verify_api_key)])
+async def delete_wic_center(wic_id: int):
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("UPDATE wic_centers SET active=0 WHERE id=?", wic_id)
+    conn.commit(); conn.close()
+    log.info(f"WIC center soft-deleted: id={wic_id}")
+    return {"success": True}
+
+@app.get("/api/wic-coverage", dependencies=[Depends(verify_api_key)])
+async def get_wic_coverage(date: str = Query(...), wic_id: int = Query(...)):
+    result = db_get_wic_coverage(date, wic_id)
+    if result is None: raise HTTPException(404, "WIC center not found")
+    return result
+
+@app.get("/api/wic-coverage/export/xlsx", dependencies=[Depends(verify_api_key)])
+async def export_wic_coverage_xlsx(date: str = Query(...), wic_id: int = Query(...)):
+    result = db_get_wic_coverage(date, wic_id)
+    if result is None: raise HTTPException(404, "WIC center not found")
+    from openpyxl.styles import PatternFill
+    wb = openpyxl.Workbook(); ws = wb.active; ws.title = "WIC Coverage"
+    ws.append(["Full Name / Name","Team Leader / TL","Check-in / Einchecken",
+               "Check-out / Abmelden","WIC Open / WIC Oeffnung",
+               "WIC Close / WIC Schliessung","Covered / Abgedeckt"])
+    green = PatternFill(start_color="C6EFCE", end_color="C6EFCE", fill_type="solid")
+    red   = PatternFill(start_color="FFC7CE", end_color="FFC7CE", fill_type="solid")
+    for a in result["agents"]:
+        ws.append([a["full_name"], a["team_leader"],
+                   a["checkin_time"] or "", a["checkout_time"] or "",
+                   a["wic_open"], a["wic_close"],
+                   "YES / JA" if a["covered"] else "NO / NEIN"])
+        fill = green if a["covered"] else red
+        for cell in ws[ws.max_row]: cell.fill = fill
+    out = io.BytesIO(); wb.save(out); out.seek(0)
+    fn = f"WIC_Coverage_{date}.xlsx"
+    return StreamingResponse(out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fn}"})
+
+@app.get("/api/worked-report/xlsx", dependencies=[Depends(verify_api_key)])
+async def export_worked_report_xlsx():
+    from openpyxl.styles import Font
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("""
+        SELECT
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= CAST(GETDATE() AS DATE)
+                              THEN agent_username END),
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+                              THEN agent_username END),
+          COUNT(DISTINCT agent_username)
+        FROM status_log
+        WHERE status='ON_SHIFT'
+        AND TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+    """)
+    r = cur.fetchone()
+    today_n, d7_n, d14_n = r[0], r[1], r[2]
+    cur.execute("""
+        SELECT sl.agent_username,
+               MAX(COALESCE(a.full_name, sl.agent_username)) AS full_name,
+               MAX(COALESCE(a.team_leader, '')) AS team_leader,
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= CAST(GETDATE() AS DATE)
+                                   THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+                                   THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
+               COUNT(DISTINCT CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE))
+        FROM status_log sl
+        LEFT JOIN agents a ON (sl.agent_username = a.windows_username OR sl.agent_id = a.id)
+        WHERE sl.status='ON_SHIFT'
+        AND TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+        GROUP BY sl.agent_username
+        ORDER BY sl.agent_username
+    """)
+    detail = cur.fetchall()
+    conn.close()
+    bold = Font(bold=True)
+    wb = openpyxl.Workbook()
+    ws1 = wb.active; ws1.title = "Summary"
+    ws1.append(["Period / Zeitraum", "Agents worked / Agenten gearbeitet"])
+    for cell in ws1[1]: cell.font = bold
+    ws1.append(["Today / Heute", today_n])
+    ws1.append(["Last 7 days / Letzte 7 Tage", d7_n])
+    ws1.append(["Last 14 days / Letzte 14 Tage", d14_n])
+    ws2 = wb.create_sheet("Detail 14d")
+    ws2.append(["Agent / Agent", "Full Name / Name", "Team Leader / TL",
+                "Today / Heute", "Last 7d / Letzte 7T", "Last 14d / Letzte 14T"])
+    for cell in ws2[1]: cell.font = bold
+    for row in detail:
+        ws2.append([row[0], row[1] or "", row[2] or "", row[3], row[4], row[5]])
+    out = io.BytesIO(); wb.save(out); out.seek(0)
+    fn = f"Worked_Report_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    return StreamingResponse(out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fn}"})
+
 @app.get("/api/agents-template")
 async def agents_template():
     wb = openpyxl.Workbook()
@@ -567,7 +920,12 @@ async def websocket_endpoint(ws: WebSocket):
     try:
         attendance = db_get_attendance()
         await ws.send_json({"type":"initial_state","agents":attendance,"stats":db_get_stats(),"teams":db_get_teams()})
-    except Exception as e: log.error(f"WS init: {e}")
+    except WebSocketDisconnect:
+        log.info("WS init: client disconnected before initial state was sent")
+        manager.disconnect(ws); return
+    except Exception as e:
+        log.error("WS init: %s", e, exc_info=True)
+        manager.disconnect(ws); return
     async def keepalive():
         while True:
             await asyncio.sleep(30)
@@ -576,7 +934,7 @@ async def websocket_endpoint(ws: WebSocket):
     ping = asyncio.create_task(keepalive())
     try:
         while True: await ws.receive_text()
-    except WebSocketDisconnect: pass
+    except Exception: pass  # WebSocketDisconnect (clean close) or ConnectionResetError (WinError 10054)
     finally: ping.cancel(); manager.disconnect(ws)
 
 
@@ -644,6 +1002,35 @@ tr.not-checked-row{background:#1a1a1a}
 .err-list{color:#FF1744;margin-top:8px;font-size:.8rem}
 .tl-badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#2196F318;color:#2196F3;font-size:.74rem;border:1px solid #2196F340}
 .performed-by-input{background:#0D1117;border:1px solid #30363D;color:#e0e0e0;padding:4px 8px;border-radius:5px;font-size:.8rem;width:160px}
+/* ---- Light Mode ---- */
+body.light{background:#f6f8fa;color:#24292f}
+body.light header{background:#ffffff;border-bottom-color:#d0d7de}
+body.light header h1{color:#24292f}
+body.light #clock{color:#57606a}
+body.light .counters{background:#f6f8fa;border-bottom-color:#d0d7de}
+body.light .toolbar{background:#f0f0f0;border-bottom-color:#d0d7de}
+body.light .toolbar select,body.light .toolbar input{background:#ffffff;border-color:#d0d7de;color:#24292f}
+body.light .toolbar button{background:#e8eaed;border-color:#d0d7de;color:#24292f}
+body.light .tabs{background:#f0f0f0;border-bottom-color:#d0d7de}
+body.light .tab{color:#57606a}
+body.light .tab.active{color:#0969da;border-bottom-color:#0969da}
+body.light thead th{background:#f0f6fc;border-bottom-color:#d0d7de;color:#57606a}
+body.light tbody tr{border-bottom-color:#eaeef2}
+body.light tbody tr:hover{background:#f0f6fc}
+body.light tr.not-checked-row{background:#fafafa}
+body.light .mute-btn,body.light .icon-btn,body.light #themeBtn{background:#e8eaed;border-color:#d0d7de;color:#24292f}
+body.light .section-title{background:#f6f8fa;border-bottom-color:#d0d7de;color:#57606a}
+body.light .result-box{background:#ffffff;border-color:#d0d7de}
+body.light .performed-by-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
+body.light .tl-badge{background:#0969da18;color:#0969da;border-color:#0969da40}
+body.light .import-box h3{color:#24292f}
+body.light .import-box p{color:#57606a}
+.wic-form-panel{padding:16px 20px;background:#161B22;border-bottom:1px solid #30363D}
+.wic-form-panel label{font-size:.82rem;display:flex;flex-direction:column;gap:4px;color:#e0e0e0}
+.form-input{background:#0D1117;border:1px solid #30363D;color:#e0e0e0;padding:5px 10px;border-radius:6px;font-size:.85rem}
+body.light .wic-form-panel{background:#f0f0f0;border-bottom-color:#d0d7de}
+body.light .wic-form-panel label{color:#24292f}
+body.light .form-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
 </style>
 </head>
 <body>
@@ -651,24 +1038,26 @@ tr.not-checked-row{background:#1a1a1a}
   <h1>&#128202; Shift Kiosk Dashboard &mdash; Infosys E.ON</h1>
   <div class="header-right">
     <button class="mute-btn" id="muteBtn" onclick="toggleMute()">Mute / Ton aus</button>
-    <button class="icon-btn" onclick="refreshData()">&#8635; Refresh</button>
+    <button class="mute-btn" id="themeBtn" onclick="toggleTheme()">&#9728;&#65039; Hell</button>
+    <button class="icon-btn" onclick="refreshData()">&#8635; Refresh / Aktualisieren</button>
     <span id="clock"></span>
   </div>
 </header>
 <div id="emerg-banner" onclick="switchTab('live')">&#128680; EMERGENCY / NOTFALL &mdash; click to view / klicken zum Anzeigen</div>
-<div id="reconnect-banner">&#9888; Connection lost / Verbindung getrennt &mdash; reconnecting...</div>
+<div id="reconnect-banner">&#9888; Connection lost / Verbindung getrennt &mdash; reconnecting / wird wiederhergestellt...</div>
 <div class="counters">
   <div class="counter c-on" onclick="filterByStatus('ACTIVE')">On Shift / Im Dienst<br><span id="cnt-on">0</span></div>
   <div class="counter c-sick" onclick="filterByStatus('SICK')">Sick / Krank<br><span id="cnt-sick">0</span></div>
-  <div class="counter c-off" onclick="filterByStatus('DONE')">Done / Fertig<br><span id="cnt-off">0</span></div>
+  <div class="counter c-off" onclick="filterByStatus('DONE')">Off / Abwesend<br><span id="cnt-off">0</span></div>
   <div class="counter c-emerg" onclick="filterByStatus('EMERGENCY')">Emergency / Notfall<br><span id="cnt-emerg">0</span></div>
   <div class="counter c-notchecked" onclick="filterByStatus('NOT_CHECKED_IN')">Not checked in / Nicht eingecheckt<br><span id="cnt-notchecked">0</span></div>
 </div>
 <div class="tabs">
-  <div class="tab active" onclick="switchTab('live')">&#128994; Live Attendance</div>
-  <div class="tab" onclick="switchTab('summary')">&#128337; Shift Summary</div>
+  <div class="tab active" onclick="switchTab('live')">&#128994; Live / Anwesenheit</div>
+  <div class="tab" onclick="switchTab('summary')">&#128337; Schicht / Uebersicht</div>
   <div class="tab" onclick="switchTab('import')">&#128228; Import / Admin</div>
-  <div class="tab" onclick="switchTab('audit')">&#128203; Audit Log</div>
+  <div class="tab" onclick="switchTab('audit')">&#128203; Audit / Protokoll</div>
+  <div class="tab" onclick="switchTab('wic')">&#127973; WIC Coverage / WIC-Bericht</div>
 </div>
 
 <!-- LIVE TAB -->
@@ -679,17 +1068,19 @@ tr.not-checked-row{background:#1a1a1a}
     </select></label>
     <label>Status: <select id="statusFilter" onchange="applyStatusFilter(this.value)">
       <option value="">All / Alle</option>
-      <option value="NOT_CHECKED_IN">Not Checked In</option>
+      <option value="NOT_CHECKED_IN">Not Checked In / Nicht eingecheckt</option>
       <option value="ACTIVE">Active / Aktiv</option>
       <option value="SICK">Sick / Krank</option>
-      <option value="DONE">Done / Fertig</option>
-      <option value="EMERGENCY">Emergency</option>
-      <option value="AUTO_LOGOUT">Auto Logout</option>
+      <option value="DONE">Off / Abwesend</option>
+      <option value="EMERGENCY">Emergency / Notfall</option>
+      <option value="AUTO_LOGOUT">Auto Logout / Auto Abmeldung</option>
     </select></label>
+    <label>Agent / Agent: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" placeholder="Search name / Name suchen" style="width:160px"></label>
     <label>Performed by / Durchgefuehrt von:
       <input class="performed-by-input" id="performedBy" placeholder="Your name / Ihr Name" value="Supervisor">
     </label>
     <button onclick="exportAttendanceCSV()">&#128229; Export CSV</button>
+    <button onclick="exportWorkedReport()">&#128202; Worked Report / Gearbeitet-Bericht</button>
     <button onclick="showLive()" class="btn-primary">&#128994; Live</button>
     <span id="last-update" style="color:#8B949E;font-size:.78rem;margin-left:8px"></span>
   </div>
@@ -717,27 +1108,12 @@ tr.not-checked-row{background:#1a1a1a}
   </div>
   <table><thead><tr>
     <th>Agent</th><th>Hostname</th><th>Date / Datum</th>
-    <th>Start</th><th>End / Ende</th><th>Duration / Dauer</th><th>Auto Logout</th>
+    <th>Start</th><th>End / Ende</th><th>Duration / Dauer</th><th>Auto Logout / Auto Abmeldung</th>
   </tr></thead><tbody id="summaryBody"></tbody></table>
 </div>
 
 <!-- IMPORT TAB -->
 <div id="tab-import" class="tab-content">
-  <div class="import-box">
-    <h3>&#128228; Import Agents / Agenten importieren</h3>
-    <p style="color:#8B949E;margin-bottom:12px;font-size:.85rem">
-      Upload WIC_Shift_Plan.xlsx or Shift_Plan_2026.xlsx<br>
-      Supported columns: Emp ID, Employee Name, Team Leader, WIC Location, Engagement
-    </p>
-    <input type="file" id="importFile" accept=".xlsx">
-    <div style="display:flex;gap:8px;margin-top:10px">
-      <button onclick="uploadAgents()" class="btn-primary toolbar button">&#11014; Upload &amp; Import</button>
-      <a href="/api/agents-template" style="text-decoration:none">
-        <button class="toolbar button">&#128229; Download Template</button>
-      </a>
-    </div>
-    <div id="importResult" class="result-box" style="display:none"></div>
-  </div>
   <div class="section-title">Agent List / Agentenliste</div>
   <div class="toolbar">
     <label>TL: <select id="agentTLFilter" onchange="loadAgentList()">
@@ -747,26 +1123,76 @@ tr.not-checked-row{background:#1a1a1a}
     <button onclick="exportAgentsCSV()">&#128229; Export CSV</button>
   </div>
   <table><thead><tr>
-    <th>Full Name</th><th>Team Leader</th><th>Employee ID</th>
-    <th>Windows Username</th><th>Location</th><th>Active</th>
+    <th>Full Name / Name</th><th>Team Leader / TL</th><th>Employee ID / Mitarb.-Nr.</th>
+    <th>Windows Username / Benutzername</th><th>Location / Standort</th><th>Active / Aktiv</th>
   </tr></thead><tbody id="agentListBody"></tbody></table>
+  <div class="section-title">WIC Centers / WIC-Zentren</div>
+  <div class="toolbar">
+    <button onclick="showWicForm()" class="btn-primary">&#43; Add WIC Center / WIC-Zentrum hinzufuegen</button>
+  </div>
+  <div id="wicForm" class="wic-form-panel" style="display:none">
+    <input type="hidden" id="wicEditId">
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
+      <label>City / Stadt *<input type="text" id="wicCity" class="form-input" placeholder="City / Stadt" style="min-width:160px"></label>
+      <label>Location ID / Standort-ID<input type="text" id="wicLocation" class="form-input" placeholder="e.g. DE~45131~Essen~..." style="min-width:240px"></label>
+      <label>Address / Adresse<input type="text" id="wicAddress" class="form-input" placeholder="Street / Strasse" style="min-width:200px"></label>
+    </div>
+    <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
+      <label>Mon<input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label>Tue<input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label>Wed<input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label>Thu<input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label>Fri<input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
+      <label>Sat<input type="text" id="wicSat" class="form-input" placeholder="Closed" style="min-width:110px"></label>
+      <label>Sun<input type="text" id="wicSun" class="form-input" placeholder="Closed" style="min-width:110px"></label>
+      <div style="display:flex;gap:6px;align-items:flex-end">
+        <button onclick="saveWicCenter()" class="btn-primary toolbar button">&#128190; Save / Speichern</button>
+        <button onclick="cancelWicForm()" class="toolbar button">Cancel / Abbrechen</button>
+      </div>
+    </div>
+  </div>
+  <table><thead><tr>
+    <th>City / Stadt</th><th>Location / Standort</th><th>Address / Adresse</th>
+    <th>Mon–Fri / Mo–Fr</th><th>Actions / Aktionen</th>
+  </tr></thead><tbody id="wicCentersBody"></tbody></table>
 </div>
 
 <!-- AUDIT TAB -->
 <div id="tab-audit" class="tab-content">
   <div class="toolbar">
-    <button onclick="loadAuditLog()">&#8635; Refresh</button>
+    <button onclick="loadAuditLog()">&#8635; Refresh / Aktualisieren</button>
   </div>
   <table><thead><tr>
-    <th>Time / Zeit</th><th>Agent</th><th>Action</th><th>Performed By</th><th>Note</th>
+    <th>Time / Zeit</th><th>Agent</th><th>Action / Aktion</th><th>Performed By / Durchgefuehrt von</th><th>Note / Notiz</th>
   </tr></thead><tbody id="auditBody"></tbody></table>
+</div>
+
+<!-- WIC COVERAGE TAB -->
+<div id="tab-wic" class="tab-content">
+  <div class="toolbar">
+    <label>Date / Datum: <input type="date" id="wicDate"></label>
+    <label>WIC Center / WIC-Zentrum:
+      <select id="wicSelect" style="min-width:200px">
+        <option value="">-- Select / Auswaehlen --</option>
+      </select>
+    </label>
+    <button onclick="loadWicCoverage()" class="btn-primary">&#128269; Load / Laden</button>
+    <button onclick="exportWicXlsx()">&#128229; Export Excel / Excel exportieren</button>
+  </div>
+  <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:#8B949E"></div>
+  <table><thead><tr>
+    <th>Full Name / Name</th><th>Team Leader / TL</th>
+    <th>Check-in / Einchecken</th><th>Check-out / Abmelden</th>
+    <th>WIC Open / WIC Oeffnung</th><th>WIC Close / WIC Schliessung</th>
+    <th>Covered / Abgedeckt</th>
+  </tr></thead><tbody id="wicCoverageBody"></tbody></table>
 </div>
 
 <script>
 let muted=false, liveMode=true, ws, audioCtx;
-let allAgents=[], currentTLFilter='', currentStatusFilter='';
-const API_KEY = 'FbHCS6VuEflvTKCgLUvvf-eEyJKxgnbd3McQzq4l0PM';
-const HEADERS = {'Content-Type':'application/json','X-API-Key':API_KEY};
+let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='';
+let SESSION_TOKEN = '';
+let HEADERS = {'Content-Type':'application/json','X-API-Key':''};
 
 function toggleMute(){muted=!muted;document.getElementById('muteBtn').textContent=muted?'Unmute / Ton an':'Mute / Ton aus';}
 function playAlert(){if(muted)return;try{if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.connect(g);g.connect(audioCtx.destination);o.frequency.value=880;g.gain.setValueAtTime(.4,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+1.2);o.start();o.stop(audioCtx.currentTime+1.2);}catch(e){}}
@@ -774,20 +1200,23 @@ function updateClock(){document.getElementById('clock').textContent=new Date().t
 setInterval(updateClock,1000);updateClock();
 
 function switchTab(name){
-  ['live','summary','import','audit'].forEach((t,i)=>{
+  ['live','summary','import','audit','wic'].forEach((t,i)=>{
     document.querySelectorAll('.tab')[i].classList.toggle('active',t===name);
     document.getElementById('tab-'+t).classList.toggle('active',t===name);
   });
   if(name==='summary')loadSummary();
-  if(name==='import'){loadAgentList();loadTeamDropdowns();}
+  if(name==='import'){loadAgentList();loadTeamDropdowns();loadWicCenters();}
   if(name==='audit')loadAuditLog();
+  if(name==='wic')loadWicCenters();
 }
 
 const STATUS_LABELS={
   NOT_CHECKED_IN:'Not Checked In / Nicht eingecheckt',
-  ACTIVE:'Active / Aktiv',DONE:'Done / Fertig',
+  ACTIVE:'Active / Aktiv',
+  DONE:'Off / Abwesend',
   SICK:'Sick Leave / Krankmeldung',
-  EMERGENCY:'Emergency / Notfall',AUTO_LOGOUT:'Auto Logout'
+  EMERGENCY:'Emergency / Notfall',
+  AUTO_LOGOUT:'Auto Logout / Auto Abmeldung'
 };
 
 function elapsedHHMM(isoStr){
@@ -805,12 +1234,19 @@ function filterByStatus(s){
 
 function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);}
 function applyStatusFilter(v){currentStatusFilter=v;renderLive(allAgents);}
+function applyAgentFilter(v){currentAgentFilter=v;renderLive(allAgents);}
+function toggleTheme(){
+  const isLight=document.body.classList.toggle('light');
+  document.getElementById('themeBtn').textContent=isLight?'\\u{1F319} Dunkel':'☀️ Hell';
+  localStorage.setItem('kiosk_theme',isLight?'light':'dark');
+}
 
 function renderLive(agents){
   allAgents=agents;
   let filtered=agents;
   if(currentTLFilter)filtered=filtered.filter(a=>a.team_leader===currentTLFilter);
   if(currentStatusFilter)filtered=filtered.filter(a=>a.attendance_status===currentStatusFilter);
+  if(currentAgentFilter)filtered=filtered.filter(a=>(a.full_name||'').toLowerCase().includes(currentAgentFilter.toLowerCase()));
 
   const body=document.getElementById('liveBody');
   body.innerHTML='';
@@ -824,7 +1260,7 @@ function renderLive(agents){
 
     const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
     const checkout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):
-      (a.attendance_status==='ACTIVE'?'<em style="color:#8B949E">Active</em>':'--');
+      (a.attendance_status==='ACTIVE'?'<em style="color:#8B949E">Active / Aktiv</em>':'--');
 
     let onShift='--';
     if(a.attendance_status==='ACTIVE'&&a.checkin_time){
@@ -836,7 +1272,7 @@ function renderLive(agents){
 
     // Action buttons
     let actions='';
-    const pb=`document.getElementById('performedBy').value||'Supervisor'`;
+    const pb=document.getElementById('performedBy').value||'Supervisor';
     if(a.attendance_status==='NOT_CHECKED_IN'){
       actions=`<button class="action-btn btn-checkin" onclick="manualCheckin(${a.agent_id})">Check In</button>`;
     }else if(a.attendance_status==='ACTIVE'||a.attendance_status==='SICK'){
@@ -874,7 +1310,7 @@ function updateCounters(agents){
 
 async function manualCheckin(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('Check in this agent? Performed by: '+pb))return;
+  if(!confirm('Check in this agent? / Agent einchecken?\\nPerformed by / Durchgefuehrt von: '+pb))return;
   const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
   if(!r.ok)alert('Error: '+await r.text());
   else{setTimeout(refreshData,500);}
@@ -882,7 +1318,7 @@ async function manualCheckin(agentId){
 
 async function manualLogout(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('Log off this agent? Performed by: '+pb))return;
+  if(!confirm('Log off this agent? / Agent abmelden?\\nPerformed by / Durchgefuehrt von: '+pb))return;
   const r=await fetch('/api/manual-logout',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
   if(!r.ok)alert('Error: '+await r.text());
   else{setTimeout(refreshData,500);}
@@ -890,7 +1326,7 @@ async function manualLogout(agentId){
 
 async function ackEmergency(statusLogId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('ACKNOWLEDGE EMERGENCY? Performed by: '+pb))return;
+  if(!confirm('ACKNOWLEDGE EMERGENCY? / NOTFALL BESTAETIGEN?\\nPerformed by / Durchgefuehrt von: '+pb))return;
   const r=await fetch('/api/emergency/ack/'+statusLogId,{method:'POST',headers:HEADERS,body:JSON.stringify({acked_by:pb})});
   if(!r.ok)alert('Error: '+await r.text());
 }
@@ -900,7 +1336,7 @@ function renderSummary(rows){
   rows.forEach(r=>{
     const tr=document.createElement('tr');
     if(r.was_auto_logout)tr.style.background='#FF174410';
-    const dur=r.duration_minutes!=null?Math.floor(r.duration_minutes/60)+'h '+(r.duration_minutes%60)+'m':'<em>Active</em>';
+    const dur=r.duration_minutes!=null?Math.floor(r.duration_minutes/60)+'h '+(r.duration_minutes%60)+'m':'<em>Active / Aktiv</em>';
     tr.innerHTML='<td>'+r.agent_username+'</td><td>'+r.agent_hostname+'</td><td>'+(r.work_date||'')+'</td>'+
       '<td>'+(r.shift_start?new Date(r.shift_start).toLocaleString('de-DE'):'--')+'</td>'+
       '<td>'+(r.shift_end?new Date(r.shift_end).toLocaleString('de-DE'):'--')+'</td>'+
@@ -912,7 +1348,7 @@ function renderSummary(rows){
 
 async function loadSummary(){
   const d=document.getElementById('summaryDate').value;
-  const r=await fetch('/api/summary?'+(d?'date='+d:''),{headers:{'X-API-Key':API_KEY}});
+  const r=await fetch('/api/summary?'+(d?'date='+d:''),{headers:{'X-API-Key':SESSION_TOKEN}});
   renderSummary(await r.json());
 }
 
@@ -922,7 +1358,7 @@ async function loadAgentList(){
   let url='/api/agents?';
   if(tl)url+='tl='+encodeURIComponent(tl)+'&';
   if(inactive)url+='active=false';
-  const r=await fetch(url,{headers:{'X-API-Key':API_KEY}});
+  const r=await fetch(url,{headers:{'X-API-Key':SESSION_TOKEN}});
   const agents=await r.json();
   const body=document.getElementById('agentListBody');body.innerHTML='';
   agents.forEach(a=>{
@@ -935,7 +1371,7 @@ async function loadAgentList(){
 }
 
 async function loadTeamDropdowns(){
-  const r=await fetch('/api/teams',{headers:{'X-API-Key':API_KEY}});
+  const r=await fetch('/api/teams',{headers:{'X-API-Key':SESSION_TOKEN}});
   const teams=await r.json();
   ['tlFilter','agentTLFilter'].forEach(id=>{
     const sel=document.getElementById(id);
@@ -945,7 +1381,7 @@ async function loadTeamDropdowns(){
 }
 
 async function loadAuditLog(){
-  const r=await fetch('/api/audit-log',{headers:{'X-API-Key':API_KEY}});
+  const r=await fetch('/api/audit-log',{headers:{'X-API-Key':SESSION_TOKEN}});
   const rows=await r.json();
   const body=document.getElementById('auditBody');body.innerHTML='';
   rows.forEach(row=>{
@@ -956,40 +1392,33 @@ async function loadAuditLog(){
   });
 }
 
-async function uploadAgents(){
-  const file=document.getElementById('importFile').files[0];
-  if(!file){alert('Please select a file / Datei auswaehlen');return;}
-  const fd=new FormData();fd.append('file',file);
-  const res=document.getElementById('importResult');
-  res.style.display='block';res.innerHTML='Uploading / Hochladen...';
-  try{
-    const r=await fetch('/api/import-agents',{method:'POST',headers:{'X-API-Key':API_KEY},body:fd});
-    const d=await r.json();
-    res.innerHTML='<b style="color:#00C851">Import complete / Import abgeschlossen</b><br>'+
-      'Inserted / Neu: '+d.inserted+' | Updated / Aktualisiert: '+d.updated+' | Skipped / Uebersprungen: '+d.skipped+
-      (d.errors.length?'<div class="err-list"><b>Errors:</b><br>'+d.errors.join('<br>')+'</div>':'');
-    loadAgentList();loadTeamDropdowns();
-  }catch(e){res.innerHTML='<span style="color:#FF1744">Error: '+e+'</span>';}
-}
-
 function exportAttendanceCSV(){
-  window.open('/api/export/attendance/csv?'+(currentTLFilter?'tl='+encodeURIComponent(currentTLFilter):''),'_blank');
+  let q=currentTLFilter?'tl='+encodeURIComponent(currentTLFilter):'';
+  if(q)q+='&';
+  window.open('/api/export/attendance/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportSummaryCSV(){
   const d=document.getElementById('summaryDate').value;
-  window.open('/api/export/summary/csv?'+(d?'date='+d:''),'_blank');
+  let q=d?'date='+d+'&':'';
+  window.open('/api/export/summary/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportAgentsCSV(){
   const tl=document.getElementById('agentTLFilter').value;
-  window.open('/api/agents?'+(tl?'tl='+encodeURIComponent(tl):''),'_blank');
+  const inactive=document.getElementById('showInactive').checked;
+  let q=tl?'tl='+encodeURIComponent(tl)+'&':'';
+  if(inactive)q+='active=false&';
+  window.open('/api/agents/export/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+function exportWorkedReport(){
+  window.open('/api/worked-report/xlsx?token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
 function showLive(){liveMode=true;renderLive(allAgents);}
 
 function refreshData(){
-  fetch('/api/attendance',{headers:{'X-API-Key':API_KEY}}).then(r=>r.json()).then(d=>{
-    renderLive(d);updateCounters(d);
-  });
+  fetch('/api/attendance',{headers:{'X-API-Key':SESSION_TOKEN}}).then(r=>r.json()).then(d=>{
+    if(Array.isArray(d)){renderLive(d);updateCounters(d);}
+  }).catch(e=>console.error('Refresh error:',e));
 }
 setInterval(()=>{if(liveMode)refreshData();},60000);
 
@@ -1013,9 +1442,163 @@ function connectWS(){
   ws.onerror=()=>ws.close();
 }
 
-// Init
-fetch('/api/attendance',{headers:{'X-API-Key':'FbHCS6VuEflvTKCgLUvvf-eEyJKxgnbd3McQzq4l0PM'}}).then(r=>r.json()).then(d=>{allAgents=d;renderLive(d);updateCounters(d);});fetch('/api/teams',{headers:{'X-API-Key':'FbHCS6VuEflvTKCgLUvvf-eEyJKxgnbd3McQzq4l0PM'}}).then(r=>r.json()).then(ts=>{['tlFilter','agentTLFilter'].forEach(id=>{const s=document.getElementById(id);ts.forEach(t=>{const o=document.createElement('option');o.value=t;o.text=t;s.appendChild(o);});});});connectWS();
-loadTeamDropdowns();
+// WIC Centers
+let allWicCenters=[];
+
+async function loadWicCenters(){
+  const r=await fetch('/api/wic-centers',{headers:{'X-API-Key':SESSION_TOKEN}});
+  if(!r.ok)return;
+  allWicCenters=await r.json();
+  renderWicCenters();
+  populateWicSelect();
+}
+
+function renderWicCenters(){
+  const body=document.getElementById('wicCentersBody');
+  if(!body)return;
+  body.innerHTML='';
+  allWicCenters.forEach(w=>{
+    const monFri=[w.monday,w.tuesday,w.wednesday,w.thursday,w.friday].filter(d=>d&&d!=='Closed');
+    const hours=monFri.length?monFri[0]:'-';
+    const tr=document.createElement('tr');
+    tr.innerHTML='<td><b>'+(w.city||'')+'</b></td>'+
+      '<td><small>'+(w.location||'')+'</small></td>'+
+      '<td>'+(w.address||'')+'</td>'+
+      '<td>'+(hours.length>25?hours.slice(0,25)+'…':hours)+'</td>'+
+      '<td>'+
+        '<button class="action-btn btn-logout" onclick="editWicCenter('+w.id+')">Edit / Bearbeiten</button>'+
+        '<button class="action-btn" style="background:#FF1744;color:#fff" onclick="deleteWicCenter('+w.id+')">Delete / Loeschen</button>'+
+      '</td>';
+    body.appendChild(tr);
+  });
+}
+
+function populateWicSelect(){
+  const sel=document.getElementById('wicSelect');
+  if(!sel)return;
+  while(sel.options.length>1)sel.remove(1);
+  allWicCenters.forEach(w=>{
+    const o=document.createElement('option');
+    o.value=w.id;
+    o.text=w.city||'';
+    sel.appendChild(o);
+  });
+}
+
+function showWicForm(editId){
+  document.getElementById('wicForm').style.display='block';
+  document.getElementById('wicEditId').value=editId||'';
+  if(!editId){
+    document.getElementById('wicCity').value='';
+    document.getElementById('wicLocation').value='';
+    document.getElementById('wicAddress').value='';
+    ['wicMon','wicTue','wicWed','wicThu','wicFri'].forEach(i=>document.getElementById(i).value='');
+    document.getElementById('wicSat').value='Closed';
+    document.getElementById('wicSun').value='Closed';
+  }
+}
+function cancelWicForm(){document.getElementById('wicForm').style.display='none';}
+
+function editWicCenter(id){
+  const w=allWicCenters.find(x=>x.id===id);
+  if(!w)return;
+  document.getElementById('wicCity').value=w.city||'';
+  document.getElementById('wicLocation').value=w.location||'';
+  document.getElementById('wicAddress').value=w.address||'';
+  document.getElementById('wicMon').value=w.monday||'';
+  document.getElementById('wicTue').value=w.tuesday||'';
+  document.getElementById('wicWed').value=w.wednesday||'';
+  document.getElementById('wicThu').value=w.thursday||'';
+  document.getElementById('wicFri').value=w.friday||'';
+  document.getElementById('wicSat').value=w.saturday||'Closed';
+  document.getElementById('wicSun').value=w.sunday||'Closed';
+  showWicForm(id);
+}
+
+async function saveWicCenter(){
+  const id=document.getElementById('wicEditId').value;
+  const payload={
+    city:document.getElementById('wicCity').value.trim(),
+    location:document.getElementById('wicLocation').value.trim(),
+    address:document.getElementById('wicAddress').value.trim(),
+    monday:document.getElementById('wicMon').value.trim(),
+    tuesday:document.getElementById('wicTue').value.trim(),
+    wednesday:document.getElementById('wicWed').value.trim(),
+    thursday:document.getElementById('wicThu').value.trim(),
+    friday:document.getElementById('wicFri').value.trim(),
+    saturday:document.getElementById('wicSat').value.trim(),
+    sunday:document.getElementById('wicSun').value.trim()
+  };
+  if(!payload.city){alert('City is required / Stadt ist erforderlich');return;}
+  const r=await fetch(id?'/api/wic-centers/'+id:'/api/wic-centers',
+    {method:id?'PUT':'POST',headers:HEADERS,body:JSON.stringify(payload)});
+  if(!r.ok){alert('Error: '+await r.text());return;}
+  cancelWicForm();loadWicCenters();
+}
+
+async function deleteWicCenter(id){
+  if(!confirm('Delete this WIC center? / WIC-Zentrum loeschen?'))return;
+  const r=await fetch('/api/wic-centers/'+id,{method:'DELETE',headers:HEADERS});
+  if(!r.ok){alert('Error: '+await r.text());return;}
+  loadWicCenters();
+}
+
+async function loadWicCoverage(){
+  const date=document.getElementById('wicDate').value;
+  const wicId=document.getElementById('wicSelect').value;
+  if(!date||!wicId){alert('Please select date and WIC center / Datum und WIC-Zentrum auswaehlen');return;}
+  const r=await fetch('/api/wic-coverage?date='+date+'&wic_id='+wicId,{headers:{'X-API-Key':SESSION_TOKEN}});
+  if(!r.ok){alert('Error loading coverage / Fehler beim Laden');return;}
+  renderWicCoverage(await r.json());
+}
+
+function renderWicCoverage(data){
+  const covered=data.agents.filter(a=>a.covered).length;
+  const sample=data.agents[0]||{};
+  document.getElementById('wicCoverageInfo').textContent=
+    data.wic.name+' — '+data.date+
+    (data.hours_str?' — '+(data.hours_str):'')+(data.hours_str===''?' — Closed / Geschlossen':'')+
+    ' | Covered / Abgedeckt: '+covered+'/'+data.agents.length;
+  const body=document.getElementById('wicCoverageBody');body.innerHTML='';
+  data.agents.forEach(a=>{
+    const tr=document.createElement('tr');
+    if(a.covered)tr.style.background='#00C85110';
+    else if(a.checkin_time)tr.style.background='#FF174410';
+    const cin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
+    const cout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
+    tr.innerHTML='<td><b>'+a.full_name+'</b></td>'+
+      '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
+      '<td>'+cin+'</td><td>'+cout+'</td>'+
+      '<td>'+a.wic_open+'</td><td>'+a.wic_close+'</td>'+
+      '<td><span class="pill '+(a.covered?'ACTIVE':'EMERGENCY')+'">'+
+        (a.covered?'YES / JA':'NO / NEIN')+'</span></td>';
+    body.appendChild(tr);
+  });
+}
+
+function exportWicXlsx(){
+  const date=document.getElementById('wicDate').value;
+  const wicId=document.getElementById('wicSelect').value;
+  if(!date||!wicId){alert('Please select date and WIC center / Datum und WIC-Zentrum auswaehlen');return;}
+  window.open('/api/wic-coverage/export/xlsx?date='+date+'&wic_id='+wicId+'&token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+
+// Init — fetch a short-lived session token first; the master API key never reaches the browser
+async function initDashboard(){
+  try{
+    const sr=await fetch('/api/session');
+    const sd=await sr.json();
+    SESSION_TOKEN=sd.token;
+    HEADERS['X-API-Key']=SESSION_TOKEN;
+  }catch(e){console.error('Session init failed:',e);}
+  fetch('/api/attendance',{headers:HEADERS}).then(r=>r.json()).then(d=>{if(Array.isArray(d)){allAgents=d;renderLive(d);updateCounters(d);}}).catch(e=>console.error('Attendance load error:',e));
+  connectWS();
+  loadTeamDropdowns();
+  document.getElementById('wicDate').value=new Date().toISOString().split('T')[0];
+  const _savedTheme=localStorage.getItem('kiosk_theme');
+  if(_savedTheme==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='\\u{1F319} Dunkel';}
+}
+initDashboard();
 </script>
 </body>
 </html>"""
