@@ -1,5 +1,5 @@
-﻿# main_kiosk.py — Shift Kiosk Client Application
-# Language: English / German | Version: 2.1.1
+# main_kiosk.py — Shift Kiosk Client Application
+# Language: Configurable (DE / EN) | Version: 2.1.1
 # Phase 1: Fullscreen startup block
 # Phase 2: Floating widget after ON SHIFT
 # v2.1.1 — Added drag&drop and clock-click toggle buttons
@@ -26,11 +26,181 @@ except ImportError:
     subprocess.call([sys.executable, "-m", "pip", "install", "requests", "--quiet"])
     import requests
 
-BASE_DIR    = Path("C:/ShiftKiosk/kiosk")
+BASE_DIR    = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.ini"
 QUEUE_FILE  = BASE_DIR / "pending_queue.json"
 LOG_FILE    = BASE_DIR / "kiosk.log"
 BASE_DIR.mkdir(parents=True, exist_ok=True)
+
+STRINGS = {
+    "de": {
+        # Buttons — main screen
+        "btn_on_shift":              "Schicht beginnen",
+        "btn_sick_leave":            "Krankmeldung",
+        "btn_off":                   "Abmelden",
+        "btn_emergency":             "Notfall",
+        # Buttons — widget (after shift started)
+        "btn_sick_leave_widget":     "Krankmeldung einreichen",
+        "btn_emergency_widget":      "Notfall melden",
+        "btn_off_widget":            "Schicht beenden",
+        # Window title
+        "window_title":              "Schichtverwaltung",
+        # Status labels
+        "status_on_shift":           "Schicht aktiv",
+        "status_sick":               "Krankmeldung aktiv",
+        "status_off":                "Abgemeldet",
+        "status_emergency":          "Notfall gemeldet",
+        # Dialogs
+        "emergency_prompt":          "Bitte beschreiben Sie den Notfall:",
+        "emergency_title":           "Notfall melden",
+        "confirm_off_title":         "Schicht beenden",
+        "confirm_off_message":       "Möchten Sie Ihre Schicht wirklich beenden?",
+        "confirm_sick_title":        "Krankmeldung",
+        "confirm_sick_message":      "Möchten Sie sich krankmelden? Sie werden abgemeldet.",
+        "confirm_yes":               "Ja",
+        "confirm_no":                "Abbrechen",
+        # Auto-logout warning overlay
+        "autologout_title":          "Automatische Abmeldung",
+        "autologout_message":        "Sie werden in {seconds} Sekunden automatisch abgemeldet.",
+        "autologout_cancel":         "Angemeldet bleiben",
+        # Timer display
+        "shift_duration_label":      "Schichtdauer",
+        "shift_remaining_label":     "Verbleibende Zeit",
+        # Error messages
+        "error_server":              "Verbindung zum Server nicht möglich. Daten werden lokal gespeichert.",
+        "error_required_field":      "Dieses Feld ist erforderlich.",
+        # Phase 1 subtitle
+        "subtitle":                  "Bitte Schichtstatus wählen",
+        # Holiday banner
+        "holiday_banner":            "Feiertag: {name}",
+        # ON_SHIFT confirm dialog
+        "confirm_on_shift_title":    "Schicht beginnen",
+        "confirm_on_shift_message":  "Möchten Sie Ihre Schicht beginnen?",
+        # EMERGENCY confirm dialog
+        "confirm_emergency_title":   "Notfall melden",
+        "confirm_emergency_message": "Möchten Sie einen Notfall melden?",
+        # Feedback messages
+        "feedback_ok":               "Gesendet",
+        "feedback_offline":          "Offline — lokal gespeichert",
+        # Auto-logout overlay body text
+        "autologout_body":           "Sie arbeiten seit 9 Stunden.\nIhre Sitzung wird automatisch beendet.",
+        # Queue indicator
+        "queue_pending":             "  {n} ausstehend – erneuter Versuch läuft",
+        # Pause button — Phase1 grid and Phase2 widget
+        "btn_pause":                 "Pause",
+        "btn_pause_end":             "Pause beenden",
+        # Pause confirm dialogs
+        "confirm_pause_title":       "Pause",
+        "confirm_pause_message":     "Möchten Sie eine Pause machen?",
+        "confirm_pause_end_title":   "Pause beenden",
+        "confirm_pause_end_message": "Möchten Sie die Pause beenden?",
+        # Work-location dialog (F1)
+        "location_dialog_title":     "Schicht beginnen",
+        "location_dialog_question":  "Von wo arbeiten Sie heute?",
+        "btn_wic_center":            "WIC Center",
+        "btn_home_office":           "Home Office",
+    },
+    "en": {
+        # Buttons — main screen
+        "btn_on_shift":              "Start Shift",
+        "btn_sick_leave":            "Report Sick Leave",
+        "btn_off":                   "Sign Out",
+        "btn_emergency":             "Report Emergency",
+        # Buttons — widget (after shift started)
+        "btn_sick_leave_widget":     "Submit Sick Leave",
+        "btn_emergency_widget":      "Report Emergency",
+        "btn_off_widget":            "End Shift",
+        # Window title
+        "window_title":              "Shift Management",
+        # Status labels
+        "status_on_shift":           "Shift Active",
+        "status_sick":               "Sick Leave Active",
+        "status_off":                "Signed Out",
+        "status_emergency":          "Emergency Reported",
+        # Dialogs
+        "emergency_prompt":          "Please describe the emergency:",
+        "emergency_title":           "Report Emergency",
+        "confirm_off_title":         "End Shift",
+        "confirm_off_message":       "Are you sure you want to end your shift?",
+        "confirm_sick_title":        "Sick Leave",
+        "confirm_sick_message":      "Do you want to report sick leave? You will be signed out.",
+        "confirm_yes":               "Yes",
+        "confirm_no":                "Cancel",
+        # Auto-logout warning overlay
+        "autologout_title":          "Automatic Sign-Out",
+        "autologout_message":        "You will be automatically signed out in {seconds} seconds.",
+        "autologout_cancel":         "Stay Signed In",
+        # Timer display
+        "shift_duration_label":      "Shift Duration",
+        "shift_remaining_label":     "Remaining Time",
+        # Error messages
+        "error_server":              "Unable to connect to server. Data will be saved locally.",
+        "error_required_field":      "This field is required.",
+        # Phase 1 subtitle
+        "subtitle":                  "Please select your shift status",
+        # Holiday banner
+        "holiday_banner":            "Public Holiday: {name}",
+        # ON_SHIFT confirm dialog
+        "confirm_on_shift_title":    "Start Shift",
+        "confirm_on_shift_message":  "Do you want to start your shift?",
+        # EMERGENCY confirm dialog
+        "confirm_emergency_title":   "Report Emergency",
+        "confirm_emergency_message": "Do you want to report an emergency?",
+        # Feedback messages
+        "feedback_ok":               "Submitted",
+        "feedback_offline":          "Offline — saved locally",
+        # Auto-logout overlay body text
+        "autologout_body":           "You have been working for 9 hours.\nYour session will end automatically.",
+        # Queue indicator
+        "queue_pending":             "  {n} pending — retrying...",
+        # Pause button — Phase1 grid and Phase2 widget
+        "btn_pause":                 "Pause",
+        "btn_pause_end":             "End Pause",
+        # Pause confirm dialogs
+        "confirm_pause_title":       "Pause",
+        "confirm_pause_message":     "Do you want to take a break?",
+        "confirm_pause_end_title":   "End Pause",
+        "confirm_pause_end_message": "Do you want to end your pause?",
+        # Work-location dialog (F1)
+        "location_dialog_title":     "Start Shift",
+        "location_dialog_question":  "Where are you working today?",
+        "btn_wic_center":            "WIC Center",
+        "btn_home_office":           "Home Office",
+    },
+}
+
+
+def get_lang():
+    config = configparser.ConfigParser()
+    try:
+        config.read(CONFIG_FILE, encoding="utf-8")
+        lang = config.get("settings", "language", fallback="auto").strip().lower()
+    except Exception:
+        lang = "auto"
+    if lang in ("de", "en"):
+        return lang
+    # auto-detect from Windows UI language
+    try:
+        lang_id = ctypes.windll.kernel32.GetUserDefaultUILanguage()
+        primary = lang_id & 0x3FF
+        return "de" if primary == 0x07 else "en"
+    except Exception:
+        return "en"
+
+
+def t(key):
+    return STRINGS.get(get_lang(), STRINGS["de"]).get(key, f"[{key}]")
+
+
+_CONFIRM_MAP = {
+    "ON_SHIFT":   ("confirm_on_shift_title",   "confirm_on_shift_message"),
+    "SICK_LEAVE": ("confirm_sick_title",        "confirm_sick_message"),
+    "EMERGENCY":  ("confirm_emergency_title",   "confirm_emergency_message"),
+    "OFF":        ("confirm_off_title",         "confirm_off_message"),
+    "PAUSE":      ("confirm_pause_title",       "confirm_pause_message"),
+    "PAUSE_END":  ("confirm_pause_end_title",   "confirm_pause_end_message"),
+}
+
 
 def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -55,6 +225,7 @@ BTN_ON        = "#00C851"
 BTN_SICK      = "#FFD600"
 BTN_OFF       = "#2196F3"
 BTN_EMERG     = "#FF1744"
+BTN_PAUSE     = "#FF8C00"
 TEXT_COLOR    = "#FFFFFF"
 SUBTEXT_COLOR = "#8B949E"
 
@@ -116,9 +287,20 @@ def http_health():
     except Exception:
         return False
 
-def send_status(status, note=""):
+def get_today_holiday():
+    try:
+        r = requests.get(f"{SERVER_URL}/api/today-holiday",
+                         headers={"X-API-Key": API_KEY}, timeout=4, verify=False)
+        if r.status_code == 200:
+            d = r.json()
+            return d.get("holiday", False), d.get("name", "")
+    except Exception as e:
+        log(f"Holiday check error: {e}")
+    return False, ""
+
+def send_status(status, note="", work_location=""):
     payload = {"agent_username": USERNAME, "agent_hostname": HOSTNAME,
-               "status": status, "note": note,
+               "status": status, "note": note, "work_location": work_location,
                "timestamp": datetime.now().isoformat(), "client_version": "2.1.1"}
     if http_health():
         ok, _ = http_post(payload)
@@ -127,6 +309,49 @@ def send_status(status, note=""):
             return True
     queue_add(payload)
     return False
+
+def _ask_work_location(parent):
+    """Show modal dialog asking WIC Center or Home Office. Returns 'WIC' | 'HOME_OFFICE' | None."""
+    result = {"value": None}
+    dlg = tk.Toplevel(parent)
+    dlg.title(t("location_dialog_title"))
+    dlg.configure(bg=BG_COLOR)
+    dlg.resizable(False, False)
+    dlg.grab_set()
+
+    dlg.update_idletasks()
+    w, h = 420, 220
+    sw = dlg.winfo_screenwidth(); sh = dlg.winfo_screenheight()
+    dlg.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+
+    tk.Label(dlg, text=t("location_dialog_question"),
+             bg=BG_COLOR, fg=TEXT_COLOR,
+             font=("Segoe UI", 14, "bold")).pack(pady=(28, 18))
+
+    btn_frame = tk.Frame(dlg, bg=BG_COLOR)
+    btn_frame.pack()
+
+    def _pick(val):
+        result["value"] = val
+        dlg.destroy()
+
+    tk.Button(btn_frame, text=t("btn_wic_center"),
+              bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+              width=14, height=2, relief="flat", cursor="hand2",
+              command=lambda: _pick("WIC")).pack(side="left", padx=10)
+    tk.Button(btn_frame, text=t("btn_home_office"),
+              bg=BTN_OFF, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+              width=14, height=2, relief="flat", cursor="hand2",
+              command=lambda: _pick("HOME_OFFICE")).pack(side="left", padx=10)
+
+    tk.Button(dlg, text=t("confirm_no"),
+              bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 10),
+              relief="flat", cursor="hand2",
+              command=dlg.destroy).pack(pady=(14, 0))
+
+    parent.wait_window(dlg)
+    return result["value"]
+
 
 def _retry_worker():
     while True:
@@ -212,10 +437,17 @@ class Phase1Kiosk:
         self._build_ui()
         self._bind_exit()
         self._start_clock()
+        is_hol, hol_name = get_today_holiday()
+        if is_hol:
+            self.holiday_lbl.config(
+                text=f"  {t('holiday_banner').format(name=hol_name)}  ",
+                pady=8
+            )
+            log(f"Holiday banner shown: {hol_name}")
 
     def _setup_window(self):
         r = self.root
-        r.title("Shift Kiosk"); r.configure(bg=BG_COLOR)
+        r.title(t("window_title")); r.configure(bg=BG_COLOR)
         r.attributes("-fullscreen", True); r.attributes("-topmost", True)
         r.overrideredirect(True); r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.focus_force()
@@ -231,20 +463,24 @@ class Phase1Kiosk:
         self.date_lbl.pack(pady=2)
         self.clock_lbl = tk.Label(hdr, text="", font=("Segoe UI", 46, "bold"), bg=BG_COLOR, fg=TEXT_COLOR)
         self.clock_lbl.pack(pady=6)
-        tk.Label(hdr, text="Please select your shift status  /  Bitte Schichtstatus waehlen",
+        tk.Label(hdr, text=t("subtitle"),
                  font=("Segoe UI", 14), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=(8,0))
-        bw, bh = 220, 120
-        bx_start = (sw - (3*bw + 2*24)) // 2
+        self.holiday_lbl = tk.Label(hdr, text="", font=("Segoe UI", 13, "bold"),
+                                    bg="#FFD600", fg="#0D1117", padx=24, pady=0)
+        self.holiday_lbl.pack(pady=0)
+        bw, bh = 200, 120
+        bx_start = (sw - (4*bw + 3*20)) // 2
         by = sh // 3 + 30
-        for i, (label, color, status) in enumerate([
-            ("ON SHIFT\nIm Dienst", BTN_ON, "ON_SHIFT"),
-            ("SICK LEAVE\nKrankmeldung", BTN_SICK, "SICK_LEAVE"),
-            ("EMERGENCY\nNotfall", BTN_EMERG, "EMERGENCY")
+        for i, (label_key, color, status) in enumerate([
+            ("btn_on_shift",  BTN_ON,    "ON_SHIFT"),
+            ("btn_sick_leave", BTN_SICK,  "SICK_LEAVE"),
+            ("btn_pause",     BTN_PAUSE, "PAUSE"),
+            ("btn_emergency", BTN_EMERG, "EMERGENCY"),
         ]):
-            tk.Button(r, text=label, font=("Segoe UI", 14, "bold"), bg=color, fg=TEXT_COLOR,
+            tk.Button(r, text=t(label_key), font=("Segoe UI", 14, "bold"), bg=color, fg=TEXT_COLOR,
                       activebackground=color, activeforeground=TEXT_COLOR, relief="flat", bd=0,
-                      cursor="hand2", wraplength=200, command=lambda s=status: self._on_button(s)
-                      ).place(x=bx_start + i*(bw+24), y=by, width=bw, height=bh)
+                      cursor="hand2", wraplength=190, command=lambda s=status: self._on_button(s)
+                      ).place(x=bx_start + i*(bw+20), y=by, width=bw, height=bh)
         self.feedback_lbl = tk.Label(r, text="", font=("Segoe UI", 15, "bold"), bg=BG_COLOR, fg="#00ff88")
         self.feedback_lbl.place(x=sw//2-320, y=by+bh+20, width=640, height=40)
         self.queue_lbl = tk.Label(r, text="", font=("Segoe UI", 11), bg=BG_COLOR, fg="#FFD600")
@@ -252,10 +488,8 @@ class Phase1Kiosk:
         self.overlay = tk.Frame(r, bg="#FFD600")
         self.overlay.place(x=0, y=0, width=sw, height=sh)
         self.overlay.place_forget()
-        tk.Label(self.overlay, text=(
-            "You have been working for 9 hours.\nYour session will end automatically.\n\n"
-            "Sie arbeiten seit 9 Stunden.\nIhre Sitzung wird automatisch beendet."
-        ), font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
+        tk.Label(self.overlay, text=t("autologout_body"),
+                 font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
         self.countdown_lbl = tk.Label(self.overlay, text="", font=("Segoe UI", 64, "bold"), bg="#FFD600", fg="#0D1117")
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
@@ -266,18 +500,26 @@ class Phase1Kiosk:
             self.clock_lbl.config(text=now.strftime("%H:%M:%S"))
             self.date_lbl.config(text=now.strftime("%A, %d. %B %Y"))
             n = len(queue_load())
-            self.queue_lbl.config(text=f"  {n} pending — retrying..." if n else "")
+            self.queue_lbl.config(text=t("queue_pending").format(n=n) if n else "")
             self.root.after(1000, tick)
         tick()
 
     def _on_button(self, status):
-        if not messagebox.askyesno("Confirm / Bestaetigen", f"Are you sure? / Sind Sie sicher?\n\n  {status}", parent=self.root):
-            return
+        work_location = ""
+        if status == "ON_SHIFT":
+            loc = _ask_work_location(self.root)
+            if loc is None:
+                return
+            work_location = loc
+        else:
+            title_key, msg_key = _CONFIRM_MAP.get(status, ("confirm_on_shift_title", "confirm_on_shift_message"))
+            if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
+                return
         note = ""
         if status == "EMERGENCY":
-            note = simpledialog.askstring("Emergency / Notfall", "Please describe:\nBitte beschreiben:", parent=self.root) or ""
-        ok = send_status(status, note)
-        self._show_feedback("Submitted / Gesendet" if ok else "Offline - saved locally / Offline gespeichert",
+            note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
+        ok = send_status(status, note, work_location)
+        self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             "#00C851" if ok else "#FFD600")
         self.root.after(2000, lambda: self._post_action(status))
 
@@ -310,7 +552,7 @@ class Phase1Kiosk:
         countdown()
 
     def _do_auto_logout(self):
-        send_status("AUTO_LOGOUT", "Agent did not log off / Agent hat sich nicht abgemeldet")
+        send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
     def _bind_exit(self):
@@ -337,6 +579,8 @@ class Phase2Widget:
         self._drag_x = 0
         self._drag_y = 0
         self._drag_moved = False
+        self._paused = False
+        self.pause_btn = None
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -345,8 +589,8 @@ class Phase2Widget:
     def _setup_window(self):
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
-        W, H = 520, 80
-        r.title("Shift Kiosk"); r.configure(bg="#1a1a2e")
+        W, H = 640, 80
+        r.title(t("window_title")); r.configure(bg="#1a1a2e")
         r.overrideredirect(True); r.attributes("-topmost", True)
         r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.geometry(f"{W}x{H}+{(sw-W)//2}+{sh-H-40}")
@@ -380,17 +624,20 @@ class Phase2Widget:
         self.separator.pack(side="left", fill="y", padx=4)
         self.btn_frame = tk.Frame(main_frame, bg="#1a1a2e")
         self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
-        for i, (label, color, status) in enumerate([
-            ("SICK LEAVE\nKrankmeldung", BTN_SICK,  "SICK_LEAVE"),
-            ("EMERGENCY\nNotfall",       BTN_EMERG, "EMERGENCY"),
-            ("OFF\nAbgemeldet",          BTN_OFF,   "OFF"),
+        for i, (label_key, color, status) in enumerate([
+            ("btn_sick_leave_widget", BTN_SICK,  "SICK_LEAVE"),
+            ("btn_emergency_widget",  BTN_EMERG, "EMERGENCY"),
+            ("btn_pause",            BTN_PAUSE, "PAUSE"),
+            ("btn_off_widget",        BTN_OFF,   "OFF"),
         ]):
-            tk.Button(self.btn_frame, text=label, font=("Segoe UI", 9, "bold"),
-                      bg=color, fg=TEXT_COLOR, activebackground=color, activeforeground=TEXT_COLOR,
-                      relief="flat", bd=0, cursor="hand2", wraplength=110,
-                      command=lambda s=status: self._on_button(s)
-                      ).grid(row=0, column=i, padx=3, pady=2, sticky="nsew", ipady=4)
+            btn = tk.Button(self.btn_frame, text=t(label_key), font=("Segoe UI", 9, "bold"),
+                            bg=color, fg=TEXT_COLOR, activebackground=color, activeforeground=TEXT_COLOR,
+                            relief="flat", bd=0, cursor="hand2", wraplength=110,
+                            command=lambda s=status: self._on_button(s))
+            btn.grid(row=0, column=i, padx=3, pady=2, sticky="nsew", ipady=4)
             self.btn_frame.grid_columnconfigure(i, weight=1)
+            if status == "PAUSE":
+                self.pause_btn = btn
 
     def _drag_start(self, event):
         self._drag_x = event.x_root - self.root.winfo_x()
@@ -415,7 +662,7 @@ class Phase2Widget:
         else:
             self.separator.pack(side="left", fill="y", padx=4)
             self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
-            self.root.geometry("520x80")
+            self.root.geometry("640x80")
         self.buttons_visible = not self.buttons_visible
 
     def update_clock(self):
@@ -431,11 +678,32 @@ class Phase2Widget:
         _start_auto_timer(lambda: self.root.after(0, self.trigger_auto_logout))
 
     def _on_button(self, status):
-        if not messagebox.askyesno("Confirm / Bestaetigen", f"Are you sure? / Sind Sie sicher?\n\n  {status}", parent=self.root):
+        if status == "PAUSE":
+            if not self._paused:
+                title_key, msg_key = _CONFIRM_MAP["PAUSE"]
+                if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
+                    return
+                ok = send_status("PAUSE")
+                self._paused = True
+                if self.pause_btn:
+                    self.pause_btn.config(text=t("btn_pause_end"))
+                log(f"Phase2 PAUSE online={ok}")
+            else:
+                title_key, msg_key = _CONFIRM_MAP["PAUSE_END"]
+                if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
+                    return
+                ok = send_status("ON_SHIFT")
+                self._paused = False
+                if self.pause_btn:
+                    self.pause_btn.config(text=t("btn_pause"))
+                log(f"Phase2 PAUSE_END → ON_SHIFT online={ok}")
+            return
+        title_key, msg_key = _CONFIRM_MAP.get(status, ("confirm_off_title", "confirm_off_message"))
+        if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
             return
         note = ""
         if status == "EMERGENCY":
-            note = simpledialog.askstring("Emergency / Notfall", "Please describe:\nBitte beschreiben:", parent=self.root) or ""
+            note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
         _cancel_auto_timer()
         ok = send_status(status, note)
         log(f"Phase2 status sent: {status} online={ok}")
@@ -454,10 +722,8 @@ class Phase2Widget:
         self.warn_win = tk.Toplevel(self.root)
         self.warn_win.overrideredirect(True); self.warn_win.attributes("-topmost", True)
         self.warn_win.configure(bg="#FFD600"); self.warn_win.geometry(f"{sw}x{sh}+0+0")
-        tk.Label(self.warn_win, text=(
-            "You have been working for 9 hours.\nYour session will end automatically.\n\n"
-            "Sie arbeiten seit 9 Stunden.\nIhre Sitzung wird automatisch beendet."
-        ), font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
+        tk.Label(self.warn_win, text=t("autologout_body"),
+                 font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
         self.countdown_lbl = tk.Label(self.warn_win, text="", font=("Segoe UI", 64, "bold"), bg="#FFD600", fg="#0D1117")
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
@@ -469,7 +735,7 @@ class Phase2Widget:
         countdown()
 
     def _do_auto_logout(self):
-        send_status("AUTO_LOGOUT", "Agent did not log off / Agent hat sich nicht abgemeldet")
+        send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
     def _bind_exit(self):

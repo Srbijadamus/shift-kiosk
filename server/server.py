@@ -222,6 +222,7 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              WHEN sl.status IN ('OFF','AUTO_LOGOUT') THEN 'DONE'
              WHEN sl.status='EMERGENCY' THEN 'EMERGENCY'
              WHEN sl.status='SICK_LEAVE' THEN 'SICK'
+             WHEN sl.status='PAUSE' THEN 'PAUSE'
              WHEN sl.status='ON_SHIFT' THEN 'ACTIVE'
              ELSE 'NOT_CHECKED_IN'
            END AS attendance_status,
@@ -229,11 +230,12 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              ISNULL(last_off.agent_timestamp, GETDATE())) AS minutes_on_shift,
            sl.note AS status_note,
            ISNULL(sl.emergency_acked, 0) AS emergency_acked,
-           sl.emergency_acked_by, sl.id AS status_log_id
+           sl.emergency_acked_by, sl.id AS status_log_id,
+           ISNULL(sl.work_location, '') AS work_location
            FROM agents a
            LEFT JOIN (
              SELECT agent_username, agent_id, status, agent_timestamp, note,
-                    emergency_acked, emergency_acked_by, id,
+                    emergency_acked, emergency_acked_by, id, work_location,
                     ROW_NUMBER() OVER (PARTITION BY agent_username ORDER BY agent_timestamp DESC, id DESC) AS rn
              FROM status_log
              WHERE CAST(agent_timestamp AS DATE) = {d}
@@ -1215,8 +1217,10 @@ td{padding:7px 14px;font-size:.82rem}
 .EMERGENCY{background:#FF174420;color:#FF1744;border:1px solid #FF1744;animation:blink 1.5s infinite}
 .AUTO_LOGOUT{background:#FF174420;color:#FF1744;border:1px solid #FF1744}
 .NOT_CHECKED_IN{background:#55555520;color:#aaa;border:1px solid #666}
+.PAUSE{background:#FF8C0020;color:#FF8C00;border:1px solid #FF8C00}
 tr.emergency-row{background:#FF174410}
 tr.not-checked-row{background:#1a1a1a}
+tr.pause-row{background:#FF8C0008}
 .warn-icon{color:#FFD600;font-size:.85rem}
 .action-btn{padding:3px 10px;border-radius:5px;border:none;cursor:pointer;font-size:.75rem;font-weight:600;margin-left:4px}
 .btn-checkin{background:#00C851;color:#000}
@@ -1311,6 +1315,7 @@ body.light .wa-days{color:#57606a}
   <div class="counter c-off" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Abwesend</span><br><span id="cnt-off">0</span></div>
   <div class="counter c-emerg" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Notfall</span><br><span id="cnt-emerg">0</span></div>
   <div class="counter c-notchecked" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Nicht eingecheckt</span><br><span id="cnt-notchecked">0</span></div>
+  <div class="counter" style="background:#FF8C0015;border-color:#FF8C00" onclick="filterByStatus('PAUSE')"><span data-i18n="cnt_pause_lbl">Pause</span><br><span id="cnt-pause">0</span></div>
 </div>
 <div class="tabs">
   <div class="tab active" id="tab-btn-live" onclick="switchTab('live')" data-i18n="tab_live">🟢 Anwesenheit</div>
@@ -1336,6 +1341,7 @@ body.light .wa-days{color:#57606a}
       <option value="DONE" data-i18n="opt_off">Abwesend</option>
       <option value="EMERGENCY" data-i18n="opt_emergency">Notfall</option>
       <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto-Abmeldung</option>
+      <option value="PAUSE" data-i18n="opt_pause">Pause</option>
     </select></label>
     <label><span data-i18n="lbl_agent">Agent</span>: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" data-i18n-ph="ph_search_name" placeholder="Name suchen" style="width:160px"></label>
     <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
@@ -1511,14 +1517,14 @@ de:{
   banner_emergency:'🚨 NOTFALL — zum Anzeigen klicken',
   banner_reconnect:'⚠ Verbindung getrennt — wird wiederhergestellt…',
   cnt_on_lbl:'Im Dienst',cnt_sick_lbl:'Krank',cnt_off_lbl:'Abwesend',
-  cnt_emerg_lbl:'Notfall',cnt_notchecked_lbl:'Nicht eingecheckt',
+  cnt_emerg_lbl:'Notfall',cnt_notchecked_lbl:'Nicht eingecheckt',cnt_pause_lbl:'Pause',
   tab_live:'🟢 Anwesenheit',tab_summary:'🔷 Schicht\xFCbersicht',
   tab_import:'📤 Import / Admin',tab_audit:'📋 Protokoll',
   tab_wic:'🏪 WIC-Bericht',tab_wicagents:'👥 WIC Agenten',
   lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
   lbl_status:'Status',opt_all:'Alle',
   opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
-  opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',
+  opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',opt_pause:'Pause',
   lbl_agent:'Agent',ph_search_name:'Name suchen',
   lbl_performed_by:'Durchgef\xFChrt von',ph_your_name:'Ihr Name',
   btn_export_csv:'📥 Export CSV',
@@ -1552,7 +1558,7 @@ de:{
   btn_load:'🔍 Laden',btn_export_excel:'📥 Excel exportieren',
   th_wic_open:'WIC \xD6ffnung',th_wic_close:'WIC Schlie\xDFung',th_covered:'Abgedeckt',
   s_not_checked:'Nicht eingecheckt',s_active:'Aktiv',s_done:'Abwesend',
-  s_sick:'Krankmeldung',s_emergency:'Notfall',s_auto_logout:'Auto-Abmeldung',
+  s_sick:'Krankmeldung',s_emergency:'Notfall',s_auto_logout:'Auto-Abmeldung',s_pause:'Pause',
   raw_on_shift:'Im Dienst',raw_off:'Abgemeldet',raw_auto_logout:'Auto-Abmeldung',
   raw_sick_leave:'Krank',raw_emergency:'Notfall',raw_none:'Nicht eingestempelt',
   btn_checkin:'Einchecken',btn_logoff:'Abmelden',
@@ -1590,14 +1596,14 @@ en:{
   banner_emergency:'🚨 EMERGENCY — click to view',
   banner_reconnect:'⚠ Connection lost — reconnecting…',
   cnt_on_lbl:'On Shift',cnt_sick_lbl:'Sick',cnt_off_lbl:'Off',
-  cnt_emerg_lbl:'Emergency',cnt_notchecked_lbl:'Not checked in',
+  cnt_emerg_lbl:'Emergency',cnt_notchecked_lbl:'Not checked in',cnt_pause_lbl:'Pause',
   tab_live:'🟢 Live',tab_summary:'🔷 Shift Summary',
   tab_import:'📤 Import / Admin',tab_audit:'📋 Audit Log',
   tab_wic:'🏪 WIC Coverage',tab_wicagents:'👥 WIC Agents',
   lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
   lbl_status:'Status',opt_all:'All',
   opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
-  opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',
+  opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',opt_pause:'Pause',
   lbl_agent:'Agent',ph_search_name:'Search name',
   lbl_performed_by:'Performed by',ph_your_name:'Your name',
   btn_export_csv:'📥 Export CSV',
@@ -1631,7 +1637,7 @@ en:{
   btn_load:'🔍 Load',btn_export_excel:'📥 Export Excel',
   th_wic_open:'WIC Open',th_wic_close:'WIC Close',th_covered:'Covered',
   s_not_checked:'Not Checked In',s_active:'Active',s_done:'Off',
-  s_sick:'Sick Leave',s_emergency:'Emergency',s_auto_logout:'Auto Logout',
+  s_sick:'Sick Leave',s_emergency:'Emergency',s_auto_logout:'Auto Logout',s_pause:'Pause',
   raw_on_shift:'On Shift',raw_off:'Checked Out',raw_auto_logout:'Auto Logout',
   raw_sick_leave:'Sick',raw_emergency:'Emergency',raw_none:'Not checked in',
   btn_checkin:'Check In',btn_logoff:'Log Off',
@@ -1665,7 +1671,7 @@ let LANG=localStorage.getItem('dash_lang')||'de';
 function t(key){return(I18N[LANG]||I18N.de)[key]||'['+key+']';}
 function locale(){return LANG==='de'?'de-DE':'en-GB';}
 function rawStatusKey(code){return{ON_SHIFT:'raw_on_shift',OFF:'raw_off',AUTO_LOGOUT:'raw_auto_logout',SICK_LEAVE:'raw_sick_leave',EMERGENCY:'raw_emergency'}[code]||'raw_none';}
-function attStatusKey(code){return{NOT_CHECKED_IN:'s_not_checked',ACTIVE:'s_active',DONE:'s_done',SICK:'s_sick',EMERGENCY:'s_emergency',AUTO_LOGOUT:'s_auto_logout'}[code]||'s_not_checked';}
+function attStatusKey(code){return{NOT_CHECKED_IN:'s_not_checked',ACTIVE:'s_active',DONE:'s_done',SICK:'s_sick',EMERGENCY:'s_emergency',AUTO_LOGOUT:'s_auto_logout',PAUSE:'s_pause'}[code]||'s_not_checked';}
 function setLang(lang){
   LANG=lang;localStorage.setItem('dash_lang',lang);
   document.getElementById('btnDE').style.opacity=lang==='de'?'1':'0.5';
@@ -1734,6 +1740,7 @@ function renderLive(agents){
     if(emerg)hasEmerg=true;
     const tr=document.createElement('tr');
     if(emerg)tr.className='emergency-row';
+    else if(a.attendance_status==='PAUSE')tr.className='pause-row';
     else if(a.attendance_status==='NOT_CHECKED_IN')tr.className='not-checked-row';
 
     const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
@@ -1759,10 +1766,15 @@ function renderLive(agents){
       actions=`<button class="action-btn btn-ack" onclick="ackEmergency(${a.status_log_id})">${t('btn_ack_emergency')}</button>`;
     }
 
+    const locBadge=a.work_location==='WIC'
+      ?'<span class="pill" style="background:#00C85115;color:#00C851;border:1px solid #00C851;margin-left:5px">WIC</span>'
+      :a.work_location==='HOME_OFFICE'
+        ?'<span class="pill" style="background:#2196F315;color:#2196F3;border:1px solid #2196F3;margin-left:5px">Home Office</span>'
+        :'';
     tr.innerHTML=
       '<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
-      '<td><span class="pill '+(a.attendance_status||'')+'">'+t(attStatusKey(a.attendance_status||'NOT_CHECKED_IN'))+'</span></td>'+
+      '<td><span class="pill '+(a.attendance_status||'')+'">'+t(attStatusKey(a.attendance_status||'NOT_CHECKED_IN'))+'</span>'+((['ACTIVE','PAUSE'].includes(a.attendance_status))?locBadge:'')+'</td>'+
       '<td>'+checkin+'</td>'+
       '<td>'+onShift+'</td>'+
       '<td>'+checkout+'</td>'+
@@ -1784,6 +1796,7 @@ function updateCounters(agents){
   document.getElementById('cnt-off').textContent=cnt['DONE']||0;
   document.getElementById('cnt-emerg').textContent=cnt['EMERGENCY']||0;
   document.getElementById('cnt-notchecked').textContent=cnt['NOT_CHECKED_IN']||0;
+  document.getElementById('cnt-pause').textContent=cnt['PAUSE']||0;
 }
 
 async function manualCheckin(agentId){
