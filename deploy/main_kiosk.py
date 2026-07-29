@@ -94,11 +94,22 @@ STRINGS = {
         "confirm_pause_message":     "Möchten Sie eine Pause machen?",
         "confirm_pause_end_title":   "Pause beenden",
         "confirm_pause_end_message": "Möchten Sie die Pause beenden?",
-        # Work-location dialog (F1)
+        # Work-location dialog (F1) — legacy strings kept for reference
         "location_dialog_title":     "Schicht beginnen",
         "location_dialog_question":  "Von wo arbeiten Sie heute?",
         "btn_wic_center":            "WIC Center",
         "btn_home_office":           "Home Office",
+        # Server-driven location dialog (new)
+        "loc_error_title":           "Anmeldefehler",
+        "loc_error_unknown":         "Dieser Computer ist nicht im System registriert.\nBitte wenden Sie sich an Ihren Vorgesetzten.",
+        "loc_error_server":          "Server nicht erreichbar. Bitte Verbindung prüfen.",
+        "loc_select_title":          "Standort wählen",
+        "loc_select_prompt":         "Wo arbeiten Sie heute?",
+        "loc_confirm_center_title":  "WIC-Zentrum bestätigen",
+        "loc_confirm_center_msg":    "Zugewiesenes WIC-Zentrum:\n{name} ({role})\n\nBestätigen?",
+        "loc_home_office":           "Home Office",
+        "loc_confirm":               "Bestätigen",
+        "loc_cancel":                "Abbrechen",
     },
     "en": {
         # Buttons — main screen
@@ -161,11 +172,22 @@ STRINGS = {
         "confirm_pause_message":     "Do you want to take a break?",
         "confirm_pause_end_title":   "End Pause",
         "confirm_pause_end_message": "Do you want to end your pause?",
-        # Work-location dialog (F1)
+        # Work-location dialog (F1) — legacy strings kept for reference
         "location_dialog_title":     "Start Shift",
         "location_dialog_question":  "Where are you working today?",
         "btn_wic_center":            "WIC Center",
         "btn_home_office":           "Home Office",
+        # Server-driven location dialog (new)
+        "loc_error_title":           "Login Error",
+        "loc_error_unknown":         "This computer is not registered in the system.\nPlease contact your supervisor.",
+        "loc_error_server":          "Server unreachable. Please check your connection.",
+        "loc_select_title":          "Select Location",
+        "loc_select_prompt":         "Where are you working today?",
+        "loc_confirm_center_title":  "Confirm WIC Center",
+        "loc_confirm_center_msg":    "Assigned WIC center:\n{name} ({role})\n\nConfirm?",
+        "loc_home_office":           "Home Office",
+        "loc_confirm":               "Confirm",
+        "loc_cancel":                "Cancel",
     },
 }
 
@@ -287,6 +309,30 @@ def http_health():
     except Exception:
         return False
 
+# ---------------------------------------------------------------------------
+# Agent identity — resolved at startup from Windows username
+# ---------------------------------------------------------------------------
+_agent_id = None  # cached for the session after _resolve_agent_identity()
+
+def _resolve_agent_identity():
+    global _agent_id
+    try:
+        r = requests.get(
+            f"{SERVER_URL}/api/agent-lookup",
+            params={"username": USERNAME},
+            headers={"X-API-Key": API_KEY},
+            timeout=5, verify=False
+        )
+        if r.status_code == 200:
+            _agent_id = r.json().get("agent_id")
+            log(f"Identity resolved: {USERNAME} -> agent_id={_agent_id}")
+        else:
+            log(f"Identity resolution: HTTP {r.status_code} for username={USERNAME}")
+            _agent_id = None
+    except Exception as e:
+        log(f"Identity resolution error: {e}")
+        _agent_id = None
+
 def get_today_holiday():
     try:
         r = requests.get(f"{SERVER_URL}/api/today-holiday",
@@ -298,10 +344,11 @@ def get_today_holiday():
         log(f"Holiday check error: {e}")
     return False, ""
 
-def send_status(status, note="", work_location=""):
+def send_status(status, note="", work_location="", wic_center_id=None):
     payload = {"agent_username": USERNAME, "agent_hostname": HOSTNAME,
                "status": status, "note": note, "work_location": work_location,
-               "timestamp": datetime.now().isoformat(), "client_version": "2.1.1"}
+               "timestamp": datetime.now().isoformat(), "client_version": "2.1.1",
+               "wic_center_id": wic_center_id}
     if http_health():
         ok, _ = http_post(payload)
         if ok:
@@ -371,6 +418,178 @@ def _ask_work_location(parent):
         pass
 
     return result["value"]
+
+
+def _show_center_dialog(parent, centers):
+    """
+    Modal Tkinter dialog for WIC center selection.
+    1 center  → pre-select + confirm/Home Office/Cancel.
+    2+ centers → radio-button list + Home Office + Confirm/Cancel.
+    Returns (work_location, wic_center_id) or (None, None) on cancel.
+    """
+    result = {"value": (None, None)}
+
+    try:
+        parent.attributes("-topmost", False)
+    except Exception:
+        pass
+
+    dlg = tk.Toplevel(parent)
+    dlg.title(t("loc_select_title"))
+    dlg.configure(bg=BG_COLOR)
+    dlg.resizable(False, False)
+    dlg.transient(parent)
+    dlg.attributes("-topmost", True)
+    dlg.lift()
+    dlg.focus_force()
+    dlg.grab_set()
+
+    def _restore():
+        try:
+            parent.attributes("-topmost", True)
+            parent.lift()
+            parent.focus_force()
+        except Exception:
+            pass
+
+    def _pick(wl, cid):
+        result["value"] = (wl, cid)
+        dlg.destroy()
+
+    sw = parent.winfo_screenwidth()
+    sh = parent.winfo_screenheight()
+    role_colors = {"MAIN": BTN_ON, "BACKUP": BTN_OFF, "REGIONAL": "#CE93D8"}
+
+    if len(centers) == 1:
+        c = centers[0]
+        w, h = 440, 250
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+        tk.Label(dlg, text=t("loc_select_prompt"),
+                 bg=BG_COLOR, fg=TEXT_COLOR,
+                 font=("Segoe UI", 14, "bold")).pack(pady=(22, 8))
+
+        info = tk.Frame(dlg, bg="#161B22", padx=14, pady=10)
+        info.pack(padx=20, fill="x")
+        tk.Label(info, text=c["name"], bg="#161B22", fg=TEXT_COLOR,
+                 font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x")
+        rc = role_colors.get(c["role"], BTN_ON)
+        tk.Label(info, text=c["role"], bg=rc, fg=TEXT_COLOR,
+                 font=("Segoe UI", 9, "bold"), padx=6, pady=2,
+                 anchor="w").pack(anchor="w", pady=(3, 0))
+
+        bf = tk.Frame(dlg, bg=BG_COLOR)
+        bf.pack(pady=14)
+        tk.Button(bf, text=t("loc_confirm"),
+                  bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 11, "bold"),
+                  width=11, height=2, relief="flat", cursor="hand2",
+                  command=lambda: _pick("WIC", c["id"])).grid(row=0, column=0, padx=6)
+        tk.Button(bf, text=t("loc_home_office"),
+                  bg=BTN_OFF, fg=TEXT_COLOR, font=("Segoe UI", 11, "bold"),
+                  width=12, height=2, relief="flat", cursor="hand2",
+                  command=lambda: _pick("HOME_OFFICE", None)).grid(row=0, column=1, padx=6)
+        tk.Button(dlg, text=t("loc_cancel"),
+                  bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 10),
+                  relief="flat", cursor="hand2",
+                  command=dlg.destroy).pack(pady=(0, 8))
+
+    else:  # 2+ centers
+        h = min(340 + len(centers) * 28, sh - 80)
+        w = 460
+        dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
+
+        tk.Label(dlg, text=t("loc_select_prompt"),
+                 bg=BG_COLOR, fg=TEXT_COLOR,
+                 font=("Segoe UI", 14, "bold")).pack(pady=(22, 8))
+
+        var = tk.StringVar(dlg, value=f"wic:{centers[0]['id']}")
+
+        scroll_frame = tk.Frame(dlg, bg=BG_COLOR)
+        scroll_frame.pack(padx=20, fill="x")
+        for c in centers:
+            rc = role_colors.get(c["role"], BTN_ON)
+            row_f = tk.Frame(scroll_frame, bg=BG_COLOR)
+            row_f.pack(fill="x", pady=2)
+            tk.Radiobutton(row_f, text=c["name"],
+                           variable=var, value=f"wic:{c['id']}",
+                           bg=BG_COLOR, fg=TEXT_COLOR, selectcolor="#21262D",
+                           activebackground=BG_COLOR, activeforeground=TEXT_COLOR,
+                           font=("Segoe UI", 11), cursor="hand2",
+                           anchor="w").pack(side="left")
+            tk.Label(row_f, text=f" [{c['role']}]", bg=rc, fg=TEXT_COLOR,
+                     font=("Segoe UI", 8, "bold"), padx=4, pady=1).pack(side="left", padx=4)
+
+        tk.Frame(dlg, bg="#30363D", height=1).pack(fill="x", padx=20, pady=8)
+        tk.Radiobutton(dlg, text=t("loc_home_office"),
+                       variable=var, value="ho",
+                       bg=BG_COLOR, fg=BTN_OFF, selectcolor="#21262D",
+                       activebackground=BG_COLOR, activeforeground=BTN_OFF,
+                       font=("Segoe UI", 11, "bold"), cursor="hand2",
+                       anchor="w").pack(padx=20, fill="x")
+
+        def _confirm():
+            v = var.get()
+            if v == "ho":
+                _pick("HOME_OFFICE", None)
+            elif v.startswith("wic:"):
+                _pick("WIC", int(v.split(":")[1]))
+            else:
+                dlg.destroy()
+
+        bf = tk.Frame(dlg, bg=BG_COLOR)
+        bf.pack(pady=14)
+        tk.Button(bf, text=t("loc_confirm"),
+                  bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+                  width=13, height=2, relief="flat", cursor="hand2",
+                  command=_confirm).grid(row=0, column=0, padx=8)
+        tk.Button(bf, text=t("loc_cancel"),
+                  bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 12),
+                  width=10, height=2, relief="flat", cursor="hand2",
+                  command=dlg.destroy).grid(row=0, column=1, padx=8)
+
+    parent.wait_window(dlg)
+    _restore()
+    return result["value"]
+
+
+def _ask_work_location_v2(parent):
+    """
+    Server-driven clock-in location resolution.
+    Silently returns HOME_OFFICE for 0-WIC agents.
+    Shows pre-select dialog for 1-WIC agents.
+    Shows dropdown for 2+ WIC agents.
+    Returns (work_location, wic_center_id) or (None, None) on cancel/error.
+    NO login step — identity from Windows session only.
+    """
+    global _agent_id
+    if _agent_id is None:
+        _resolve_agent_identity()  # retry if background thread hasn't finished
+
+    if _agent_id is None:
+        messagebox.showerror(t("loc_error_title"), t("loc_error_unknown"), parent=parent)
+        return None, None
+
+    try:
+        r = requests.get(
+            f"{SERVER_URL}/api/agent-location-options",
+            params={"agent_id": _agent_id},
+            headers={"X-API-Key": API_KEY},
+            timeout=5, verify=False
+        )
+        if r.status_code != 200:
+            messagebox.showerror(t("loc_error_title"), t("loc_error_server"), parent=parent)
+            return None, None
+        opts = r.json()
+    except Exception as e:
+        log(f"Location options error: {e}")
+        messagebox.showerror(t("loc_error_title"), t("loc_error_server"), parent=parent)
+        return None, None
+
+    centers = opts.get("wic_centers", [])
+    if len(centers) == 0:
+        return "HOME_OFFICE", None
+
+    return _show_center_dialog(parent, centers)
 
 
 def _retry_worker():
@@ -464,6 +683,7 @@ class Phase1Kiosk:
                 pady=8
             )
             log(f"Holiday banner shown: {hol_name}")
+        threading.Thread(target=_resolve_agent_identity, daemon=True).start()
 
     def _setup_window(self):
         r = self.root
@@ -526,11 +746,11 @@ class Phase1Kiosk:
 
     def _on_button(self, status):
         work_location = ""
+        wic_center_id = None
         if status == "ON_SHIFT":
-            loc = _ask_work_location(self.root)
-            if loc is None:
+            work_location, wic_center_id = _ask_work_location_v2(self.root)
+            if work_location is None:
                 return
-            work_location = loc
         else:
             title_key, msg_key = _CONFIRM_MAP.get(status, ("confirm_on_shift_title", "confirm_on_shift_message"))
             if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
@@ -538,7 +758,7 @@ class Phase1Kiosk:
         note = ""
         if status == "EMERGENCY":
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
-        ok = send_status(status, note, work_location)
+        ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             "#00C851" if ok else "#FFD600")
         self.root.after(2000, lambda: self._post_action(status))
