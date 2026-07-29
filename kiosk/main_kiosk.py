@@ -313,16 +313,27 @@ def send_status(status, note="", work_location=""):
 def _ask_work_location(parent):
     """Show modal dialog asking WIC Center or Home Office. Returns 'WIC' | 'HOME_OFFICE' | None."""
     result = {"value": None}
+
+    # Lower parent's -topmost so the dialog can appear in front of the fullscreen kiosk
+    try:
+        parent.attributes("-topmost", False)
+    except Exception:
+        pass
+
     dlg = tk.Toplevel(parent)
     dlg.title(t("location_dialog_title"))
     dlg.configure(bg=BG_COLOR)
     dlg.resizable(False, False)
-    dlg.grab_set()
+    dlg.transient(parent)
 
-    dlg.update_idletasks()
     w, h = 420, 220
-    sw = dlg.winfo_screenwidth(); sh = dlg.winfo_screenheight()
+    sw = parent.winfo_screenwidth(); sh = parent.winfo_screenheight()
     dlg.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
+
+    dlg.attributes("-topmost", True)
+    dlg.lift()
+    dlg.focus_force()
+    dlg.grab_set()
 
     tk.Label(dlg, text=t("location_dialog_question"),
              bg=BG_COLOR, fg=TEXT_COLOR,
@@ -350,6 +361,15 @@ def _ask_work_location(parent):
               command=dlg.destroy).pack(pady=(14, 0))
 
     parent.wait_window(dlg)
+
+    # Restore kiosk lockdown: parent must be topmost again
+    try:
+        parent.attributes("-topmost", True)
+        parent.lift()
+        parent.focus_force()
+    except Exception:
+        pass
+
     return result["value"]
 
 

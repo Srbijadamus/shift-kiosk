@@ -1683,6 +1683,14 @@ let muted=false, liveMode=true, ws, audioCtx;
 let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='';
 let SESSION_TOKEN = '';
 let HEADERS = {'Content-Type':'application/json','X-API-Key':''};
+function showError(msg){
+  const el=document.getElementById('err-toast');
+  if(!el)return;
+  document.getElementById('err-toast-msg').textContent=msg;
+  el.style.display='flex';
+  clearTimeout(el._t);
+  el._t=setTimeout(()=>el.style.display='none',8000);
+}
 
 function toggleMute(){muted=!muted;document.getElementById('muteBtn').textContent=muted?t('btn_unmute'):t('btn_mute');}
 function playAlert(){if(muted)return;try{if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.connect(g);g.connect(audioCtx.destination);o.frequency.value=880;g.gain.setValueAtTime(.4,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+1.2);o.start();o.stop(audioCtx.currentTime+1.2);}catch(e){}}
@@ -1799,27 +1807,36 @@ function updateCounters(agents){
   document.getElementById('cnt-pause').textContent=cnt['PAUSE']||0;
 }
 
+async function ensureToken(){
+  if(!SESSION_TOKEN){
+    try{const sr=await fetch('/api/session');const sd=await sr.json();SESSION_TOKEN=sd.token;HEADERS['X-API-Key']=SESSION_TOKEN;}
+    catch(e){console.error('Token refresh failed:',e);}
+  }
+}
 async function manualCheckin(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
   if(!confirm(t('confirm_checkin')+pb))return;
+  await ensureToken();
   const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
-  if(!r.ok)alert(t('err_generic')+await r.text());
+  if(!r.ok)showError(t('err_generic')+await r.text());
   else{setTimeout(refreshData,500);}
 }
 
 async function manualLogout(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
   if(!confirm(t('confirm_logoff')+pb))return;
+  await ensureToken();
   const r=await fetch('/api/manual-logout',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
-  if(!r.ok)alert(t('err_generic')+await r.text());
+  if(!r.ok)showError(t('err_generic')+await r.text());
   else{setTimeout(refreshData,500);}
 }
 
 async function ackEmergency(statusLogId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
   if(!confirm(t('confirm_ack')+pb))return;
+  await ensureToken();
   const r=await fetch('/api/emergency/ack/'+statusLogId,{method:'POST',headers:HEADERS,body:JSON.stringify({acked_by:pb})});
-  if(!r.ok)alert(t('err_generic')+await r.text());
+  if(!r.ok)showError(t('err_generic')+await r.text());
 }
 
 function renderSummary(rows){
@@ -2185,26 +2202,29 @@ async function saveWicCenter(){
     saturday:document.getElementById('wicSat').value.trim(),
     sunday:document.getElementById('wicSun').value.trim()
   };
-  if(!payload.city){alert(t('err_city_required'));return;}
+  if(!payload.city){showError(t('err_city_required'));return;}
+  await ensureToken();
   const r=await fetch(id?'/api/wic-centers/'+id:'/api/wic-centers',
     {method:id?'PUT':'POST',headers:HEADERS,body:JSON.stringify(payload)});
-  if(!r.ok){alert(t('err_generic')+await r.text());return;}
+  if(!r.ok){showError(t('err_generic')+await r.text());return;}
   cancelWicForm();loadWicCenters();
 }
 
 async function deleteWicCenter(id){
   if(!confirm(t('err_delete_wic')))return;
+  await ensureToken();
   const r=await fetch('/api/wic-centers/'+id,{method:'DELETE',headers:HEADERS});
-  if(!r.ok){alert(t('err_generic')+await r.text());return;}
+  if(!r.ok){showError(t('err_generic')+await r.text());return;}
   loadWicCenters();
 }
 
 async function loadWicCoverage(){
   const date=document.getElementById('wicDate').value;
   const wicId=document.getElementById('wicSelect').value;
-  if(!date||!wicId){alert(t('err_wic_select_date'));return;}
+  if(!date||!wicId){showError(t('err_wic_select_date'));return;}
+  await ensureToken();
   const r=await fetch('/api/wic-coverage?date='+date+'&wic_id='+wicId,{headers:{'X-API-Key':SESSION_TOKEN}});
-  if(!r.ok){alert(t('err_coverage_load'));return;}
+  if(!r.ok){showError(t('err_coverage_load'));return;}
   renderWicCoverage(await r.json());
 }
 
@@ -2235,7 +2255,7 @@ function renderWicCoverage(data){
 function exportWicXlsx(){
   const date=document.getElementById('wicDate').value;
   const wicId=document.getElementById('wicSelect').value;
-  if(!date||!wicId){alert(t('err_wic_select_date'));return;}
+  if(!date||!wicId){showError(t('err_wic_select_date'));return;}
   window.open('/api/wic-coverage/export/xlsx?date='+date+'&wic_id='+wicId+'&token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
@@ -2278,7 +2298,23 @@ async function initDashboard(){
   applyI18n();
 }
 initDashboard();
+// Periodic token refresh — renew SESSION_TOKEN every 7 h so it never goes stale
+setInterval(async()=>{
+  try{
+    const sr=await fetch('/api/session');
+    const sd=await sr.json();
+    SESSION_TOKEN=sd.token;
+    HEADERS['X-API-Key']=SESSION_TOKEN;
+  }catch(e){console.warn('Token refresh failed:',e);}
+},25200000);
 </script>
+<div id="err-toast" style="display:none;position:fixed;bottom:22px;right:22px;z-index:9999;
+  background:#1e1e2e;border:1px solid #FF1744;border-radius:8px;padding:12px 16px;
+  max-width:420px;box-shadow:0 4px 16px #0008;display:flex;align-items:flex-start;gap:10px">
+  <span id="err-toast-msg" style="flex:1;font-size:.83rem;color:#ff6b81;word-break:break-word"></span>
+  <button onclick="document.getElementById('err-toast').style.display='none'"
+    style="background:none;border:none;color:#aaa;cursor:pointer;font-size:1rem;padding:0;line-height:1">✕</button>
+</div>
 </body>
 </html>"""
 
