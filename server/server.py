@@ -697,7 +697,7 @@ class StatusPayload(BaseModel):
     work_location: str = ""
 
 class ManualActionPayload(BaseModel):
-    agent_id: int; performed_by: str; note: str = ""
+    agent_id: int; performed_by: str; note: str = ""; work_location: str = ""
 
 class AckPayload(BaseModel):
     acked_by: str
