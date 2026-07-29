@@ -203,6 +203,92 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
     result.sort(key=lambda x: (x['full_name'] or x['agent_username']).lower())
     return result
 
+def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -> list:
+    conn = get_conn(); cur = conn.cursor()
+    center_filter = "AND sl.wic_center_id = ?" if filter_center_id else ""
+    q = f"""
+        WITH arrivals AS (
+            SELECT sl.agent_id,
+                   COALESCE(a.full_name, sl.agent_username) AS full_name,
+                   COALESCE(a.team_leader, '') AS team_leader,
+                   sl.wic_center_id,
+                   wc.city AS center_name,
+                   CAST(sl.agent_timestamp AS DATE) AS event_date,
+                   MIN(sl.agent_timestamp) AS arrival_ts
+            FROM status_log sl
+            LEFT JOIN agents a ON a.id = sl.agent_id
+            LEFT JOIN wic_centers wc ON wc.id = sl.wic_center_id
+            WHERE sl.status = 'ON_SHIFT'
+              AND sl.wic_center_id IS NOT NULL
+              AND sl.agent_id IS NOT NULL
+              AND CAST(sl.agent_timestamp AS DATE) BETWEEN ? AND ?
+              {center_filter}
+            GROUP BY sl.agent_id,
+                     COALESCE(a.full_name, sl.agent_username),
+                     COALESCE(a.team_leader, ''),
+                     sl.wic_center_id, wc.city,
+                     CAST(sl.agent_timestamp AS DATE)
+        ),
+        departures AS (
+            SELECT agent_id,
+                   CAST(agent_timestamp AS DATE) AS event_date,
+                   MAX(agent_timestamp) AS departure_ts
+            FROM status_log
+            WHERE status IN ('OFF', 'AUTO_LOGOUT')
+              AND agent_id IS NOT NULL
+              AND CAST(agent_timestamp AS DATE) BETWEEN ? AND ?
+            GROUP BY agent_id, CAST(agent_timestamp AS DATE)
+        ),
+        pauses AS (
+            SELECT agent_id,
+                   CAST(agent_timestamp AS DATE) AS event_date,
+                   SUM(DATEDIFF(MINUTE, agent_timestamp, next_ts)) AS pause_minutes
+            FROM (
+                SELECT agent_id, agent_timestamp,
+                       LEAD(agent_timestamp) OVER (
+                           PARTITION BY agent_id, CAST(agent_timestamp AS DATE)
+                           ORDER BY agent_timestamp
+                       ) AS next_ts
+                FROM status_log
+                WHERE status = 'PAUSE'
+                  AND agent_id IS NOT NULL
+                  AND CAST(agent_timestamp AS DATE) BETWEEN ? AND ?
+            ) p
+            WHERE next_ts IS NOT NULL
+            GROUP BY agent_id, CAST(agent_timestamp AS DATE)
+        )
+        SELECT ar.agent_id, ar.full_name, ar.team_leader,
+               ar.wic_center_id, ar.center_name,
+               CONVERT(NVARCHAR(10), ar.event_date, 120) AS event_date,
+               ar.arrival_ts, de.departure_ts,
+               ISNULL(pa.pause_minutes, 0) AS pause_minutes,
+               CASE
+                   WHEN de.departure_ts IS NOT NULL THEN
+                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, de.departure_ts)
+                                 - ISNULL(pa.pause_minutes, 0) < 0 THEN 0
+                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, de.departure_ts)
+                                 - ISNULL(pa.pause_minutes, 0) END
+                   ELSE
+                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                                 - ISNULL(pa.pause_minutes, 0) < 0 THEN 0
+                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                                 - ISNULL(pa.pause_minutes, 0) END
+               END AS worked_minutes
+        FROM arrivals ar
+        LEFT JOIN departures de ON de.agent_id = ar.agent_id
+                               AND de.event_date = ar.event_date
+        LEFT JOIN pauses pa ON pa.agent_id = ar.agent_id
+                           AND pa.event_date = ar.event_date
+        ORDER BY ar.event_date DESC, ar.full_name, ar.center_name
+    """
+    params = [date_from, date_to]
+    if filter_center_id:
+        params.append(filter_center_id)
+    params += [date_from, date_to, date_from, date_to]
+    cur.execute(q, *params)
+    rows = _rows(cur); conn.close()
+    return rows
+
 def db_get_attendance(filter_date=None, filter_tl=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     # d is the SQL date expression; when a specific date is given, use a ? parameter
@@ -1210,6 +1296,91 @@ async def export_worked_report_csv(
     return StreamingResponse(io.BytesIO(out.getvalue().encode('utf-8-sig')),
         media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
+@app.get("/api/wic-attendance", dependencies=[Depends(verify_api_key)])
+async def get_wic_attendance(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    center_id: Optional[int] = Query(None),
+):
+    _, today = _iso_week_bounds()
+    return db_get_wic_attendance(date_from or today, date_to or today, center_id)
+
+@app.get("/api/wic-attendance/csv", dependencies=[Depends(verify_api_key)])
+async def export_wic_attendance_csv(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    center_id: Optional[int] = Query(None),
+    lang: str = Query('de'),
+):
+    _, today = _iso_week_bounds()
+    df, dt = date_from or today, date_to or today
+    rows = db_get_wic_attendance(df, dt, center_id)
+    sep = ';' if lang == 'de' else ','
+    ongoing = 'laufend' if lang == 'de' else 'ongoing'
+    _H = {
+        'de': ['Datum','Name','Teamleiter','WIC-Zentrum','Ankunft','Abgang','Arbeitsstunden','Pause'],
+        'en': ['Date','Full Name','Team Leader','WIC Center','Arrival','Departure','Hours Worked','Pause'],
+    }.get(lang, ['Datum','Name','Teamleiter','WIC-Zentrum','Ankunft','Abgang','Arbeitsstunden','Pause'])
+    def _ft(s):
+        if not s: return ''
+        try: return str(s)[11:16]
+        except: return ''
+    def _fh(m):
+        if not m: return ''
+        m = int(m); return f"{m // 60}h {m % 60}m"
+    out = io.StringIO(); w = csv.writer(out, delimiter=sep); w.writerow(_H)
+    for r in rows:
+        w.writerow([r.get('event_date',''), r.get('full_name',''), r.get('team_leader',''),
+                    r.get('center_name',''), _ft(r.get('arrival_ts')),
+                    _ft(r.get('departure_ts')) or ongoing,
+                    _fh(r.get('worked_minutes')), _fh(r.get('pause_minutes')) or '—'])
+    out.seek(0)
+    fn = f"wic_attendance_{df}_{dt}.csv"
+    return StreamingResponse(io.BytesIO(out.getvalue().encode('utf-8-sig')),
+        media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
+
+@app.get("/api/wic-attendance/xlsx", dependencies=[Depends(verify_api_key)])
+async def export_wic_attendance_xlsx(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    center_id: Optional[int] = Query(None),
+    lang: str = Query('de'),
+):
+    from openpyxl.styles import Font
+    _, today = _iso_week_bounds()
+    df, dt = date_from or today, date_to or today
+    rows = db_get_wic_attendance(df, dt, center_id)
+    ongoing = 'laufend' if lang == 'de' else 'ongoing'
+    _H = {
+        'de': ['Datum','Name','Teamleiter','WIC-Zentrum','Ankunft','Abgang','Arbeitsstunden','Pause'],
+        'en': ['Date','Full Name','Team Leader','WIC Center','Arrival','Departure','Hours Worked','Pause'],
+    }.get(lang, ['Datum','Name','Teamleiter','WIC-Zentrum','Ankunft','Abgang','Arbeitsstunden','Pause'])
+    def _ft(s):
+        if not s: return ''
+        try: return str(s)[11:16]
+        except: return ''
+    def _fh(m):
+        if not m: return ''
+        m = int(m); return f"{m // 60}h {m % 60}m"
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = 'WIC Anwesenheit' if lang == 'de' else 'WIC Attendance'
+    ws.append(_H)
+    bold = Font(bold=True)
+    for cell in ws[1]: cell.font = bold
+    for col, w_px in zip('ABCDEFGH', [12,28,20,24,10,10,14,10]):
+        ws.column_dimensions[col].width = w_px
+    for r in rows:
+        ws.append([r.get('event_date',''), r.get('full_name',''), r.get('team_leader',''),
+                   r.get('center_name',''), _ft(r.get('arrival_ts')),
+                   _ft(r.get('departure_ts')) or ongoing,
+                   _fh(r.get('worked_minutes')), _fh(r.get('pause_minutes')) or '—'])
+    out = io.BytesIO(); wb.save(out); out.seek(0)
+    fn = f"WIC_Attendance_{df}_{dt}.xlsx"
+    return StreamingResponse(out,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename={fn}"})
+
 @app.get("/api/agents-template")
 async def agents_template():
     wb = openpyxl.Workbook()
@@ -1351,6 +1522,8 @@ body.light .wa-present{background:#1a7f37;color:#fff;border-color:#116329}
 body.light .wa-present small{color:rgba(255,255,255,.7)}
 body.light .wa-assigned{background:transparent;color:#9ca3af;border-color:#d0d7de}
 .wa-days{font-size:.78rem;color:#8B949E;white-space:nowrap}
+.btn-toggle.active{background:#2196F340!important;border-color:#2196F3!important;color:#58a6ff!important}
+body.light .btn-toggle.active{background:#d0e8ff!important;border-color:#0969da!important;color:#0969da!important}
 #waPopup{position:fixed;z-index:9999;background:#1C2128;border:1px solid #30363D;border-radius:8px;padding:12px 16px;min-width:220px;box-shadow:0 4px 20px #0008;font-size:.82rem;display:none}
 #waPopup .pop-name{font-weight:700;color:#fff;margin-bottom:6px;font-size:.9rem}
 #waPopup .pop-row{display:flex;justify-content:space-between;gap:16px;padding:3px 0;border-bottom:1px solid #21262D}
@@ -1399,6 +1572,7 @@ body.light .wa-days{color:#57606a}
   <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')" data-i18n="tab_audit">📋 Protokoll</div>
   <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')" data-i18n="tab_wic">🏪 WIC-Bericht</div>
   <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')" data-i18n="tab_wicagents">👥 WIC Agenten</div>
+  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')" data-i18n="tab_wicreport">📍 WIC Anwesenheit</div>
   <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')" data-i18n="tab_worked">📊 Arbeitsstunden</div>
 </div>
 
@@ -1561,6 +1735,31 @@ body.light .wa-days{color:#57606a}
   </table>
 </div>
 
+<!-- WIC ATTENDANCE REPORT TAB -->
+<div id="tab-wicreport" class="tab-content">
+  <div class="toolbar">
+    <button onclick="setWicRptToday();loadWicReport()" data-i18n="btn_today">Heute</button>
+    <button onclick="setWicRptWeek();loadWicReport()" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="wicRptFrom"></label>
+    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="wicRptTo"></label>
+    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
+      <select id="wicRptCenter" style="min-width:180px">
+        <option value="" data-i18n="opt_all_wic">Alle WIC-Zentren</option>
+      </select>
+    </label>
+    <button onclick="loadWicReport()" data-i18n="btn_filter">Filtern</button>
+    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')" data-i18n="btn_by_agent">👤 Nach Agent</button>
+    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')" data-i18n="btn_by_center">🏪 Nach Zentrum</button>
+    <button onclick="exportWicRptCSV()" data-i18n="btn_export_csv">📥 CSV</button>
+    <button onclick="exportWicRptXLSX()" data-i18n="btn_export_xlsx">📊 XLSX</button>
+  </div>
+  <div id="wicRptInfo" style="color:#8B949E;font-size:.78rem;padding:4px 0 8px 0"></div>
+  <table>
+    <thead><tr id="wicRptHead"></tr></thead>
+    <tbody id="wicRptBody"></tbody>
+  </table>
+</div>
+
 <!-- WIC COVERAGE TAB -->
 <div id="tab-wic" class="tab-content">
   <div class="toolbar">
@@ -1670,6 +1869,13 @@ de:{
   wa_at_center:'Hier',wa_elsewhere:'Anderes WIC',wa_home_office_loc:'Home Office',
   wa_not_checked_loc:'Nicht eingecheckt',wa_pause_lbl:'Pause',
   popup_lbl_pause:'Pause',popup_lbl_location:'Standort',
+  tab_wicreport:'📍 WIC Anwesenheit',
+  btn_today:'Heute',btn_by_agent:'👤 Nach Agent',btn_by_center:'🏪 Nach Zentrum',
+  btn_export_xlsx:'📊 XLSX',opt_all_wic:'Alle WIC-Zentren',
+  th_wic_center_col:'WIC-Zentrum',th_arrival:'Ankunft',th_departure:'Abgang',
+  th_worked_hours:'Arbeitsstunden',th_pause:'Pause',
+  wicr_ongoing:'laufend',wicr_rows:'Eintr\xE4ge',
+  wicr_no_data:'Keine WIC-Eintr\xE4ge f\xFCr diesen Zeitraum',
 },
 en:{
   page_title:'Shift Kiosk Dashboard – Infosys E.ON',
@@ -1757,6 +1963,13 @@ en:{
   wa_at_center:'Here',wa_elsewhere:'Other WIC',wa_home_office_loc:'Home Office',
   wa_not_checked_loc:'Not checked in',wa_pause_lbl:'Pause',
   popup_lbl_pause:'Pause',popup_lbl_location:'Location',
+  tab_wicreport:'📍 WIC Attendance',
+  btn_today:'Today',btn_by_agent:'👤 By Agent',btn_by_center:'🏪 By Center',
+  btn_export_xlsx:'📊 XLSX',opt_all_wic:'All WIC Centers',
+  th_wic_center_col:'WIC Center',th_arrival:'Arrival',th_departure:'Departure',
+  th_worked_hours:'Hours Worked',th_pause:'Pause',
+  wicr_ongoing:'ongoing',wicr_rows:'entries',
+  wicr_no_data:'No WIC entries for this period',
 }};
 let LANG=localStorage.getItem('dash_lang')||'de';
 function t(key){return(I18N[LANG]||I18N.de)[key]||'['+key+']';}
@@ -1789,7 +2002,7 @@ function updateClock(){document.getElementById('clock').textContent=new Date().t
 setInterval(updateClock,1000);updateClock();
 
 function switchTab(name){
-  ['live','summary','import','audit','wic','wicagents','worked'].forEach((t,i)=>{
+  ['live','summary','import','audit','wic','wicagents','wicreport','worked'].forEach((t,i)=>{
     document.querySelectorAll('.tab')[i].classList.toggle('active',t===name);
     document.getElementById('tab-'+t).classList.toggle('active',t===name);
   });
@@ -1799,6 +2012,7 @@ function switchTab(name){
   if(name==='audit')loadAuditLog();
   if(name==='wic')loadWicCenters();
   if(name==='wicagents')loadWicAgents();
+  if(name==='wicreport'){populateWicRptCenterDropdown();loadWicReport();}
 }
 
 
@@ -2289,6 +2503,114 @@ function renderWicAgents(centers){
       '<td>'+chips(c.regional,c.id)+'</td>';
     body.appendChild(tr);
   });
+}
+
+// WIC Attendance Report
+let wicRptData=[],wicRptView='agent';
+function setWicRptToday(){
+  const d=new Date().toISOString().slice(0,10);
+  document.getElementById('wicRptFrom').value=d;
+  document.getElementById('wicRptTo').value=d;
+}
+function setWicRptWeek(){
+  const now=new Date();const day=now.getDay();
+  const mon=new Date(now);mon.setDate(now.getDate()-(day===0?6:day-1));
+  document.getElementById('wicRptFrom').value=mon.toISOString().slice(0,10);
+  document.getElementById('wicRptTo').value=now.toISOString().slice(0,10);
+}
+function setWicRptView(v){
+  wicRptView=v;
+  document.getElementById('wicRptBtnAgent').classList.toggle('active',v==='agent');
+  document.getElementById('wicRptBtnCenter').classList.toggle('active',v==='center');
+  renderWicRpt(wicRptData);
+}
+async function populateWicRptCenterDropdown(){
+  const sel=document.getElementById('wicRptCenter');
+  if(sel.options.length>1)return;
+  try{
+    const r=await fetch('/api/wic-centers',{headers:{'X-API-Key':SESSION_TOKEN}});
+    if(!r.ok)return;
+    const centers=await r.json();
+    centers.sort((a,b)=>a.city.localeCompare(b.city));
+    centers.forEach(c=>{const o=document.createElement('option');o.value=c.id;o.textContent=c.city;sel.appendChild(o);});
+  }catch(e){console.error('WIC rpt dropdown:',e);}
+}
+async function loadWicReport(){
+  let from=document.getElementById('wicRptFrom').value;
+  let to=document.getElementById('wicRptTo').value;
+  if(!from||!to){setWicRptToday();from=document.getElementById('wicRptFrom').value;to=document.getElementById('wicRptTo').value;}
+  const cid=document.getElementById('wicRptCenter').value;
+  let url='/api/wic-attendance?date_from='+from+'&date_to='+to;
+  if(cid)url+='&center_id='+cid;
+  try{
+    const r=await fetch(url,{headers:{'X-API-Key':SESSION_TOKEN}});
+    if(!r.ok){showError(t('err_generic')+await r.text());return;}
+    wicRptData=await r.json();
+    document.getElementById('wicRptInfo').textContent=wicRptData.length+' '+t('wicr_rows');
+    renderWicRpt(wicRptData);
+  }catch(e){showError(t('err_generic')+e);}
+}
+function _fmtMin(m){
+  if(!m||m<=0)return'—';
+  const h=Math.floor(m/60),mins=m%60;
+  return(h?h+'h ':'')+mins+'m';
+}
+function _fmtTS(ts){
+  if(!ts)return'—';
+  try{return new Date(String(ts).replace(' ','T')).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'});}
+  catch(e){return String(ts).slice(11,16)||'—';}
+}
+function renderWicRpt(rows){
+  const head=document.getElementById('wicRptHead');
+  const body=document.getElementById('wicRptBody');
+  body.innerHTML='';
+  if(!rows||!rows.length){
+    head.innerHTML='';
+    body.innerHTML='<tr><td colspan="8" style="text-align:center;color:#555;padding:20px">'+t('wicr_no_data')+'</td></tr>';
+    return;
+  }
+  const depCell=r=>r.departure_ts?_fmtTS(r.departure_ts):'<em style="color:#8B949E">'+t('wicr_ongoing')+'</em>';
+  if(wicRptView==='agent'){
+    head.innerHTML='<th>'+t('lbl_date')+'</th><th>'+t('th_full_name')+'</th><th>'+t('th_tl')+'</th><th>'+t('th_wic_center_col')+'</th><th>'+t('th_arrival')+'</th><th>'+t('th_departure')+'</th><th>'+t('th_worked_hours')+'</th><th>'+t('th_pause')+'</th>';
+    [...rows].sort((a,b)=>{const n=a.full_name.localeCompare(b.full_name);return n!==0?n:b.event_date.localeCompare(a.event_date);})
+    .forEach(r=>{
+      const tr=document.createElement('tr');
+      tr.innerHTML='<td>'+r.event_date+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+r.center_name+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
+      body.appendChild(tr);
+    });
+  }else{
+    head.innerHTML='<th>'+t('th_wic_center_col')+'</th><th>'+t('lbl_date')+'</th><th>'+t('th_full_name')+'</th><th>'+t('th_tl')+'</th><th>'+t('th_arrival')+'</th><th>'+t('th_departure')+'</th><th>'+t('th_worked_hours')+'</th><th>'+t('th_pause')+'</th>';
+    const grp={};
+    rows.forEach(r=>{if(!grp[r.center_name])grp[r.center_name]=[];grp[r.center_name].push(r);});
+    Object.keys(grp).sort().forEach(cname=>{
+      const agents=grp[cname].sort((a,b)=>{const dc=b.event_date.localeCompare(a.event_date);return dc!==0?dc:a.full_name.localeCompare(b.full_name);});
+      const hr=document.createElement('tr');
+      hr.style.cssText='background:#0d1117;font-weight:700;color:#58a6ff;border-top:2px solid #30363D';
+      hr.innerHTML='<td colspan="8" style="padding:8px 10px">🏪 '+cname+' <small style="font-weight:400;color:#8B949E">('+agents.length+')</small></td>';
+      body.appendChild(hr);
+      agents.forEach(r=>{
+        const tr=document.createElement('tr');
+        tr.innerHTML='<td></td><td>'+r.event_date+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
+        body.appendChild(tr);
+      });
+    });
+  }
+}
+function exportWicRptCSV(){
+  const from=document.getElementById('wicRptFrom').value;
+  const to=document.getElementById('wicRptTo').value;
+  const cid=document.getElementById('wicRptCenter').value;
+  let q='lang='+LANG+'&date_from='+from+'&date_to='+to;
+  if(cid)q+='&center_id='+cid;
+  window.open('/api/wic-attendance/csv?'+q+'&token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+function exportWicRptXLSX(){
+  const from=document.getElementById('wicRptFrom').value;
+  const to=document.getElementById('wicRptTo').value;
+  const cid=document.getElementById('wicRptCenter').value;
+  let q='lang='+LANG+'&date_from='+from+'&date_to='+to;
+  if(cid)q+='&center_id='+cid;
+  window.open('/api/wic-attendance/xlsx?'+q+'&token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
 // WIC Centers
