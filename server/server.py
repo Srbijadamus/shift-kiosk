@@ -1344,12 +1344,12 @@ body.light .form-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
 .wa-main{background:#00C85115;color:#00C851;border:1px solid #00C85140}
 .wa-backup{background:#2196F315;color:#2196F3;border:1px solid #2196F340}
 .wa-regional{background:#9C27B015;color:#CE93D8;border:1px solid #9C27B040}
-.wa-on{background:#00C85122;color:#00C851;border:1px solid #00C851}
-.wa-done{background:#2196F318;color:#2196F3;border:1px solid #2196F360}
-.wa-absent{background:#FF174418;color:#FF1744;border:1px solid #FF174460}
-body.light .wa-on{background:#d4f5e2;color:#1a7f37;border-color:#1a7f37}
-body.light .wa-done{background:#d0e8ff;color:#0969da;border-color:#0969da}
-body.light .wa-absent{background:#ffd0d0;color:#cf222e;border-color:#cf222e}
+.wa-present{background:#00C851;color:#000;border:2px solid #00a040;font-weight:700;font-size:.78rem;padding:3px 9px}
+.wa-present small{color:rgba(0,0,0,.55);font-weight:400}
+.wa-assigned{background:transparent;color:#484f58;border:1px solid #2d333b}
+body.light .wa-present{background:#1a7f37;color:#fff;border-color:#116329}
+body.light .wa-present small{color:rgba(255,255,255,.7)}
+body.light .wa-assigned{background:transparent;color:#9ca3af;border-color:#d0d7de}
 .wa-days{font-size:.78rem;color:#8B949E;white-space:nowrap}
 #waPopup{position:fixed;z-index:9999;background:#1C2128;border:1px solid #30363D;border-radius:8px;padding:12px 16px;min-width:220px;box-shadow:0 4px 20px #0008;font-size:.82rem;display:none}
 #waPopup .pop-name{font-weight:700;color:#fff;margin-bottom:6px;font-size:.9rem}
@@ -2250,28 +2250,34 @@ function renderWicAgents(centers){
     return;
   }
   const fmtT=s=>{try{return s?new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):''}catch(e){return ''}};
-  const chipCls=a=>{if(a.status==='ON_SHIFT')return 'wa-on';if(a.status==='OFF'||a.status==='AUTO_LOGOUT')return 'wa-done';return 'wa-absent';};
+  const chipCls=(a,centerId)=>a.actual_wic_center_id===centerId?'wa-present':'wa-assigned';
   const locDot=(a,centerId)=>{
-    if(!a.checkin)return'';
-    if(a.actual_wic_center_id===centerId)return' <span title="'+t('wa_at_center')+'" style="color:#00C851;font-size:.8rem">&#9679;</span>';
-    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)return' <span title="'+t('wa_elsewhere')+'" style="color:#FFD600;font-size:.8rem">&#9679;</span>';
-    if(a.actual_work_location==='HOME_OFFICE')return' <span title="'+t('wa_home_office_loc')+'" style="color:#2196F3;font-size:.8rem">&#9679;</span>';
+    // Only show on muted (assigned) chips — the present chip IS the location indicator
+    if(!a.checkin||a.actual_wic_center_id===centerId)return'';
+    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)
+      return' <span title="'+t('wa_elsewhere')+'" style="color:#FFD600;font-size:.75rem">&#9679;</span>';
+    if(a.actual_work_location==='HOME_OFFICE')
+      return' <span title="'+t('wa_home_office_loc')+'" style="color:#2196F3;font-size:.75rem">&#9679;</span>';
     return'';
   };
-  const pauseTag=a=>{
+  const pauseTag=(a,isPresent)=>{
     if(!a.pause_minutes||a.pause_minutes<=0)return'';
     const h=Math.floor(a.pause_minutes/60),m=a.pause_minutes%60;
-    return' <small style="color:#FF8C00">('+t('wa_pause_lbl')+':'+(h?h+'h':'')+m+'m)</small>';
+    const col=isPresent?'rgba(0,0,0,.55)':'#FF8C00';
+    return' <small style="color:'+col+'">('+t('wa_pause_lbl')+':'+(h?h+'h':'')+m+'m)</small>';
   };
   const chipLabel=(a,centerId)=>{
+    const isPresent=a.actual_wic_center_id===centerId;
     const cin=fmtT(a.checkin);const cout=fmtT(a.checkout);
-    const dot=locDot(a,centerId);const pause=pauseTag(a);
-    if(a.status==='ON_SHIFT'&&cin)return a.name+dot+' <small>'+cin+'</small>'+pause;
-    if((a.status==='OFF'||a.status==='AUTO_LOGOUT')&&cin)return a.name+dot+' <small>'+cin+(cout?'–'+cout:'')+'</small>'+pause;
-    return a.name+dot;
+    const pause=pauseTag(a,isPresent);
+    if(isPresent){
+      if(cin)return a.name+' <small>'+cin+(cout?'–'+cout:'')+'</small>'+pause;
+      return a.name+pause;
+    }
+    return a.name+locDot(a,centerId);
   };
   const chips=(arr,centerId)=>arr.length
-    ?arr.map(a=>`<span class="wa-chip ${chipCls(a)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a,centerId)}</span>`).join('')
+    ?arr.map(a=>`<span class="wa-chip ${chipCls(a,centerId)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a,centerId)}</span>`).join('')
     :'<span style="color:#444;font-size:.78rem">—</span>';
   centers.forEach(c=>{
     const tr=document.createElement('tr');
