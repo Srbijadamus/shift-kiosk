@@ -97,11 +97,12 @@ def db_insert_status(payload: dict, ip: str) -> int:
         if row: agent_id = row[0]
     cur.execute(
         """INSERT INTO status_log
-           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location)
-           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?)""",
+           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id)
+           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?)""",
         payload["agent_username"], payload["agent_hostname"],
         payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
-        payload.get("work_location", ""))
+        payload.get("work_location", ""),
+        payload.get("wic_center_id", None))
     row = cur.fetchone(); conn.commit(); conn.close()
     return row[0] if row else -1
 
@@ -329,6 +330,7 @@ def db_init():
         ("teams_sent",        "BIT DEFAULT 0"),
         ("email_sent",        "BIT DEFAULT 0"),
         ("work_location",     "NVARCHAR(50) DEFAULT ''"),
+        ("wic_center_id",    "INT NULL"),
     ]:
         try:
             cur.execute(
@@ -339,6 +341,17 @@ def db_init():
         except Exception:
             try: conn.rollback()
             except: pass
+    # Add FK from status_log.wic_center_id → wic_centers.id (best-effort, skipped if already exists)
+    try:
+        cur.execute(
+            "IF OBJECT_ID('status_log','U') IS NOT NULL AND "
+            "NOT EXISTS (SELECT 1 FROM sys.foreign_keys WHERE name='FK_status_log_wic_center_id') "
+            "ALTER TABLE status_log ADD CONSTRAINT FK_status_log_wic_center_id "
+            "FOREIGN KEY (wic_center_id) REFERENCES wic_centers(id)")
+        conn.commit()
+    except Exception:
+        try: conn.rollback()
+        except: pass
     conn.close()
 
 def db_get_wic_centers() -> list:
@@ -348,10 +361,23 @@ def db_get_wic_centers() -> list:
 
 def db_get_wic_agents() -> list:
     conn = get_conn(); cur = conn.cursor()
-    # check if opening_day column exists
     cur.execute("SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID('wic_centers') AND name='opening_day'")
     has_od = cur.fetchone()[0] > 0
     od_col = "ISNULL(wc.opening_day,'')" if has_od else "''"
+    cur.execute("SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID('status_log') AND name='wic_center_id'")
+    has_wic_col = cur.fetchone()[0] > 0
+    if has_wic_col:
+        actual_sel = "last_on.wic_center_id AS actual_wic_center_id, ISNULL(last_on.work_location,'') AS actual_work_location"
+        actual_join = """
+        LEFT JOIN (
+            SELECT agent_id, wic_center_id, work_location,
+                   ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
+            FROM status_log
+            WHERE status='ON_SHIFT' AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+        ) last_on ON a.id=last_on.agent_id AND last_on.rn=1"""
+    else:
+        actual_sel = "NULL AS actual_wic_center_id, '' AS actual_work_location"
+        actual_join = ""
     cur.execute(f"""
         SELECT wc.id, wc.city, wc.location,
                {od_col} AS opening_day,
@@ -360,7 +386,9 @@ def db_get_wic_agents() -> list:
                a.full_name, a.team_leader,
                first_on.agent_timestamp AS checkin_time,
                last_off.agent_timestamp AS checkout_time,
-               last_ev.status AS current_status
+               last_ev.status AS current_status,
+               {actual_sel},
+               ISNULL(pause_calc.pause_minutes, 0) AS pause_minutes
         FROM wic_centers wc
         LEFT JOIN wic_agent_roles war ON war.wic_center_id = wc.id AND war.active = 1
         LEFT JOIN agents a ON a.id = war.agent_id AND a.active = 1
@@ -382,6 +410,18 @@ def db_get_wic_agents() -> list:
             FROM status_log
             WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
         ) last_ev ON a.id=last_ev.agent_id AND last_ev.rn=1
+        {actual_join}
+        LEFT JOIN (
+            SELECT agent_id,
+                   SUM(DATEDIFF(MINUTE, agent_timestamp, next_ts)) AS pause_minutes
+            FROM (
+                SELECT agent_id, agent_timestamp,
+                       LEAD(agent_timestamp) OVER (PARTITION BY agent_id ORDER BY agent_timestamp) AS next_ts
+                FROM status_log
+                WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE) AND status='PAUSE'
+            ) p WHERE next_ts IS NOT NULL
+            GROUP BY agent_id
+        ) pause_calc ON a.id=pause_calc.agent_id
         WHERE wc.active=1
         ORDER BY wc.city, wc.location, war.role, a.full_name
     """)
@@ -389,7 +429,8 @@ def db_get_wic_agents() -> list:
     day_labels = [('Mo', 0), ('Di', 1), ('Mi', 2), ('Do', 3), ('Fr', 4)]
     centers = {}
     for row in rows:
-        cid, city, location, opening_day, mon, tue, wed, thu, fri, role, full_name, team_leader, cin, cout, cstatus = row
+        cid, city, location, opening_day, mon, tue, wed, thu, fri, role, full_name, \
+            team_leader, cin, cout, cstatus, actual_wic_id, actual_work_loc, pause_min = row
         if cid not in centers:
             day_hours = [mon, tue, wed, thu, fri]
             lines = []
@@ -404,7 +445,10 @@ def db_get_wic_agents() -> list:
         if full_name:
             agent = {'name': full_name, 'team_leader': team_leader or '',
                      'checkin': str(cin) if cin else '', 'checkout': str(cout) if cout else '',
-                     'status': cstatus or ''}
+                     'status': cstatus or '',
+                     'actual_wic_center_id': actual_wic_id,
+                     'actual_work_location': actual_work_loc or '',
+                     'pause_minutes': int(pause_min) if pause_min else 0}
             rk = (role or '').upper()
             if rk == 'MAIN': centers[cid]['main'].append(agent)
             elif rk == 'BACKUP': centers[cid]['backup'].append(agent)
@@ -695,9 +739,11 @@ class StatusPayload(BaseModel):
     agent_username: str; agent_hostname: str; status: str
     note: str = ""; timestamp: str; client_version: str = "2.0.0"
     work_location: str = ""
+    wic_center_id: Optional[int] = None
 
 class ManualActionPayload(BaseModel):
     agent_id: int; performed_by: str; note: str = ""; work_location: str = ""
+    wic_center_id: Optional[int] = None
 
 class AckPayload(BaseModel):
     acked_by: str
@@ -782,8 +828,10 @@ async def manual_checkin(payload: ManualActionPayload):
     if not agent: raise HTTPException(404, "Agent not found")
     full_name, win_usr, tl = agent
     note = f"Manual check-in by {payload.performed_by} / Manuell durch {payload.performed_by}"
-    cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
-                   VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(), payload.agent_id)
+    cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id,work_location,wic_center_id)
+                   VALUES (?,?,?,?,?,?,?,?)""",
+                win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(),
+                payload.agent_id, payload.work_location, payload.wic_center_id)
     cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
                 payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
     conn.commit(); conn.close()
@@ -988,6 +1036,33 @@ async def get_wic_coverage(date: str = Query(...), wic_id: int = Query(...)):
 @app.get("/api/wic-agents", dependencies=[Depends(verify_api_key)])
 async def get_wic_agents():
     return db_get_wic_agents()
+
+@app.get("/api/agent-lookup", dependencies=[Depends(verify_api_key)])
+async def agent_lookup(username: str = Query(...)):
+    """Resolve a Windows username to an agent_id. Called once at kiosk startup."""
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT id FROM agents WHERE windows_username=? AND active=1", username)
+    row = cur.fetchone(); conn.close()
+    if not row:
+        raise HTTPException(404, f"No active agent found for username: {username}")
+    return {"agent_id": row[0]}
+
+@app.get("/api/agent-location-options", dependencies=[Depends(verify_api_key)])
+async def get_agent_location_options(agent_id: int = Query(...)):
+    """Return WIC center options for a given agent. Always returns home_office_allowed=true."""
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("""
+        SELECT war.wic_center_id, wc.city, war.role
+        FROM wic_agent_roles war
+        JOIN wic_centers wc ON wc.id = war.wic_center_id
+        WHERE war.agent_id = ? AND war.active = 1 AND wc.active = 1
+        ORDER BY CASE war.role WHEN 'MAIN' THEN 1 WHEN 'BACKUP' THEN 2 WHEN 'REGIONAL' THEN 3 ELSE 4 END, wc.city
+    """, agent_id)
+    rows = cur.fetchall(); conn.close()
+    return {
+        "home_office_allowed": True,
+        "wic_centers": [{"id": r[0], "name": r[1], "role": r[2]} for r in rows]
+    }
 
 @app.get("/api/today-holiday")
 async def get_today_holiday():
@@ -1587,6 +1662,14 @@ de:{
   tab_worked:'📊 Arbeitsstunden',
   th_days_worked:'Arbeitstage',th_total_hours:'Gesamtstunden',
   th_avg_hours:'\xD8 Std/Tag',th_auto_logouts:'Auto-Abmeldungen',
+  loc_modal_title:'Standort ausw\xE4hlen',
+  loc_modal_question:'Von wo arbeitet der Agent heute?',
+  loc_preselect_confirm:'Einchecken best\xE4tigen',
+  loc_home_office:'Home Office',loc_cancel:'Abbrechen',
+  loc_select_center:'WIC-Zentrum ausw\xE4hlen',
+  wa_at_center:'Hier',wa_elsewhere:'Anderes WIC',wa_home_office_loc:'Home Office',
+  wa_not_checked_loc:'Nicht eingecheckt',wa_pause_lbl:'Pause',
+  popup_lbl_pause:'Pause',popup_lbl_location:'Standort',
 },
 en:{
   page_title:'Shift Kiosk Dashboard – Infosys E.ON',
@@ -1666,6 +1749,14 @@ en:{
   tab_worked:'📊 Hours Report',
   th_days_worked:'Days Worked',th_total_hours:'Total Hours',
   th_avg_hours:'Avg h/Day',th_auto_logouts:'Auto-Logouts',
+  loc_modal_title:'Select Location',
+  loc_modal_question:'Where is the agent working today?',
+  loc_preselect_confirm:'Confirm Check-in',
+  loc_home_office:'Home Office',loc_cancel:'Cancel',
+  loc_select_center:'Select WIC Center',
+  wa_at_center:'Here',wa_elsewhere:'Other WIC',wa_home_office_loc:'Home Office',
+  wa_not_checked_loc:'Not checked in',wa_pause_lbl:'Pause',
+  popup_lbl_pause:'Pause',popup_lbl_location:'Location',
 }};
 let LANG=localStorage.getItem('dash_lang')||'de';
 function t(key){return(I18N[LANG]||I18N.de)[key]||'['+key+']';}
@@ -1813,11 +1904,65 @@ async function ensureToken(){
     catch(e){console.error('Token refresh failed:',e);}
   }
 }
+async function showLocationModal(agentId){
+  const r=await fetch('/api/agent-location-options?agent_id='+agentId,{headers:{'X-API-Key':SESSION_TOKEN}});
+  if(!r.ok){showError(t('err_generic')+'location options');return null;}
+  const opts=await r.json();
+  const centers=opts.wic_centers||[];
+  if(centers.length===0)return{work_location:'HOME_OFFICE',wic_center_id:null};
+  return new Promise((resolve)=>{
+    const isDark=!document.body.classList.contains('light');
+    const bg=isDark?'#1C2128':'#ffffff';
+    const fg=isDark?'#e0e0e0':'#24292f';
+    const muted=isDark?'#8B949E':'#57606a';
+    const border=isDark?'#30363D':'#d0d7de';
+    const inputBg=isDark?'#0D1117':'#f6f8fa';
+    const overlay=document.createElement('div');
+    overlay.style.cssText='position:fixed;inset:0;background:#00000099;z-index:10001;display:flex;align-items:center;justify-content:center';
+    const dlg=document.createElement('div');
+    dlg.style.cssText=`background:${bg};border:1px solid ${border};border-radius:10px;padding:24px 28px;min-width:360px;max-width:520px;font-family:Segoe UI,sans-serif;box-shadow:0 8px 32px #0006`;
+    function dismiss(result){overlay.remove();resolve(result);}
+    overlay.addEventListener('click',e=>{if(e.target===overlay)dismiss(null);});
+    let html=`<div style="font-size:1rem;font-weight:700;color:${fg};margin-bottom:10px">${t('loc_modal_title')}</div>`;
+    html+=`<div style="font-size:.84rem;color:${muted};margin-bottom:16px">${t('loc_modal_question')}</div>`;
+    if(centers.length===1){
+      const c=centers[0];
+      const roleCls={MAIN:'wa-main',BACKUP:'wa-backup',REGIONAL:'wa-regional'}[c.role]||'wa-main';
+      html+=`<div style="background:${inputBg};border:1px solid ${border};border-radius:6px;padding:12px 14px;margin-bottom:16px">`;
+      html+=`<span style="font-weight:700;color:${fg}">${c.name}</span> <span class="wa-chip ${roleCls}" style="margin-left:6px;font-size:.74rem">${c.role}</span></div>`;
+      html+=`<div style="display:flex;gap:8px">`;
+      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:#00C851;color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
+      html+=`<button id="lmHO" style="flex:1;padding:9px;background:#2196F3;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;font-size:.88rem">${t('loc_home_office')}</button>`;
+      html+=`<button id="lmCancel" style="padding:9px 14px;background:${isDark?'#21262D':'#e8eaed'};color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
+      html+=`</div>`;
+      dlg.innerHTML=html;overlay.appendChild(dlg);document.body.appendChild(overlay);
+      dlg.querySelector('#lmConfirm').onclick=()=>dismiss({work_location:'WIC',wic_center_id:c.id});
+      dlg.querySelector('#lmHO').onclick=()=>dismiss({work_location:'HOME_OFFICE',wic_center_id:null});
+      dlg.querySelector('#lmCancel').onclick=()=>dismiss(null);
+    }else{
+      html+=`<select id="lmSelect" style="width:100%;padding:8px 10px;margin-bottom:16px;background:${inputBg};border:1px solid ${border};color:${fg};border-radius:6px;font-size:.88rem">`;
+      centers.forEach(c=>{html+=`<option value="wic:${c.id}">${c.name} (${c.role})</option>`;});
+      html+=`<option value="ho">${t('loc_home_office')}</option></select>`;
+      html+=`<div style="display:flex;gap:8px">`;
+      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:#00C851;color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
+      html+=`<button id="lmCancel" style="padding:9px 14px;background:${isDark?'#21262D':'#e8eaed'};color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
+      html+=`</div>`;
+      dlg.innerHTML=html;overlay.appendChild(dlg);document.body.appendChild(overlay);
+      dlg.querySelector('#lmConfirm').onclick=()=>{
+        const v=dlg.querySelector('#lmSelect').value;
+        dismiss(v==='ho'?{work_location:'HOME_OFFICE',wic_center_id:null}:{work_location:'WIC',wic_center_id:parseInt(v.split(':')[1])});
+      };
+      dlg.querySelector('#lmCancel').onclick=()=>dismiss(null);
+    }
+  });
+}
 async function manualCheckin(agentId){
+  await ensureToken();
+  const loc=await showLocationModal(agentId);
+  if(loc===null)return;
   const pb=document.getElementById('performedBy').value||'Supervisor';
   if(!confirm(t('confirm_checkin')+pb))return;
-  await ensureToken();
-  const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
+  const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb,work_location:loc.work_location,wic_center_id:loc.wic_center_id})});
   if(!r.ok)showError(t('err_generic')+await r.text());
   else{setTimeout(refreshData,500);}
 }
@@ -2049,12 +2194,24 @@ function showWaPopup(evt,a){
   const fmt=s=>{if(!s)return'—';try{return new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'});}catch(e){return s;}};
   const stMap={ON_SHIFT:'ACTIVE',OFF:'DONE',AUTO_LOGOUT:'AUTO_LOGOUT',SICK_LEAVE:'SICK',EMERGENCY:'EMERGENCY'};
   const stCls=stMap[a.status]||'NOT_CHECKED_IN';
+  const locLabel=a=>{
+    if(a.actual_work_location==='HOME_OFFICE')return'<span style="color:#2196F3">Home Office</span>';
+    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)return'<span style="color:#00C851">WIC #'+a.actual_wic_center_id+'</span>';
+    return'—';
+  };
+  const pauseLabel=a=>{
+    if(!a.pause_minutes||a.pause_minutes<=0)return'—';
+    const h=Math.floor(a.pause_minutes/60),m=a.pause_minutes%60;
+    return(h?h+'h ':'')+m+'m';
+  };
   pop.innerHTML=
     `<div class="pop-name">${a.name}</div>`+
     `<span class="pill ${stCls} pop-status">${t(rawStatusKey(a.status||''))}</span>`+
     `<div class="pop-row"><span class="pop-label">${t('popup_lbl_tl')}</span><span class="pop-val">${a.team_leader||'—'}</span></div>`+
     `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkin')}</span><span class="pop-val">${fmt(a.checkin)}</span></div>`+
-    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkout')}</span><span class="pop-val">${fmt(a.checkout)}</span></div>`;
+    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkout')}</span><span class="pop-val">${fmt(a.checkout)}</span></div>`+
+    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_location')}</span><span class="pop-val">${locLabel(a)}</span></div>`+
+    (a.pause_minutes>0?`<div class="pop-row"><span class="pop-label">${t('popup_lbl_pause')}</span><span class="pop-val" style="color:#FF8C00">${pauseLabel(a)}</span></div>`:'');
   const r=evt.target.getBoundingClientRect();
   pop.style.display='block';
   const pw=pop.offsetWidth;
@@ -2094,23 +2251,36 @@ function renderWicAgents(centers){
   }
   const fmtT=s=>{try{return s?new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):''}catch(e){return ''}};
   const chipCls=a=>{if(a.status==='ON_SHIFT')return 'wa-on';if(a.status==='OFF'||a.status==='AUTO_LOGOUT')return 'wa-done';return 'wa-absent';};
-  const chipLabel=a=>{
-    const cin=fmtT(a.checkin);const cout=fmtT(a.checkout);
-    if(a.status==='ON_SHIFT'&&cin)return a.name+' <small>'+cin+'</small>';
-    if((a.status==='OFF'||a.status==='AUTO_LOGOUT')&&cin)return a.name+' <small>'+cin+(cout?'–'+cout:'')+'</small>';
-    return a.name;
+  const locDot=(a,centerId)=>{
+    if(!a.checkin)return'';
+    if(a.actual_wic_center_id===centerId)return' <span title="'+t('wa_at_center')+'" style="color:#00C851;font-size:.8rem">&#9679;</span>';
+    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)return' <span title="'+t('wa_elsewhere')+'" style="color:#FFD600;font-size:.8rem">&#9679;</span>';
+    if(a.actual_work_location==='HOME_OFFICE')return' <span title="'+t('wa_home_office_loc')+'" style="color:#2196F3;font-size:.8rem">&#9679;</span>';
+    return'';
   };
-  const chips=(arr)=>arr.length
-    ?arr.map(a=>`<span class="wa-chip ${chipCls(a)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a)}</span>`).join('')
+  const pauseTag=a=>{
+    if(!a.pause_minutes||a.pause_minutes<=0)return'';
+    const h=Math.floor(a.pause_minutes/60),m=a.pause_minutes%60;
+    return' <small style="color:#FF8C00">('+t('wa_pause_lbl')+':'+(h?h+'h':'')+m+'m)</small>';
+  };
+  const chipLabel=(a,centerId)=>{
+    const cin=fmtT(a.checkin);const cout=fmtT(a.checkout);
+    const dot=locDot(a,centerId);const pause=pauseTag(a);
+    if(a.status==='ON_SHIFT'&&cin)return a.name+dot+' <small>'+cin+'</small>'+pause;
+    if((a.status==='OFF'||a.status==='AUTO_LOGOUT')&&cin)return a.name+dot+' <small>'+cin+(cout?'–'+cout:'')+'</small>'+pause;
+    return a.name+dot;
+  };
+  const chips=(arr,centerId)=>arr.length
+    ?arr.map(a=>`<span class="wa-chip ${chipCls(a)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a,centerId)}</span>`).join('')
     :'<span style="color:#444;font-size:.78rem">—</span>';
   centers.forEach(c=>{
     const tr=document.createElement('tr');
     tr.innerHTML=
       '<td><b>'+c.city+'</b>'+(c.location?'<br><span style="color:#555;font-size:.73rem">'+c.location+'</span>':'')+'</td>'+
       '<td><span class="wa-days">'+(c.hours&&c.hours.length?c.hours.join('<br>'):(c.opening_day||'—'))+'</span></td>'+
-      '<td>'+chips(c.main)+'</td>'+
-      '<td>'+chips(c.backup)+'</td>'+
-      '<td>'+chips(c.regional)+'</td>';
+      '<td>'+chips(c.main,c.id)+'</td>'+
+      '<td>'+chips(c.backup,c.id)+'</td>'+
+      '<td>'+chips(c.regional,c.id)+'</td>';
     body.appendChild(tr);
   });
 }
