@@ -92,6 +92,8 @@ ShiftKiosk je dvodelni sistem za evidenciju prisustva na smeni za tim **Infosys 
 | `scripts/seed_data.py` | srednji | Seed skripta: 68 agenata + 43 WIC centra |
 | `deploy/Deploy-Application.ps1` | srednji | Stariji PowerShell deploy (korisnici bez admina) |
 | `deploy/SupportFiles/install_requirements.bat` | mali | Batch skripta za pip install requests |
+| `deploy/install_kiosk.bat` | mali | **Novi agent installer** — admin bat za MWP uređaje; registruje samo `\ShiftKiosk` task (ne server/tunel taskove) |
+| `fix_bash_aslr.ps1` | mali | ASLR exclusion skripta — popravlja Cygwin fork problem (`0xC0000142`) na mašinama sa Mandatory ASLR (Intune/GPO) |
 | `deploy/Files/main_kiosk.py` | kopija | Kiosk za deploy (Deploy-Application.ps1) |
 | `deploy/Files/config.ini` | kopija | Config za deploy |
 | `deploy/Files/python-3.12.10-amd64.exe` | ~25 MB | Python installer (stariji deploy) |
@@ -379,6 +381,7 @@ Kolone iz INSERT (server.py:654) i ORDER BY (server.py:218):
 
 **Verzija:** 2.1.1 (linija 2 i linija 500)  
 **Jezik:** Python 3.x  
+**BASE_DIR:** `Path(__file__).resolve().parent` — sve putanje (`config.ini`, `pending_queue.json`, `kiosk.log`) su relativne u odnosu na folder skripte, bez hardkodiranih putanja. Skriptu je moguće pokrenuti iz bilo kog foldera.  
 
 ### 6.1 Zavisnosti
 
@@ -481,6 +484,34 @@ Retry worker u pozadini: svake 30 sekundi pokušava da flush-uje red (linija 131
 | `OFF` | — | ✓ | Windows logoff (`shutdown.exe /l`) |
 | `AUTO_LOGOUT` | auto (9h) | auto (9h) | Lock workstation |
 
+### 6.8 Dvojezični sistem (DE / EN)
+
+Sav vidljivi tekst kioska je pohranjen u `STRINGS` rječniku i prikazuje se isključivo putem `t(key)` helpera — nema hardkodiranih stringova u UI kodu.
+
+```python
+STRINGS = {
+    "de": { "btn_on_shift": "Schicht beginnen", ... },
+    "en": { "btn_on_shift": "Start Shift", ... },
+}
+
+def t(key):
+    return STRINGS.get(get_lang(), STRINGS["de"]).get(key, f"[{key}]")
+```
+
+**`get_lang()` — redosljed razrješavanja:**
+
+| Prioritet | Uslov | Rezultat |
+|---|---|---|
+| 1 | `[settings] language = de` ili `en` u `config.ini` | Koristi tu vrijednost direktno |
+| 2 | `language = auto` ili ključ/sekcija nedostaje | Poziva `GetUserDefaultUILanguage()` (Windows API) |
+| 3 | Primarna vrijednost `lang_id & 0x3FF == 0x07` | `"de"` (pokrivenost: de-DE, de-AT, de-CH) |
+| 4 | Bilo koji drugi primarni ID | `"en"` |
+| 5 | Bilo koji izuzetak u detekciji | `"en"` (nikad ne puca) |
+
+**Važno:** Interni statusni kodovi servera (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`) su uvijek engleske vrijednosti i **nikad se ne prevode** — prevodi se samo prikazani tekst.
+
+`AUTO_LOGOUT` nota je jednojezična: `"Auto-logout: agent did not sign out"`.
+
 ---
 
 ## 7. Config fajlovi
@@ -533,9 +564,21 @@ api_key = Fb***MASKIRAN***PM
 [Security]
 supervisor_exit_shortcut = ctrl+shift+alt+a
 require_confirmation = True
+
+[settings]
+language = auto
 ```
 
 > `require_confirmation` se ne čita nigde u `main_kiosk.py` — samo `supervisor_exit_shortcut` je dokumentacijski.
+
+**Vrijednosti `[settings] language`:**
+
+| Vrijednost | Ponašanje |
+|---|---|
+| `de` | Uvijek njemački, bez detekcije |
+| `en` | Uvijek engleski, bez detekcije |
+| `auto` (default) | Automatska detekcija iz Windows UI jezika (vidi §6.8) |
+| *ključ nedostaje* | Isto kao `auto` |
 
 ---
 
@@ -587,12 +630,21 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 9.1 Scheduled taskovi [VERIFIED 2026-06-17]
 
-| Task | Pokreće | Okidač | Napomena |
-|---|---|---|---|
-| `ShiftKioskServer` | `server.py` | AtLogon | Pokreće se kada se S69307 loguje |
-| `ShiftKioskTunnel` | `devtunnel host shift-kiosk` | AtLogon | Tunel: `https://ssr7tm2l-8000.euw.devtunnels.ms` |
-| `ShiftKiosk` | `main_kiosk.py` | AtLogon | Na agentovim laptopima |
+**Host mašina (CPCS69307-SSJE1, korisnik S69307) — 3 taska:**
 
+| Task | Pokreće | Okidač | RunAs | Napomena |
+|---|---|---|---|---|
+| `ShiftKioskServer` | `server.py` | AtLogon | S69307 | FastAPI server na portu 8000 |
+| `ShiftKioskTunnel` | `devtunnel host shift-kiosk` | AtLogon | S69307 | Tunel: `https://ssr7tm2l-8000.euw.devtunnels.ms` |
+| `ShiftKiosk` | `main_kiosk.py` | AtLogon | BUILTIN\Users | Kiosk klijent — registrovan i na host mašini |
+
+**Agent mašine (MWP uređaji) — SAMO 1 task:**
+
+| Task | Pokreće | Okidač | RunAs | Napomena |
+|---|---|---|---|---|
+| `ShiftKiosk` | `main_kiosk.py` | AtLogon (60s delay) | BUILTIN\Users | Registruje `deploy\install_kiosk.bat` |
+
+> **VAŽNO:** `\ShiftKioskServer` i `\ShiftKioskTunnel` se **nikad ne instaliraju** na agent mašine.  
 > **NIKAD ne pokretati uvicorn ručno na portu 8000** dok `ShiftKioskServer` task radi — doći će do konflikta.
 
 ### 9.2 Restart servera (primena izmena u server.py)
@@ -631,7 +683,8 @@ UPSERT-uje 68 agenata (match po `full_name`) i 43 WIC centra (match po `city+loc
 | Agent ne pojavljuje se na dashboardu | `windows_username` u `agents` tabeli ne odgovara Windows loginu agenta | UPDATE agents SET windows_username=? WHERE id=? |
 | `SyntaxError: Invalid or unexpected token` na `/dashboard` | Python `\n` u JS string unutar triple-quoted stringa | Popravljeno 2026-06-17: `\\n` u `confirm()` pozivima |
 | Server ne starta / crash | Greška pri čitanju `server_config.ini` (nema fajla ili pogrešan key) | Proveri `C:\ShiftKiosk\server\server_config.ini` |
-| Kiosk se ne pokreće pri logovanju | Task `ShiftKiosk` nije registrovan / Python nije na pravoj putanji | Pokreni `install.ps1` ponovo kao admin |
+| Kiosk se ne pokreće pri logovanju | Task `ShiftKiosk` nije registrovan / Python nije na pravoj putanji | Pokreni `deploy\install_kiosk.bat` (ili `install.ps1`) ponovo kao admin |
+| `dofork: child died unexpectedly, exit code 0xC0000142` pri pokretanju bash/git | Mandatory ASLR (`ForceRelocateImages`) iz Intune/GPO politike blokira Cygwin `fork()` | Pokrenuti `C:\ShiftKiosk\fix_bash_aslr.ps1` kao Administrator. Može se ponoviti nakon Intune sinhronizacije — pokrenuti skriptu ponovo. |
 | Notifikacije se ne šalju | `teams_enabled = False` u config | Postavi `teams_enabled = True` i `teams_webhook_url` |
 | `charset_normalizer` offline install pada | cp312-win32 wheel ne radi sa 64-bit Pythonom | Koristi online install (install.ps1 ima fallback) |
 | `vw_current_status` greška | View ne postoji u bazi | CREATE VIEW ručno (schema nije u repozitorijumu) |

@@ -99,6 +99,19 @@ Set-ExecutionPolicy -Scope Process Bypass
 | `[Server] url` | Base URL of the FastAPI server (tunnel or LAN) |
 | `[Server] api_key` | Must match `server_config.ini` api_key |
 | `[Security] supervisor_exit_shortcut` | Key combo to exit kiosk (default: Ctrl+Shift+Alt+A) |
+| `[settings] language` | Language: `de` (German), `en` (English), or `auto` (default — detect from Windows) |
+
+### Language Detection
+
+Resolution order when `language = auto` (or key/section is missing):
+
+1. Explicit `de` or `en` in `[settings] language` — always wins, no detection needed
+2. Calls `GetUserDefaultUILanguage()` (Windows API, no network, no registry write)
+   - Primary language ID `0x07` → `"de"` (covers de-DE, de-AT, de-CH)
+   - Any other primary ID → `"en"`
+3. Any exception during detection → `"en"` (never crashes the kiosk)
+
+Server-side status codes (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`) are always English internal values and are never translated — only displayed text changes.
 
 ---
 
@@ -165,3 +178,17 @@ The dashboard supports **dark mode** (default) and **light mode**. Click the **�
 The dashboard obtains a short-lived session token on page load from `GET /api/session`. All subsequent API calls use this token — the master API key is never sent to the browser. Tokens are HMAC-SHA256-signed with the master key and expire after 8 hours. Kiosk clients continue to authenticate with the master key via the `X-API-Key` header.
 
 The server is intended for internal network / dev-tunnel use. Do not expose it publicly without adding a login layer in front of `/api/session`.
+
+---
+
+## Troubleshooting
+
+| Symptom | Cause | Fix |
+|---------|-------|-----|
+| Bash / Git fail: `dofork: child died unexpectedly, exit code 0xC0000142` | Mandatory ASLR (`ForceRelocateImages`) enforced by Intune/GPO breaks Cygwin `fork()` | Run `C:\ShiftKiosk\fix_bash_aslr.ps1` as Administrator. May recur after Intune policy sync — rerun the script. |
+| Dashboard shows 0 rows in Live tab | SQL error in `db_get_attendance()` — column missing in `status_log` | Restart server — `db_init()` adds missing columns on startup |
+| `POST /api/status` returns 401 | API key mismatch between `kiosk/config.ini` and `server_config.ini` | Synchronise both keys |
+| Kiosk queues all events, never sends | Tunnel down or URL changed | Check `ShiftKioskTunnel` task; verify `[Server] url` in `kiosk/config.ini` |
+| Agent not appearing on dashboard | `windows_username` in `agents` table does not match Windows login | `UPDATE agents SET windows_username=? WHERE id=?` |
+| Kiosk shows wrong language or `[key]` placeholders | `[settings]` section absent from `config.ini` after re-deploy | Ensure `config.ini` contains `[settings]` with `language = auto` |
+| Kiosk not starting at logon on agent machine | `\ShiftKiosk` task not registered or Python path wrong | Run `deploy\install_kiosk.bat` as Administrator on the agent machine |

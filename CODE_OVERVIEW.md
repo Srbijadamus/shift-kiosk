@@ -85,6 +85,9 @@
 | `http_post(payload)` | function | POSTs one status payload to `/api/status`; returns `(ok, error_str)` |
 | `http_health()` | function | GETs `/health` to check server reachability |
 | `send_status(status, note)` | function | High-level: tries to POST, falls back to queue if offline |
+| `STRINGS` | dict | Nested `{"de": {key: text}, "en": {key: text}}` — every visible kiosk string; all UI text is rendered via `t()`, never hardcoded inline |
+| `get_lang()` | function | Returns active language (`"de"` or `"en"`). Order: explicit override in `config.ini [settings] language` → `GetUserDefaultUILanguage()` Windows API (primary ID `0x07` = German, else English) → `"en"` on any exception |
+| `t(key)` | function | Looks up `key` in `STRINGS[get_lang()]`; returns `[key]` sentinel if missing |
 | `_install_key_hook()` | function | Installs a Windows low-level keyboard hook to block Win key, Alt+F4, Alt+Tab during Phase 1 |
 | `_unhook()` | function | Disables key blocking and removes the hook |
 | `lock_workstation()` | function | Calls `LockWorkStation()` via ctypes |

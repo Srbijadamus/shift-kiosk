@@ -1,0 +1,204 @@
+**********************
+PowerShell transcript start
+Start time: 20260617132807
+Username: U-DOM1\S69307
+RunAs User: U-DOM1\S69307
+Configuration Name: 
+Machine: CPCS69307-SSJE1 (Microsoft Windows NT 10.0.26100.0)
+Host Application: C:\Program Files\WindowsApps\Microsoft.PowerShell_7.6.2.0_x64__8wekyb3d8bbwe\pwsh.dll
+Process ID: 22296
+PSVersion: 7.6.2
+PSEdition: Core
+GitCommitId: 7.6.2
+OS: Microsoft Windows 10.0.26100
+Platform: Win32NT
+PSCompatibleVersions: 1.0, 2.0, 3.0, 4.0, 5.0, 5.1, 6.0, 7.0
+PSRemotingProtocolVersion: 2.4
+SerializationVersion: 1.1.0.1
+WSManStackVersion: 3.0
+**********************
+
+ShiftKiosk CLIENT inventory  —  2026-06-17 13:28:07
+Host: CPCS69307-SSJE1   User: S69307
+
+========================================================================
+  1. KIOSK FOLDER (sadrzaj C:\ShiftKiosk\kiosk)
+========================================================================
+  config.ini                                          226 bytes  2026-06-16 14:18
+  install_log.txt                                     197 bytes  2026-06-01 18:23
+  kiosk.log                                        12.181 bytes  2026-06-17 13:26
+  main_kiosk.py                                    19.991 bytes  2026-06-02 11:57
+  pending_queue.json                                    2 bytes  2026-06-17 07:50
+
+========================================================================
+  2. config.ini (api_key maskiran)
+========================================================================
+  [Company]
+  name = Infosys - E.ON
+
+  [Server]
+  url = https://ssr7tm2l-8000.euw.devtunnels.ms
+  api_key = FbHC****PM   [maskirano - pun kljuc je u fajlu]
+
+  [Security]
+  supervisor_exit_shortcut = ctrl+shift+alt+a
+  require_confirmation = True
+
+========================================================================
+  3. main_kiosk.py — verzija, importi, blocking/kiosk logika
+========================================================================
+  [OK]   main_kiosk.py linija: 500
+
+  --- IMPORTI (sta treba pip install) ---
+     line 7: import configparser
+     line 8: import ctypes
+     line 9: import ctypes.wintypes
+     line 10: import json
+     line 11: import os
+     line 12: import socket
+     line 13: import subprocess
+     line 14: import sys
+     line 15: import threading
+     line 16: import time
+     line 17: from datetime import datetime
+     line 18: from pathlib import Path
+     line 20: import tkinter as tk
+     line 21: from tkinter import messagebox, simpledialog
+     line 24: import requests
+     line 27: import requests
+
+  --- KLJUCNI MARKERI (kako blokira / kako salje serveru) ---
+     [VERSION           ] line 2: # Language: English / German | Version: 2.1.1
+     [VERSION           ] line 122: "timestamp": datetime.now().isoformat(), "client_version": "2.1.1"}
+     [SERVER_URL        ] line 48: SERVER_URL   = cfg.get("Server",  "url",       fallback="http://localhost:8000")
+     [SERVER_URL        ] line 102: r = requests.post(f"{SERVER_URL}/api/status", json=payload,
+     [SERVER_URL        ] line 114: r = requests.get(f"{SERVER_URL}/health", timeout=3, verify=False)
+     [api_key           ] line 49: API_KEY      = cfg.get("Server",  "api_key",   fallback="")
+     [api_key           ] line 103: headers={"X-API-Key": API_KEY}, timeout=5, verify=False)
+     [config.ini        ] line 30: CONFIG_FILE = BASE_DIR / "config.ini"
+     [fullscreen        ] line 3: # Phase 1: Fullscreen startup block
+     [fullscreen        ] line 219: r.attributes("-fullscreen", True); r.attributes("-topmost", True)
+     [fullscreen        ] line 290: log("Phase1 ON_SHIFT: closing fullscreen")
+     [topmost           ] line 219: r.attributes("-fullscreen", True); r.attributes("-topmost", True)
+     [topmost           ] line 304: self.overlay.lift(); self.root.attributes("-topmost", True)
+     [topmost           ] line 350: r.overrideredirect(True); r.attributes("-topmost", True)
+     [topmost           ] line 355: try: r.attributes("-topmost", True); r.lift(); r.after(3000, keep_on_top)
+     [overrideredirect  ] line 220: r.overrideredirect(True); r.protocol("WM_DELETE_WINDOW", lambda: None)
+     [overrideredirect  ] line 350: r.overrideredirect(True); r.attributes("-topmost", True)
+     [overrideredirect  ] line 455: self.warn_win.overrideredirect(True); self.warn_win.attributes("-topmost", True)
+     [WM_DELETE_WINDOW  ] line 220: r.overrideredirect(True); r.protocol("WM_DELETE_WINDOW", lambda: None)
+     [WM_DELETE_WINDOW  ] line 351: r.protocol("WM_DELETE_WINDOW", lambda: None)
+     [focus_force       ] line 221: r.focus_force()
+     [attributes\(      ] line 219: r.attributes("-fullscreen", True); r.attributes("-topmost", True)
+     [attributes\(      ] line 304: self.overlay.lift(); self.root.attributes("-topmost", True)
+     [attributes\(      ] line 350: r.overrideredirect(True); r.attributes("-topmost", True)
+     [attributes\(      ] line 355: try: r.attributes("-topmost", True); r.lift(); r.after(3000, keep_on_top)
+     [state\(           ] line 155: alt = ctypes.windll.user32.GetKeyState(0x12) & 0x8000
+     [lift\(            ] line 304: self.overlay.lift(); self.root.attributes("-topmost", True)
+     [lift\(            ] line 355: try: r.attributes("-topmost", True); r.lift(); r.after(3000, keep_on_top)
+     [/api/status       ] line 102: r = requests.post(f"{SERVER_URL}/api/status", json=payload,
+     [/health           ] line 114: r = requests.get(f"{SERVER_URL}/health", timeout=3, verify=False)
+     [pending_queue     ] line 31: QUEUE_FILE  = BASE_DIR / "pending_queue.json"
+     [requests\.        ] line 102: r = requests.post(f"{SERVER_URL}/api/status", json=payload,
+     [requests\.        ] line 114: r = requests.get(f"{SERVER_URL}/health", timeout=3, verify=False)
+
+========================================================================
+  4. PYTHON 3.9 — verzija i instalirani paketi
+========================================================================
+  [OK]   Python exe: C:\Python39\python.exe
+     Python 3.9.7
+
+  --- pip list ---
+     Package           Version
+     ----------------- -----------
+     annotated-doc     0.0.4
+     annotated-types   0.7.0
+     anyio             4.12.1
+     click             8.1.8
+     colorama          0.4.6
+     et_xmlfile        2.0.0
+     exceptiongroup    1.3.1
+     fastapi           0.128.8
+     geographiclib     2.1
+     geopy             2.4.1
+     h11               0.16.0
+     idna              3.18
+     numpy             2.0.2
+     openpyxl          3.1.5
+     pandas            2.3.3
+     pip               21.2.3
+     pydantic          2.13.4
+     pydantic_core     2.46.4
+     pyodbc            5.3.0
+     python-dateutil   2.9.0.post0
+     python-multipart  0.0.20
+     pytz              2026.2
+     pywin32           301
+     setuptools        57.4.0
+     six               1.17.0
+     starlette         0.49.3
+     typing_extensions 4.15.0
+     typing-inspection 0.4.2
+     tzdata            2026.2
+     uvicorn           0.39.0
+     WARNING: You are using pip version 21.2.3; however, version 26.0.1 is available.
+     You should consider upgrading via the 'C:\Python39\python.exe -m pip install --upgrade pip' command.
+
+========================================================================
+  5. SHORTCUT (.lnk) — sta tacno pokrece
+========================================================================
+  [OK]   Shortcut: C:\Users\S69307\OneDrive - E.ON\Desktop\ShiftKiosk.lnk
+     Target:   C:\Program Files\Python310\pythonw.exe
+     Args:     C:\ShiftKiosk\kiosk\main_kiosk.py
+     WorkDir:  C:\ShiftKiosk\kiosk
+     Icon:     C:\Program Files\Python310\python.exe,0
+
+========================================================================
+  6. AUTOSTART na ovom racunaru (kako se kiosk dize)
+========================================================================
+  --- Scheduled tasks koji sadrze 'kiosk' ili 'shift' ---
+  [OK]   Task: ShiftKiosk   State=Ready
+     Action : C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe C:\ShiftKiosk\kiosk\main_kiosk.py   (WorkDir: )
+     Trigger: MSFT_TaskLogonTrigger
+     RunAs  :   RunLevel=Highest
+  [OK]   Task: ShiftKioskServer   State=Running
+     Action : C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe C:\ShiftKiosk\server\server.py   (WorkDir: C:\ShiftKiosk\server)
+     Trigger: MSFT_TaskLogonTrigger
+     RunAs  : S69307  RunLevel=Highest
+  [OK]   Task: ShiftKioskTunnel   State=Running
+     Action : C:\Users\S69307\AppData\Local\Microsoft\WinGet\Packages\Microsoft.devtunnel_Microsoft.Winget.Source_8wekyb3d8bbwe\devtunnel.exe host shift-kiosk   (WorkDir: )
+     Trigger: MSFT_TaskLogonTrigger
+     RunAs  : S69307  RunLevel=Limited
+
+  --- Startup folderi ---
+     C:\Users\S69307\AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup :
+        An OneNote senden.lnk
+        Google Chrome.lnk
+        Microsoft Teams - Verknüpfung.lnk
+        Outlook (classic) - Verknüpfung.lnk
+        Representative Console [btrs.eon.com].lnk
+        SYSTEM_TRAY.ps1.disabled
+     C:\ProgramData\Microsoft\Windows\Start Menu\Programs\StartUp :
+        NUIA.lnk
+        SCinterface RegisterTool.lnk
+
+  --- Run registry kljucevi ---
+     HKCU:\Software\Microsoft\Windows\CurrentVersion\Run :
+     HKLM:\Software\Microsoft\Windows\CurrentVersion\Run :
+
+========================================================================
+  7. OFFLINE PYTHON 3.9 INSTALLER (postoji li vec negde)
+========================================================================
+  [WARN] Nema offline python-3.9*.exe installera.
+     (U paket cemo ukljuciti python-3.9.13-amd64.exe - skinuti sa python.org/downloads/release/python-3913)
+
+========================================================================
+  KRAJ
+========================================================================
+  Izvestaj: C:\ShiftKiosk\kiosk_inventory_report.txt
+  Posalji taj fajl nazad.
+
+**********************
+PowerShell transcript end
+End time: 20260617132818
+**********************

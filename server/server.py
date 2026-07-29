@@ -2,7 +2,7 @@
 # Language: English / German | Version: 2.0.0
 
 import asyncio, configparser, csv, hashlib, hmac, io, logging, openpyxl, re, time
-from datetime import datetime
+from datetime import datetime, date as _date, timedelta
 from typing import Optional, List
 import pyodbc, uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File
@@ -97,10 +97,11 @@ def db_insert_status(payload: dict, ip: str) -> int:
         if row: agent_id = row[0]
     cur.execute(
         """INSERT INTO status_log
-           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id)
-           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?)""",
+           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location)
+           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?)""",
         payload["agent_username"], payload["agent_hostname"],
-        payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id)
+        payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
+        payload.get("work_location", ""))
     row = cur.fetchone(); conn.commit(); conn.close()
     return row[0] if row else -1
 
@@ -130,13 +131,76 @@ def db_get_stats() -> dict:
     cur.execute("SELECT status,COUNT(*) FROM vw_current_status GROUP BY status")
     stats = {r[0]:r[1] for r in cur.fetchall()}; conn.close(); return stats
 
-def db_get_shift_summary(filter_date) -> list:
+def _iso_week_bounds() -> tuple:
+    """Return (monday_iso, today_iso) using ISO week convention (Monday=0)."""
+    today = _date.today()
+    monday = today - timedelta(days=today.weekday())
+    return monday.isoformat(), today.isoformat()
+
+def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = "SELECT * FROM vw_shift_summary WHERE 1=1"; p = []
-    if filter_date: q += " AND work_date=?"; p.append(filter_date)
-    else: q += " AND work_date=CAST(GETDATE() AS DATE)"
-    q += " ORDER BY agent_username"
+    q = """
+        SELECT s.agent_username,
+               COALESCE(ar.full_name, s.agent_username) AS full_name,
+               COALESCE(ar.team_leader, '') AS team_leader,
+               s.work_date, s.shift_start, s.shift_end,
+               CASE WHEN s.shift_end IS NULL AND s.shift_start IS NOT NULL
+                    THEN DATEDIFF(MINUTE, s.shift_start, GETDATE())
+                    ELSE s.duration_minutes END AS duration_minutes,
+               s.was_auto_logout,
+               CASE WHEN s.shift_end IS NULL AND s.shift_start IS NOT NULL
+                    THEN 1 ELSE 0 END AS is_ongoing
+        FROM vw_shift_summary s
+        OUTER APPLY (
+            SELECT TOP 1 a.full_name, a.team_leader
+            FROM agents a
+            WHERE a.windows_username = s.agent_username
+               OR a.full_name = s.agent_username
+            ORDER BY CASE WHEN a.windows_username = s.agent_username THEN 0 ELSE 1 END
+        ) ar
+        WHERE s.work_date BETWEEN ? AND ?"""
+    p = [date_from, date_to]
+    if filter_tl:
+        q += " AND COALESCE(ar.team_leader, '') = ?"
+        p.append(filter_tl)
+    q += " ORDER BY s.work_date DESC, s.shift_start DESC"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+
+def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) -> list:
+    rows = db_get_shift_summary(date_from, date_to, filter_tl)
+    agents: dict = {}
+    for r in rows:
+        key = r['agent_username']
+        if key not in agents:
+            agents[key] = {
+                'agent_username': key,
+                'full_name': r['full_name'],
+                'team_leader': r['team_leader'],
+                '_days': set(),
+                '_total_min': 0,
+                'auto_logouts': 0,
+            }
+        agents[key]['_days'].add(r['work_date'])
+        if r['duration_minutes'] is not None:
+            agents[key]['_total_min'] += int(r['duration_minutes'])
+        if r['was_auto_logout']:
+            agents[key]['auto_logouts'] += 1
+    result = []
+    for a in agents.values():
+        days = len(a['_days'])
+        total_min = a['_total_min']
+        avg_min = total_min / days if days > 0 else 0
+        result.append({
+            'full_name': a['full_name'],
+            'agent_username': a['agent_username'],
+            'team_leader': a['team_leader'],
+            'days_worked': days,
+            'total_hours': round(total_min / 60, 2),
+            'avg_hours_day': round(avg_min / 60, 2),
+            'auto_logouts': a['auto_logouts'],
+        })
+    result.sort(key=lambda x: (x['full_name'] or x['agent_username']).lower())
+    return result
 
 def db_get_attendance(filter_date=None, filter_tl=None) -> list:
     conn = get_conn(); cur = conn.cursor()
@@ -262,6 +326,7 @@ def db_init():
         ("emergency_acked_by","NVARCHAR(200)"),
         ("teams_sent",        "BIT DEFAULT 0"),
         ("email_sent",        "BIT DEFAULT 0"),
+        ("work_location",     "NVARCHAR(50) DEFAULT ''"),
     ]:
         try:
             cur.execute(
@@ -278,6 +343,71 @@ def db_get_wic_centers() -> list:
     conn = get_conn(); cur = conn.cursor()
     cur.execute("SELECT * FROM wic_centers WHERE active=1 ORDER BY city, location")
     rows = _rows(cur); conn.close(); return rows
+
+def db_get_wic_agents() -> list:
+    conn = get_conn(); cur = conn.cursor()
+    # check if opening_day column exists
+    cur.execute("SELECT COUNT(*) FROM sys.columns WHERE object_id=OBJECT_ID('wic_centers') AND name='opening_day'")
+    has_od = cur.fetchone()[0] > 0
+    od_col = "ISNULL(wc.opening_day,'')" if has_od else "''"
+    cur.execute(f"""
+        SELECT wc.id, wc.city, wc.location,
+               {od_col} AS opening_day,
+               wc.monday, wc.tuesday, wc.wednesday, wc.thursday, wc.friday,
+               war.role,
+               a.full_name, a.team_leader,
+               first_on.agent_timestamp AS checkin_time,
+               last_off.agent_timestamp AS checkout_time,
+               last_ev.status AS current_status
+        FROM wic_centers wc
+        LEFT JOIN wic_agent_roles war ON war.wic_center_id = wc.id AND war.active = 1
+        LEFT JOIN agents a ON a.id = war.agent_id AND a.active = 1
+        LEFT JOIN (
+            SELECT agent_id, MIN(agent_timestamp) AS agent_timestamp
+            FROM status_log WHERE status='ON_SHIFT'
+            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            GROUP BY agent_id
+        ) first_on ON a.id=first_on.agent_id
+        LEFT JOIN (
+            SELECT agent_id, MAX(agent_timestamp) AS agent_timestamp
+            FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
+            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            GROUP BY agent_id
+        ) last_off ON a.id=last_off.agent_id
+        LEFT JOIN (
+            SELECT agent_id, status,
+                   ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
+            FROM status_log
+            WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+        ) last_ev ON a.id=last_ev.agent_id AND last_ev.rn=1
+        WHERE wc.active=1
+        ORDER BY wc.city, wc.location, war.role, a.full_name
+    """)
+    rows = cur.fetchall(); conn.close()
+    day_labels = [('Mo', 0), ('Di', 1), ('Mi', 2), ('Do', 3), ('Fr', 4)]
+    centers = {}
+    for row in rows:
+        cid, city, location, opening_day, mon, tue, wed, thu, fri, role, full_name, team_leader, cin, cout, cstatus = row
+        if cid not in centers:
+            day_hours = [mon, tue, wed, thu, fri]
+            lines = []
+            for label, idx in day_labels:
+                h = (day_hours[idx] or '').strip()
+                if h and h.lower() != 'closed':
+                    lines.append(f"{label}. {h}")
+            centers[cid] = {'id': cid, 'city': city, 'location': location or '',
+                            'opening_day': opening_day or '',
+                            'hours': lines,
+                            'main': [], 'backup': [], 'regional': []}
+        if full_name:
+            agent = {'name': full_name, 'team_leader': team_leader or '',
+                     'checkin': str(cin) if cin else '', 'checkout': str(cout) if cout else '',
+                     'status': cstatus or ''}
+            rk = (role or '').upper()
+            if rk == 'MAIN': centers[cid]['main'].append(agent)
+            elif rk == 'BACKUP': centers[cid]['backup'].append(agent)
+            elif rk == 'REGIONAL': centers[cid]['regional'].append(agent)
+    return list(centers.values())
 
 def db_get_wic_coverage(filter_date: str, wic_id: int):
     conn = get_conn(); cur = conn.cursor()
@@ -562,6 +692,7 @@ async def verify_api_key(
 class StatusPayload(BaseModel):
     agent_username: str; agent_hostname: str; status: str
     note: str = ""; timestamp: str; client_version: str = "2.0.0"
+    work_location: str = ""
 
 class ManualActionPayload(BaseModel):
     agent_id: int; performed_by: str; note: str = ""
@@ -575,7 +706,7 @@ class WicCenterPayload(BaseModel):
     monday: str = ""; tuesday: str = ""; wednesday: str = ""; thursday: str = ""
     friday: str = ""; saturday: str = ""; sunday: str = ""
 
-VALID_STATUSES = {"ON_SHIFT","SICK_LEAVE","OFF","EMERGENCY","AUTO_LOGOUT"}
+VALID_STATUSES = {"ON_SHIFT","SICK_LEAVE","OFF","EMERGENCY","AUTO_LOGOUT","PAUSE"}
 
 # ---------------------------------------------------------------------------
 # Endpoints
@@ -707,8 +838,13 @@ async def get_history(date: Optional[str]=Query(None), status: Optional[str]=Que
 async def get_stats(): return db_get_stats()
 
 @app.get("/api/summary", dependencies=[Depends(verify_api_key)])
-async def get_summary(date: Optional[str]=Query(None)):
-    return db_get_shift_summary(date)
+async def get_summary(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    tl:        Optional[str] = Query(None),
+):
+    mon, today = _iso_week_bounds()
+    return db_get_shift_summary(date_from or mon, date_to or today, tl)
 
 @app.get("/api/export/csv", dependencies=[Depends(verify_api_key)])
 async def export_csv(date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
@@ -734,24 +870,46 @@ async def export_attendance_csv(tl: Optional[str]=Query(None)):
         media_type="text/csv", headers={"Content-Disposition":"attachment; filename=attendance.csv"})
 
 @app.get("/api/export/summary/csv", dependencies=[Depends(verify_api_key)])
-async def export_summary_csv(date: Optional[str]=Query(None)):
-    rows = db_get_shift_summary(date)
-    _LABELS = {
-        "agent_username": "Agent / Agent",
-        "agent_hostname": "Hostname / Hostname",
-        "work_date": "Date / Datum",
-        "shift_start": "Start / Beginn",
-        "shift_end": "End / Ende",
-        "duration_minutes": "Duration (min) / Dauer (min)",
-        "was_auto_logout": "Auto Logout / Auto Abmeldung",
-    }
+async def export_summary_csv(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    tl:        Optional[str] = Query(None),
+    lang:      str           = Query('de'),
+):
+    mon, today = _iso_week_bounds()
+    rows = db_get_shift_summary(date_from or mon, date_to or today, tl)
+    sep = ';' if lang == 'de' else ','
+    _H = {
+        'de': ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
+        'en': ['Date', 'Full Name', 'Team Leader', 'Login', 'Logout', 'Hours', 'Remark'],
+    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
+    _R = {
+        'de': {'normal': 'Normal', 'auto': 'Auto-Abmeldung', 'ongoing': 'laufend'},
+        'en': {'normal': 'Normal', 'auto': 'Auto Logout', 'ongoing': 'ongoing'},
+    }.get(lang, {'normal': 'Normal', 'auto': 'Auto-Abmeldung', 'ongoing': 'laufend'})
+    def _fmt_time(s):
+        if not s: return ''
+        return str(s)[11:16]
+    def _fmt_hours(mins):
+        if mins is None: return ''
+        m = int(mins); return f"{m // 60}h {m % 60}m"
     out = io.StringIO()
-    if rows:
-        relabeled = [{_LABELS.get(k, k): v for k, v in r.items()} for r in rows]
-        w = csv.DictWriter(out, fieldnames=relabeled[0].keys())
-        w.writeheader(); w.writerows(relabeled)
+    w = csv.writer(out, delimiter=sep)
+    w.writerow(_H)
+    for r in rows:
+        remark = _R['ongoing'] if r.get('is_ongoing') else (_R['auto'] if r.get('was_auto_logout') else _R['normal'])
+        logout_val = _R['ongoing'] if r.get('is_ongoing') else _fmt_time(r.get('shift_end'))
+        w.writerow([
+            r.get('work_date', ''),
+            r.get('full_name') or r.get('agent_username', ''),
+            r.get('team_leader', ''),
+            _fmt_time(r.get('shift_start')),
+            logout_val,
+            _fmt_hours(r.get('duration_minutes')),
+            remark,
+        ])
     out.seek(0)
-    fn = f"shift_summary_{date or 'today'}.csv"
+    fn = f"shift_summary_{date_from or mon}_{date_to or today}.csv"
     return StreamingResponse(io.BytesIO(out.getvalue().encode("utf-8-sig")),
         media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
@@ -825,6 +983,27 @@ async def get_wic_coverage(date: str = Query(...), wic_id: int = Query(...)):
     if result is None: raise HTTPException(404, "WIC center not found")
     return result
 
+@app.get("/api/wic-agents", dependencies=[Depends(verify_api_key)])
+async def get_wic_agents():
+    return db_get_wic_agents()
+
+@app.get("/api/today-holiday")
+async def get_today_holiday():
+    import urllib.request, json as _json
+    today = datetime.today().strftime("%Y-%m-%d")
+    try:
+        year = datetime.today().year
+        def _fetch():
+            with urllib.request.urlopen(f"http://localhost:5000/api/publicholidays?year={year}", timeout=3) as resp:
+                return _json.loads(resp.read())
+        holidays = await asyncio.to_thread(_fetch)
+        for h in holidays:
+            if h.get("date") == today and h.get("isNational"):
+                return {"holiday": True, "name": h["name"], "date": today}
+    except Exception as e:
+        log.warning(f"today-holiday: {e}")
+    return {"holiday": False, "name": "", "date": today}
+
 @app.get("/api/wic-coverage/export/xlsx", dependencies=[Depends(verify_api_key)])
 async def export_wic_coverage_xlsx(date: str = Query(...), wic_id: int = Query(...)):
     result = db_get_wic_coverage(date, wic_id)
@@ -850,7 +1029,7 @@ async def export_wic_coverage_xlsx(date: str = Query(...), wic_id: int = Query(.
         headers={"Content-Disposition": f"attachment; filename={fn}"})
 
 @app.get("/api/worked-report/xlsx", dependencies=[Depends(verify_api_key)])
-async def export_worked_report_xlsx():
+async def export_worked_report_xlsx(lang: str = Query('de')):
     from openpyxl.styles import Font
     conn = get_conn(); cur = conn.cursor()
     cur.execute("""
@@ -884,17 +1063,27 @@ async def export_worked_report_xlsx():
     """)
     detail = cur.fetchall()
     conn.close()
+    _L = {
+        'de': {'period':'Zeitraum','worked':'Agenten gearbeitet',
+               'today':'Heute','last7':'Letzte 7 Tage','last14':'Letzte 14 Tage',
+               'agent':'Agent','name':'Name','tl':'Teamleiter'},
+        'en': {'period':'Period','worked':'Agents worked',
+               'today':'Today','last7':'Last 7 Days','last14':'Last 14 Days',
+               'agent':'Agent','name':'Full Name','tl':'Team Leader'},
+    }.get(lang, {}).copy() or {'period':'Zeitraum','worked':'Agenten gearbeitet',
+               'today':'Heute','last7':'Letzte 7 Tage','last14':'Letzte 14 Tage',
+               'agent':'Agent','name':'Name','tl':'Teamleiter'}
     bold = Font(bold=True)
     wb = openpyxl.Workbook()
     ws1 = wb.active; ws1.title = "Summary"
-    ws1.append(["Period / Zeitraum", "Agents worked / Agenten gearbeitet"])
+    ws1.append([_L['period'], _L['worked']])
     for cell in ws1[1]: cell.font = bold
-    ws1.append(["Today / Heute", today_n])
-    ws1.append(["Last 7 days / Letzte 7 Tage", d7_n])
-    ws1.append(["Last 14 days / Letzte 14 Tage", d14_n])
+    ws1.append([_L['today'], today_n])
+    ws1.append([_L['last7'], d7_n])
+    ws1.append([_L['last14'], d14_n])
     ws2 = wb.create_sheet("Detail 14d")
-    ws2.append(["Agent / Agent", "Full Name / Name", "Team Leader / TL",
-                "Today / Heute", "Last 7d / Letzte 7T", "Last 14d / Letzte 14T"])
+    ws2.append([_L['agent'], _L['name'], _L['tl'],
+                _L['today'], _L['last7'], _L['last14']])
     for cell in ws2[1]: cell.font = bold
     for row in detail:
         ws2.append([row[0], row[1] or "", row[2] or "", row[3], row[4], row[5]])
@@ -903,6 +1092,46 @@ async def export_worked_report_xlsx():
     return StreamingResponse(out,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={fn}"})
+
+@app.get("/api/worked-report", dependencies=[Depends(verify_api_key)])
+async def get_worked_report(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    tl:        Optional[str] = Query(None),
+):
+    mon, today = _iso_week_bounds()
+    return db_get_worked_report(date_from or mon, date_to or today, tl)
+
+@app.get("/api/worked-report/csv", dependencies=[Depends(verify_api_key)])
+async def export_worked_report_csv(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    tl:        Optional[str] = Query(None),
+    lang:      str           = Query('de'),
+):
+    mon, today = _iso_week_bounds()
+    rows = db_get_worked_report(date_from or mon, date_to or today, tl)
+    sep = ';' if lang == 'de' else ','
+    _H = {
+        'de': ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
+        'en': ['Full Name', 'Team Leader', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
+    }.get(lang, ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
+    out = io.StringIO()
+    w = csv.writer(out, delimiter=sep)
+    w.writerow(_H)
+    for r in rows:
+        w.writerow([
+            r.get('full_name') or r.get('agent_username', ''),
+            r.get('team_leader', ''),
+            r.get('days_worked', 0),
+            r.get('total_hours', 0),
+            r.get('avg_hours_day', 0),
+            r.get('auto_logouts', 0),
+        ])
+    out.seek(0)
+    fn = f"worked_report_{date_from or mon}_{date_to or today}.csv"
+    return StreamingResponse(io.BytesIO(out.getvalue().encode('utf-8-sig')),
+        media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
 @app.get("/api/agents-template")
 async def agents_template():
@@ -942,11 +1171,11 @@ async def websocket_endpoint(ws: WebSocket):
 # Dashboard HTML
 # ---------------------------------------------------------------------------
 DASHBOARD_HTML = """<!DOCTYPE html>
-<html lang="en">
+<html lang="de">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Shift Kiosk Dashboard - Infosys E.ON</title>
+<title>Shift Kiosk Dashboard – Infosys E.ON</title>
 <style>
 *{box-sizing:border-box;margin:0;padding:0}
 body{font-family:'Segoe UI',sans-serif;background:#0D1117;color:#e0e0e0;font-size:14px}
@@ -994,6 +1223,7 @@ tr.not-checked-row{background:#1a1a1a}
 .btn-logout{background:#2196F3;color:#fff}
 .btn-ack{background:#FF1744;color:#fff;animation:blink 1s infinite}
 .mute-btn,.icon-btn{background:#21262D;border:1px solid #30363D;color:#e0e0e0;padding:5px 10px;border-radius:6px;cursor:pointer;font-size:.82rem}
+.lang-btn{font-weight:400;min-width:32px;text-align:center;transition:opacity .2s}
 .section-title{padding:10px 20px;font-weight:700;color:#8B949E;font-size:.8rem;text-transform:uppercase;letter-spacing:.5px;background:#0D1117;border-bottom:1px solid #21262D}
 .import-box{padding:20px;max-width:600px}
 .import-box h3{color:#fff;margin-bottom:12px}
@@ -1031,69 +1261,101 @@ body.light .import-box p{color:#57606a}
 body.light .wic-form-panel{background:#f0f0f0;border-bottom-color:#d0d7de}
 body.light .wic-form-panel label{color:#24292f}
 body.light .form-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
+.wa-chip{display:inline-block;padding:2px 8px;border-radius:4px;margin:2px 3px 2px 0;font-size:.74rem;cursor:default;white-space:nowrap}
+.wa-main{background:#00C85115;color:#00C851;border:1px solid #00C85140}
+.wa-backup{background:#2196F315;color:#2196F3;border:1px solid #2196F340}
+.wa-regional{background:#9C27B015;color:#CE93D8;border:1px solid #9C27B040}
+.wa-on{background:#00C85122;color:#00C851;border:1px solid #00C851}
+.wa-done{background:#2196F318;color:#2196F3;border:1px solid #2196F360}
+.wa-absent{background:#FF174418;color:#FF1744;border:1px solid #FF174460}
+body.light .wa-on{background:#d4f5e2;color:#1a7f37;border-color:#1a7f37}
+body.light .wa-done{background:#d0e8ff;color:#0969da;border-color:#0969da}
+body.light .wa-absent{background:#ffd0d0;color:#cf222e;border-color:#cf222e}
+.wa-days{font-size:.78rem;color:#8B949E;white-space:nowrap}
+#waPopup{position:fixed;z-index:9999;background:#1C2128;border:1px solid #30363D;border-radius:8px;padding:12px 16px;min-width:220px;box-shadow:0 4px 20px #0008;font-size:.82rem;display:none}
+#waPopup .pop-name{font-weight:700;color:#fff;margin-bottom:6px;font-size:.9rem}
+#waPopup .pop-row{display:flex;justify-content:space-between;gap:16px;padding:3px 0;border-bottom:1px solid #21262D}
+#waPopup .pop-row:last-child{border:none}
+#waPopup .pop-label{color:#8B949E}
+#waPopup .pop-val{color:#e0e0e0;font-weight:600}
+#waPopup .pop-status{display:inline-block;padding:1px 8px;border-radius:8px;font-size:.74rem;font-weight:700;margin-bottom:6px}
+body.light #waPopup{background:#ffffff;border-color:#d0d7de;box-shadow:0 4px 20px #0002}
+body.light #waPopup .pop-name{color:#24292f}
+body.light #waPopup .pop-label{color:#57606a}
+body.light #waPopup .pop-val{color:#24292f}
+body.light #waPopup .pop-row{border-color:#eaeef2}
+body.light .wa-main{background:#d4f5e2;color:#1a7f37;border-color:#1a7f3740}
+body.light .wa-backup{background:#d0e8ff;color:#0969da;border-color:#0969da40}
+body.light .wa-regional{background:#f3e8ff;color:#8250df;border-color:#8250df40}
+body.light .wa-days{color:#57606a}
 </style>
 </head>
 <body>
 <header>
-  <h1>&#128202; Shift Kiosk Dashboard &mdash; Infosys E.ON</h1>
+  <h1>&#128202; <span data-i18n="page_title">Shift Kiosk Dashboard – Infosys E.ON</span></h1>
   <div class="header-right">
-    <button class="mute-btn" id="muteBtn" onclick="toggleMute()">Mute / Ton aus</button>
-    <button class="mute-btn" id="themeBtn" onclick="toggleTheme()">&#9728;&#65039; Hell</button>
-    <button class="icon-btn" onclick="refreshData()">&#8635; Refresh / Aktualisieren</button>
+    <button class="mute-btn lang-btn" id="btnDE" onclick="setLang('de')" style="opacity:1;font-weight:700">DE</button>
+    <button class="mute-btn lang-btn" id="btnEN" onclick="setLang('en')" style="opacity:0.5">EN</button>
+    <button class="mute-btn" id="muteBtn" onclick="toggleMute()"></button>
+    <button class="mute-btn" id="themeBtn" onclick="toggleTheme()"></button>
+    <button class="icon-btn" id="refreshBtn" onclick="refreshData()"></button>
     <span id="clock"></span>
   </div>
 </header>
-<div id="emerg-banner" onclick="switchTab('live')">&#128680; EMERGENCY / NOTFALL &mdash; click to view / klicken zum Anzeigen</div>
-<div id="reconnect-banner">&#9888; Connection lost / Verbindung getrennt &mdash; reconnecting / wird wiederhergestellt...</div>
+<div id="emerg-banner" onclick="switchTab('live')"></div>
+<div id="waPopup"></div>
+<div id="reconnect-banner"></div>
 <div class="counters">
-  <div class="counter c-on" onclick="filterByStatus('ACTIVE')">On Shift / Im Dienst<br><span id="cnt-on">0</span></div>
-  <div class="counter c-sick" onclick="filterByStatus('SICK')">Sick / Krank<br><span id="cnt-sick">0</span></div>
-  <div class="counter c-off" onclick="filterByStatus('DONE')">Off / Abwesend<br><span id="cnt-off">0</span></div>
-  <div class="counter c-emerg" onclick="filterByStatus('EMERGENCY')">Emergency / Notfall<br><span id="cnt-emerg">0</span></div>
-  <div class="counter c-notchecked" onclick="filterByStatus('NOT_CHECKED_IN')">Not checked in / Nicht eingecheckt<br><span id="cnt-notchecked">0</span></div>
+  <div class="counter c-on" onclick="filterByStatus('ACTIVE')"><span data-i18n="cnt_on_lbl">Im Dienst</span><br><span id="cnt-on">0</span></div>
+  <div class="counter c-sick" onclick="filterByStatus('SICK')"><span data-i18n="cnt_sick_lbl">Krank</span><br><span id="cnt-sick">0</span></div>
+  <div class="counter c-off" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Abwesend</span><br><span id="cnt-off">0</span></div>
+  <div class="counter c-emerg" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Notfall</span><br><span id="cnt-emerg">0</span></div>
+  <div class="counter c-notchecked" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Nicht eingecheckt</span><br><span id="cnt-notchecked">0</span></div>
 </div>
 <div class="tabs">
-  <div class="tab active" onclick="switchTab('live')">&#128994; Live / Anwesenheit</div>
-  <div class="tab" onclick="switchTab('summary')">&#128337; Schicht / Uebersicht</div>
-  <div class="tab" onclick="switchTab('import')">&#128228; Import / Admin</div>
-  <div class="tab" onclick="switchTab('audit')">&#128203; Audit / Protokoll</div>
-  <div class="tab" onclick="switchTab('wic')">&#127973; WIC Coverage / WIC-Bericht</div>
+  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')" data-i18n="tab_live">🟢 Anwesenheit</div>
+  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')" data-i18n="tab_summary">🔷 Schichtübersicht</div>
+  <div class="tab" id="tab-btn-import" onclick="switchTab('import')" data-i18n="tab_import">📤 Import / Admin</div>
+  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')" data-i18n="tab_audit">📋 Protokoll</div>
+  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')" data-i18n="tab_wic">🏪 WIC-Bericht</div>
+  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')" data-i18n="tab_wicagents">👥 WIC Agenten</div>
+  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')" data-i18n="tab_worked">📊 Arbeitsstunden</div>
 </div>
 
 <!-- LIVE TAB -->
 <div id="tab-live" class="tab-content active">
   <div class="toolbar">
-    <label>TL Filter: <select id="tlFilter" onchange="applyTLFilter(this.value)">
-      <option value="">All Teams / Alle Teams</option>
+    <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="tlFilter" onchange="applyTLFilter(this.value)">
+      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
     </select></label>
-    <label>Status: <select id="statusFilter" onchange="applyStatusFilter(this.value)">
-      <option value="">All / Alle</option>
-      <option value="NOT_CHECKED_IN">Not Checked In / Nicht eingecheckt</option>
-      <option value="ACTIVE">Active / Aktiv</option>
-      <option value="SICK">Sick / Krank</option>
-      <option value="DONE">Off / Abwesend</option>
-      <option value="EMERGENCY">Emergency / Notfall</option>
-      <option value="AUTO_LOGOUT">Auto Logout / Auto Abmeldung</option>
+    <label><span data-i18n="lbl_status">Status</span>: <select id="statusFilter" onchange="applyStatusFilter(this.value)">
+      <option value="" data-i18n="opt_all">Alle</option>
+      <option value="NOT_CHECKED_IN" data-i18n="opt_not_checked">Nicht eingecheckt</option>
+      <option value="ACTIVE" data-i18n="opt_active">Aktiv</option>
+      <option value="SICK" data-i18n="opt_sick">Krank</option>
+      <option value="DONE" data-i18n="opt_off">Abwesend</option>
+      <option value="EMERGENCY" data-i18n="opt_emergency">Notfall</option>
+      <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto-Abmeldung</option>
     </select></label>
-    <label>Agent / Agent: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" placeholder="Search name / Name suchen" style="width:160px"></label>
-    <label>Performed by / Durchgefuehrt von:
-      <input class="performed-by-input" id="performedBy" placeholder="Your name / Ihr Name" value="Supervisor">
+    <label><span data-i18n="lbl_agent">Agent</span>: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" data-i18n-ph="ph_search_name" placeholder="Name suchen" style="width:160px"></label>
+    <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
+      <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="Supervisor">
     </label>
-    <button onclick="exportAttendanceCSV()">&#128229; Export CSV</button>
-    <button onclick="exportWorkedReport()">&#128202; Worked Report / Gearbeitet-Bericht</button>
-    <button onclick="showLive()" class="btn-primary">&#128994; Live</button>
+    <button onclick="exportAttendanceCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
+    <button onclick="exportWorkedReport()" data-i18n="btn_worked_report">📊 Arbeits-Bericht</button>
+    <button onclick="showLive()" class="btn-primary" data-i18n="btn_live">🟢 Live</button>
     <span id="last-update" style="color:#8B949E;font-size:.78rem;margin-left:8px"></span>
   </div>
   <table>
-    <thead><tr>
-      <th>Full Name / Name</th>
-      <th>Team Leader / TL</th>
-      <th>Status</th>
-      <th>Check-in / Einchecken</th>
-      <th>On Shift / Im Dienst</th>
-      <th>Check-out / Abmelden</th>
-      <th>Note / Notiz</th>
-      <th>Actions / Aktionen</th>
+    <thead id="liveHead"><tr>
+      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_tl">Team Leader</th>
+      <th data-i18n="th_status">Status</th>
+      <th data-i18n="th_checkin">Einchecken</th>
+      <th data-i18n="th_on_shift">Im Dienst</th>
+      <th data-i18n="th_checkout">Abmelden</th>
+      <th data-i18n="th_note">Notiz</th>
+      <th data-i18n="th_actions">Aktionen</th>
     </tr></thead>
     <tbody id="liveBody"></tbody>
   </table>
@@ -1102,122 +1364,338 @@ body.light .form-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
 <!-- SUMMARY TAB -->
 <div id="tab-summary" class="tab-content">
   <div class="toolbar">
-    <label>Date / Datum: <input type="date" id="summaryDate" onchange="loadSummary()"></label>
-    <button onclick="loadSummary()">Filter</button>
-    <button onclick="exportSummaryCSV()">&#128229; Export CSV</button>
+    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="summaryFrom"></label>
+    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="summaryTo"></label>
+    <button onclick="setThisWeek();loadSummary();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="summaryTLFilter" onchange="loadSummary()">
+      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+    </select></label>
+    <button onclick="loadSummary()" data-i18n="btn_filter">Filtern</button>
+    <button onclick="exportSummaryCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
   </div>
   <table><thead><tr>
-    <th>Agent</th><th>Hostname</th><th>Date / Datum</th>
-    <th>Start</th><th>End / Ende</th><th>Duration / Dauer</th><th>Auto Logout / Auto Abmeldung</th>
+    <th data-i18n="lbl_date">Datum</th>
+    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_login">Anmeldung</th>
+    <th data-i18n="th_logout">Abmeldung</th>
+    <th data-i18n="th_hours">Stunden</th>
+    <th data-i18n="th_remark">Anmerkung</th>
   </tr></thead><tbody id="summaryBody"></tbody></table>
+</div>
+
+<!-- WORKED REPORT TAB -->
+<div id="tab-worked" class="tab-content">
+  <div class="toolbar">
+    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="workedFrom"></label>
+    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="workedTo"></label>
+    <button onclick="setWorkedThisWeek();loadWorkedReport();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="workedTLFilter" onchange="loadWorkedReport()">
+      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+    </select></label>
+    <button onclick="loadWorkedReport()" data-i18n="btn_filter">Filtern</button>
+    <button onclick="exportWorkedCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
+  </div>
+  <table><thead><tr>
+    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_days_worked">Arbeitstage</th>
+    <th data-i18n="th_total_hours">Gesamtstunden</th>
+    <th data-i18n="th_avg_hours">\xD8 Std/Tag</th>
+    <th data-i18n="th_auto_logouts">Auto-Abmeldungen</th>
+  </tr></thead><tbody id="workedBody"></tbody></table>
 </div>
 
 <!-- IMPORT TAB -->
 <div id="tab-import" class="tab-content">
-  <div class="section-title">Agent List / Agentenliste</div>
+  <div class="section-title" data-i18n="sec_agent_list">Agentenliste</div>
   <div class="toolbar">
-    <label>TL: <select id="agentTLFilter" onchange="loadAgentList()">
-      <option value="">All / Alle</option>
+    <label><span data-i18n="lbl_tl">TL</span>: <select id="agentTLFilter" onchange="loadAgentList()">
+      <option value="" data-i18n="opt_all_simple">Alle</option>
     </select></label>
-    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> Show inactive / Inaktive zeigen</label>
-    <button onclick="exportAgentsCSV()">&#128229; Export CSV</button>
+    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Inaktive anzeigen</span></label>
+    <button onclick="exportAgentsCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
   </div>
   <table><thead><tr>
-    <th>Full Name / Name</th><th>Team Leader / TL</th><th>Employee ID / Mitarb.-Nr.</th>
-    <th>Windows Username / Benutzername</th><th>Location / Standort</th><th>Active / Aktiv</th>
+    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Mitarb.-Nr.</th>
+    <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th><th data-i18n="th_active_hdr">Aktiv</th>
   </tr></thead><tbody id="agentListBody"></tbody></table>
-  <div class="section-title">WIC Centers / WIC-Zentren</div>
+  <div class="section-title" data-i18n="sec_wic_centers">WIC-Zentren</div>
   <div class="toolbar">
-    <button onclick="showWicForm()" class="btn-primary">&#43; Add WIC Center / WIC-Zentrum hinzufuegen</button>
+    <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ WIC-Zentrum hinzufügen</button>
   </div>
   <div id="wicForm" class="wic-form-panel" style="display:none">
     <input type="hidden" id="wicEditId">
     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end">
-      <label>City / Stadt *<input type="text" id="wicCity" class="form-input" placeholder="City / Stadt" style="min-width:160px"></label>
-      <label>Location ID / Standort-ID<input type="text" id="wicLocation" class="form-input" placeholder="e.g. DE~45131~Essen~..." style="min-width:240px"></label>
-      <label>Address / Adresse<input type="text" id="wicAddress" class="form-input" placeholder="Street / Strasse" style="min-width:200px"></label>
+      <label><span data-i18n="lbl_wic_city">Stadt *</span><input type="text" id="wicCity" class="form-input" data-i18n-ph="ph_wic_city" placeholder="Stadt" style="min-width:160px"></label>
+      <label><span data-i18n="lbl_wic_loc_id">Standort-ID</span><input type="text" id="wicLocation" class="form-input" data-i18n-ph="ph_wic_loc_id" placeholder="z.B. DE~45131~Essen~…" style="min-width:240px"></label>
+      <label><span data-i18n="lbl_wic_address">Adresse</span><input type="text" id="wicAddress" class="form-input" data-i18n-ph="ph_wic_street" placeholder="Straße" style="min-width:200px"></label>
     </div>
     <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:flex-end;margin-top:8px">
-      <label>Mon<input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label>Tue<input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label>Wed<input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label>Thu<input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label>Fri<input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
-      <label>Sat<input type="text" id="wicSat" class="form-input" placeholder="Closed" style="min-width:110px"></label>
-      <label>Sun<input type="text" id="wicSun" class="form-input" placeholder="Closed" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_mon">Mo</span><input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_tue">Di</span><input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_wed">Mi</span><input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_thu">Do</span><input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_fri">Fr</span><input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_sat">Sa</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_sun">So</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
       <div style="display:flex;gap:6px;align-items:flex-end">
-        <button onclick="saveWicCenter()" class="btn-primary toolbar button">&#128190; Save / Speichern</button>
-        <button onclick="cancelWicForm()" class="toolbar button">Cancel / Abbrechen</button>
+        <button onclick="saveWicCenter()" class="btn-primary toolbar button" data-i18n="btn_save">💾 Speichern</button>
+        <button onclick="cancelWicForm()" class="toolbar button" data-i18n="btn_cancel">Abbrechen</button>
       </div>
     </div>
   </div>
   <table><thead><tr>
-    <th>City / Stadt</th><th>Location / Standort</th><th>Address / Adresse</th>
-    <th>Mon–Fri / Mo–Fr</th><th>Actions / Aktionen</th>
+    <th data-i18n="th_wic_city">Stadt</th><th data-i18n="th_wic_location">Standort</th><th data-i18n="th_wic_address">Adresse</th>
+    <th data-i18n="th_mon_fri">Mo–Fr</th><th data-i18n="th_wic_actions">Aktionen</th>
   </tr></thead><tbody id="wicCentersBody"></tbody></table>
 </div>
 
 <!-- AUDIT TAB -->
 <div id="tab-audit" class="tab-content">
   <div class="toolbar">
-    <button onclick="loadAuditLog()">&#8635; Refresh / Aktualisieren</button>
+    <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Aktualisieren</button>
   </div>
   <table><thead><tr>
-    <th>Time / Zeit</th><th>Agent</th><th>Action / Aktion</th><th>Performed By / Durchgefuehrt von</th><th>Note / Notiz</th>
+    <th data-i18n="th_time">Zeit</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Aktion</th><th data-i18n="th_performed_by">Durchgeführt von</th><th data-i18n="th_note">Notiz</th>
   </tr></thead><tbody id="auditBody"></tbody></table>
+</div>
+
+<!-- WIC AGENTEN TAB -->
+<div id="tab-wicagents" class="tab-content">
+  <div class="toolbar">
+    <label><span data-i18n="lbl_search">Suche</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
+    <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Aktualisieren</button>
+    <span id="wicAgentsInfo" style="color:#8B949E;font-size:.78rem;margin-left:8px"></span>
+  </div>
+  <table>
+    <thead><tr>
+      <th data-i18n="th_wic_city">Stadt</th>
+      <th data-i18n="th_opening_days">Öffnungstage</th>
+      <th style="color:#00C851">MAIN</th>
+      <th style="color:#2196F3">BACKUP</th>
+      <th style="color:#CE93D8">REGIONAL</th>
+    </tr></thead>
+    <tbody id="wicAgentsBody"></tbody>
+  </table>
 </div>
 
 <!-- WIC COVERAGE TAB -->
 <div id="tab-wic" class="tab-content">
   <div class="toolbar">
-    <label>Date / Datum: <input type="date" id="wicDate"></label>
-    <label>WIC Center / WIC-Zentrum:
+    <label><span data-i18n="lbl_wic_date">Datum</span>: <input type="date" id="wicDate"></label>
+    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
       <select id="wicSelect" style="min-width:200px">
-        <option value="">-- Select / Auswaehlen --</option>
+        <option value="" data-i18n="opt_select_wic">-- Auswählen --</option>
       </select>
     </label>
-    <button onclick="loadWicCoverage()" class="btn-primary">&#128269; Load / Laden</button>
-    <button onclick="exportWicXlsx()">&#128229; Export Excel / Excel exportieren</button>
+    <button onclick="loadWicCoverage()" class="btn-primary" data-i18n="btn_load">🔍 Laden</button>
+    <button onclick="exportWicXlsx()" data-i18n="btn_export_excel">📥 Excel exportieren</button>
   </div>
   <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:#8B949E"></div>
   <table><thead><tr>
-    <th>Full Name / Name</th><th>Team Leader / TL</th>
-    <th>Check-in / Einchecken</th><th>Check-out / Abmelden</th>
-    <th>WIC Open / WIC Oeffnung</th><th>WIC Close / WIC Schliessung</th>
-    <th>Covered / Abgedeckt</th>
+    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_checkin">Einchecken</th><th data-i18n="th_checkout">Abmelden</th>
+    <th data-i18n="th_wic_open">WIC Öffnung</th><th data-i18n="th_wic_close">WIC Schließung</th>
+    <th data-i18n="th_covered">Abgedeckt</th>
   </tr></thead><tbody id="wicCoverageBody"></tbody></table>
 </div>
 
 <script>
+const I18N={
+de:{
+  page_title:'Shift Kiosk Dashboard – Infosys E.ON',
+  btn_mute:'Ton aus',btn_unmute:'Ton an',
+  btn_go_light:'☀️ Hell',btn_go_dark:'🌙 Dunkel',
+  btn_refresh_hdr:'↻ Aktualisieren',
+  banner_emergency:'🚨 NOTFALL — zum Anzeigen klicken',
+  banner_reconnect:'⚠ Verbindung getrennt — wird wiederhergestellt…',
+  cnt_on_lbl:'Im Dienst',cnt_sick_lbl:'Krank',cnt_off_lbl:'Abwesend',
+  cnt_emerg_lbl:'Notfall',cnt_notchecked_lbl:'Nicht eingecheckt',
+  tab_live:'🟢 Anwesenheit',tab_summary:'🔷 Schicht\xFCbersicht',
+  tab_import:'📤 Import / Admin',tab_audit:'📋 Protokoll',
+  tab_wic:'🏪 WIC-Bericht',tab_wicagents:'👥 WIC Agenten',
+  lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
+  lbl_status:'Status',opt_all:'Alle',
+  opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
+  opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',
+  lbl_agent:'Agent',ph_search_name:'Name suchen',
+  lbl_performed_by:'Durchgef\xFChrt von',ph_your_name:'Ihr Name',
+  btn_export_csv:'📥 Export CSV',
+  btn_worked_report:'📊 Arbeits-Bericht',btn_live:'🟢 Live',
+  th_full_name:'Name',th_tl:'Team Leader',th_status:'Status',
+  th_checkin:'Einchecken',th_on_shift:'Im Dienst',
+  th_checkout:'Abmelden',th_note:'Notiz',th_actions:'Aktionen',
+  lbl_date:'Datum',btn_filter:'Filtern',
+  th_agent:'Agent',th_hostname:'Hostname',th_start:'Beginn',
+  th_end:'Ende',th_duration:'Dauer',th_auto_logout_hdr:'Auto-Abmeldung',
+  sec_agent_list:'Agentenliste',lbl_tl:'TL',opt_all_simple:'Alle',
+  lbl_show_inactive:'Inaktive anzeigen',
+  th_employee_id:'Mitarb.-Nr.',th_windows_username:'Benutzername',
+  th_location:'Standort',th_active_hdr:'Aktiv',
+  sec_wic_centers:'WIC-Zentren',btn_add_wic:'+ WIC-Zentrum hinzuf\xFCgen',
+  lbl_wic_city:'Stadt *',lbl_wic_loc_id:'Standort-ID',lbl_wic_address:'Adresse',
+  ph_wic_city:'Stadt',ph_wic_loc_id:'z.B. DE~45131~Essen~…',ph_wic_street:'Stra\xDFe',
+  lbl_mon:'Mo',lbl_tue:'Di',lbl_wed:'Mi',lbl_thu:'Do',
+  lbl_fri:'Fr',lbl_sat:'Sa',lbl_sun:'So',
+  val_closed:'Geschlossen',
+  btn_save:'💾 Speichern',btn_cancel:'Abbrechen',
+  th_wic_city:'Stadt',th_wic_location:'Standort',th_wic_address:'Adresse',
+  th_mon_fri:'Mo–Fr',th_wic_actions:'Aktionen',
+  btn_audit_refresh:'↻ Aktualisieren',
+  th_time:'Zeit',th_action:'Aktion',th_performed_by:'Durchgef\xFChrt von',
+  lbl_search:'Suche',ph_city_agent:'Stadt oder Agent',
+  btn_wicagents_refresh:'↻ Aktualisieren',
+  th_opening_days:'\xD6ffnungstage',
+  lbl_wic_date:'Datum',lbl_wic_center:'WIC-Zentrum',
+  opt_select_wic:'-- Ausw\xE4hlen --',
+  btn_load:'🔍 Laden',btn_export_excel:'📥 Excel exportieren',
+  th_wic_open:'WIC \xD6ffnung',th_wic_close:'WIC Schlie\xDFung',th_covered:'Abgedeckt',
+  s_not_checked:'Nicht eingecheckt',s_active:'Aktiv',s_done:'Abwesend',
+  s_sick:'Krankmeldung',s_emergency:'Notfall',s_auto_logout:'Auto-Abmeldung',
+  raw_on_shift:'Im Dienst',raw_off:'Abgemeldet',raw_auto_logout:'Auto-Abmeldung',
+  raw_sick_leave:'Krank',raw_emergency:'Notfall',raw_none:'Nicht eingestempelt',
+  btn_checkin:'Einchecken',btn_logoff:'Abmelden',
+  btn_ack_emergency:'Best\xE4tigen & Abmelden',
+  confirm_checkin:'Agent einchecken?\\nDurchgef\xFChrt von: ',
+  confirm_logoff:'Agent abmelden?\\nDurchgef\xFChrt von: ',
+  confirm_ack:'NOTFALL BEST\xC4TIGEN?\\nDurchgef\xFChrt von: ',
+  agent_active:'Aktiv',agent_inactive:'Inaktiv',
+  last_updated:'Aktualisiert: ',wic_centers_label:'WIC-Zentren',
+  no_data:'Keine Daten',dur_active:'Aktiv',dur_normal:'Normal',
+  info_closed:'Geschlossen',info_covered_label:'Abgedeckt',
+  covered_yes:'Ja',covered_no:'Nein',
+  err_wic_select_date:'Bitte Datum und WIC-Zentrum ausw\xE4hlen',
+  err_city_required:'Stadt ist erforderlich',
+  err_delete_wic:'WIC-Zentrum l\xF6schen?',
+  err_coverage_load:'Fehler beim Laden',err_generic:'Fehler: ',
+  btn_edit:'Bearbeiten',btn_delete:'L\xF6schen',
+  chip_tooltip:'Details anzeigen',
+  popup_lbl_tl:'TL',popup_lbl_checkin:'Eingestempelt',popup_lbl_checkout:'Ausgestempelt',
+  wr_col_period:'Zeitraum',wr_col_worked:'Agenten gearbeitet',
+  wr_col_agent:'Agent',wr_col_name:'Name',wr_col_tl:'Teamleiter',
+  wr_col_today:'Heute',wr_col_last7:'Letzte 7 Tage',wr_col_last14:'Letzte 14 Tage',
+  lbl_date_from:'Von',lbl_date_to:'Bis',btn_this_week:'Diese Woche',
+  th_login:'Anmeldung',th_logout:'Abmeldung',th_hours:'Stunden',
+  th_remark:'Anmerkung',remark_ongoing:'laufend',
+  tab_worked:'📊 Arbeitsstunden',
+  th_days_worked:'Arbeitstage',th_total_hours:'Gesamtstunden',
+  th_avg_hours:'\xD8 Std/Tag',th_auto_logouts:'Auto-Abmeldungen',
+},
+en:{
+  page_title:'Shift Kiosk Dashboard – Infosys E.ON',
+  btn_mute:'Mute',btn_unmute:'Unmute',
+  btn_go_light:'☀️ Light',btn_go_dark:'🌙 Dark',
+  btn_refresh_hdr:'↻ Refresh',
+  banner_emergency:'🚨 EMERGENCY — click to view',
+  banner_reconnect:'⚠ Connection lost — reconnecting…',
+  cnt_on_lbl:'On Shift',cnt_sick_lbl:'Sick',cnt_off_lbl:'Off',
+  cnt_emerg_lbl:'Emergency',cnt_notchecked_lbl:'Not checked in',
+  tab_live:'🟢 Live',tab_summary:'🔷 Shift Summary',
+  tab_import:'📤 Import / Admin',tab_audit:'📋 Audit Log',
+  tab_wic:'🏪 WIC Coverage',tab_wicagents:'👥 WIC Agents',
+  lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
+  lbl_status:'Status',opt_all:'All',
+  opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
+  opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',
+  lbl_agent:'Agent',ph_search_name:'Search name',
+  lbl_performed_by:'Performed by',ph_your_name:'Your name',
+  btn_export_csv:'📥 Export CSV',
+  btn_worked_report:'📊 Worked Report',btn_live:'🟢 Live',
+  th_full_name:'Full Name',th_tl:'Team Leader',th_status:'Status',
+  th_checkin:'Check-in',th_on_shift:'On Shift',
+  th_checkout:'Check-out',th_note:'Note',th_actions:'Actions',
+  lbl_date:'Date',btn_filter:'Filter',
+  th_agent:'Agent',th_hostname:'Hostname',th_start:'Start',
+  th_end:'End',th_duration:'Duration',th_auto_logout_hdr:'Auto Logout',
+  sec_agent_list:'Agent List',lbl_tl:'TL',opt_all_simple:'All',
+  lbl_show_inactive:'Show inactive',
+  th_employee_id:'Employee ID',th_windows_username:'Windows Username',
+  th_location:'Location',th_active_hdr:'Active',
+  sec_wic_centers:'WIC Centers',btn_add_wic:'+ Add WIC Center',
+  lbl_wic_city:'City *',lbl_wic_loc_id:'Location ID',lbl_wic_address:'Address',
+  ph_wic_city:'City',ph_wic_loc_id:'e.g. DE~45131~Essen~…',ph_wic_street:'Street',
+  lbl_mon:'Mon',lbl_tue:'Tue',lbl_wed:'Wed',lbl_thu:'Thu',
+  lbl_fri:'Fri',lbl_sat:'Sat',lbl_sun:'Sun',
+  val_closed:'Closed',
+  btn_save:'💾 Save',btn_cancel:'Cancel',
+  th_wic_city:'City',th_wic_location:'Location',th_wic_address:'Address',
+  th_mon_fri:'Mon–Fri',th_wic_actions:'Actions',
+  btn_audit_refresh:'↻ Refresh',
+  th_time:'Time',th_action:'Action',th_performed_by:'Performed by',
+  lbl_search:'Search',ph_city_agent:'City or agent',
+  btn_wicagents_refresh:'↻ Refresh',
+  th_opening_days:'Opening Days',
+  lbl_wic_date:'Date',lbl_wic_center:'WIC Center',
+  opt_select_wic:'-- Select --',
+  btn_load:'🔍 Load',btn_export_excel:'📥 Export Excel',
+  th_wic_open:'WIC Open',th_wic_close:'WIC Close',th_covered:'Covered',
+  s_not_checked:'Not Checked In',s_active:'Active',s_done:'Off',
+  s_sick:'Sick Leave',s_emergency:'Emergency',s_auto_logout:'Auto Logout',
+  raw_on_shift:'On Shift',raw_off:'Checked Out',raw_auto_logout:'Auto Logout',
+  raw_sick_leave:'Sick',raw_emergency:'Emergency',raw_none:'Not checked in',
+  btn_checkin:'Check In',btn_logoff:'Log Off',
+  btn_ack_emergency:'Acknowledge & Log Off',
+  confirm_checkin:'Check in this agent?\\nPerformed by: ',
+  confirm_logoff:'Log off this agent?\\nPerformed by: ',
+  confirm_ack:'ACKNOWLEDGE EMERGENCY?\\nPerformed by: ',
+  agent_active:'Active',agent_inactive:'Inactive',
+  last_updated:'Updated: ',wic_centers_label:'WIC centers',
+  no_data:'No data',dur_active:'Active',dur_normal:'Normal',
+  info_closed:'Closed',info_covered_label:'Covered',
+  covered_yes:'Yes',covered_no:'No',
+  err_wic_select_date:'Please select date and WIC center',
+  err_city_required:'City is required',
+  err_delete_wic:'Delete this WIC center?',
+  err_coverage_load:'Error loading coverage',err_generic:'Error: ',
+  btn_edit:'Edit',btn_delete:'Delete',
+  chip_tooltip:'Show details',
+  popup_lbl_tl:'TL',popup_lbl_checkin:'Check-in',popup_lbl_checkout:'Check-out',
+  wr_col_period:'Period',wr_col_worked:'Agents worked',
+  wr_col_agent:'Agent',wr_col_name:'Full Name',wr_col_tl:'Team Leader',
+  wr_col_today:'Today',wr_col_last7:'Last 7 Days',wr_col_last14:'Last 14 Days',
+  lbl_date_from:'From',lbl_date_to:'To',btn_this_week:'This Week',
+  th_login:'Login',th_logout:'Logout',th_hours:'Hours',
+  th_remark:'Remark',remark_ongoing:'ongoing',
+  tab_worked:'📊 Hours Report',
+  th_days_worked:'Days Worked',th_total_hours:'Total Hours',
+  th_avg_hours:'Avg h/Day',th_auto_logouts:'Auto-Logouts',
+}};
+let LANG=localStorage.getItem('dash_lang')||'de';
+function t(key){return(I18N[LANG]||I18N.de)[key]||'['+key+']';}
+function locale(){return LANG==='de'?'de-DE':'en-GB';}
+function rawStatusKey(code){return{ON_SHIFT:'raw_on_shift',OFF:'raw_off',AUTO_LOGOUT:'raw_auto_logout',SICK_LEAVE:'raw_sick_leave',EMERGENCY:'raw_emergency'}[code]||'raw_none';}
+function attStatusKey(code){return{NOT_CHECKED_IN:'s_not_checked',ACTIVE:'s_active',DONE:'s_done',SICK:'s_sick',EMERGENCY:'s_emergency',AUTO_LOGOUT:'s_auto_logout'}[code]||'s_not_checked';}
+function setLang(lang){
+  LANG=lang;localStorage.setItem('dash_lang',lang);
+  document.getElementById('btnDE').style.opacity=lang==='de'?'1':'0.5';
+  document.getElementById('btnEN').style.opacity=lang==='en'?'1':'0.5';
+  applyI18n();
+}
+
 let muted=false, liveMode=true, ws, audioCtx;
 let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='';
 let SESSION_TOKEN = '';
 let HEADERS = {'Content-Type':'application/json','X-API-Key':''};
 
-function toggleMute(){muted=!muted;document.getElementById('muteBtn').textContent=muted?'Unmute / Ton an':'Mute / Ton aus';}
+function toggleMute(){muted=!muted;document.getElementById('muteBtn').textContent=muted?t('btn_unmute'):t('btn_mute');}
 function playAlert(){if(muted)return;try{if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.connect(g);g.connect(audioCtx.destination);o.frequency.value=880;g.gain.setValueAtTime(.4,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+1.2);o.start();o.stop(audioCtx.currentTime+1.2);}catch(e){}}
-function updateClock(){document.getElementById('clock').textContent=new Date().toLocaleString('de-DE');}
+function updateClock(){document.getElementById('clock').textContent=new Date().toLocaleString(locale());}
 setInterval(updateClock,1000);updateClock();
 
 function switchTab(name){
-  ['live','summary','import','audit','wic'].forEach((t,i)=>{
+  ['live','summary','import','audit','wic','wicagents','worked'].forEach((t,i)=>{
     document.querySelectorAll('.tab')[i].classList.toggle('active',t===name);
     document.getElementById('tab-'+t).classList.toggle('active',t===name);
   });
   if(name==='summary')loadSummary();
+  if(name==='worked')loadWorkedReport();
   if(name==='import'){loadAgentList();loadTeamDropdowns();loadWicCenters();}
   if(name==='audit')loadAuditLog();
   if(name==='wic')loadWicCenters();
+  if(name==='wicagents')loadWicAgents();
 }
 
-const STATUS_LABELS={
-  NOT_CHECKED_IN:'Not Checked In / Nicht eingecheckt',
-  ACTIVE:'Active / Aktiv',
-  DONE:'Off / Abwesend',
-  SICK:'Sick Leave / Krankmeldung',
-  EMERGENCY:'Emergency / Notfall',
-  AUTO_LOGOUT:'Auto Logout / Auto Abmeldung'
-};
 
 function elapsedHHMM(isoStr){
   if(!isoStr)return'';
@@ -1237,7 +1715,7 @@ function applyStatusFilter(v){currentStatusFilter=v;renderLive(allAgents);}
 function applyAgentFilter(v){currentAgentFilter=v;renderLive(allAgents);}
 function toggleTheme(){
   const isLight=document.body.classList.toggle('light');
-  document.getElementById('themeBtn').textContent=isLight?'\\u{1F319} Dunkel':'☀️ Hell';
+  document.getElementById('themeBtn').textContent=isLight?t('btn_go_dark'):t('btn_go_light');
   localStorage.setItem('kiosk_theme',isLight?'light':'dark');
 }
 
@@ -1258,9 +1736,9 @@ function renderLive(agents){
     if(emerg)tr.className='emergency-row';
     else if(a.attendance_status==='NOT_CHECKED_IN')tr.className='not-checked-row';
 
-    const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
-    const checkout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):
-      (a.attendance_status==='ACTIVE'?'<em style="color:#8B949E">Active / Aktiv</em>':'--');
+    const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
+    const checkout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):
+      (a.attendance_status==='ACTIVE'?'<em style="color:#8B949E">'+t('s_active')+'</em>':'--');
 
     let onShift='--';
     if(a.attendance_status==='ACTIVE'&&a.checkin_time){
@@ -1274,17 +1752,17 @@ function renderLive(agents){
     let actions='';
     const pb=document.getElementById('performedBy').value||'Supervisor';
     if(a.attendance_status==='NOT_CHECKED_IN'){
-      actions=`<button class="action-btn btn-checkin" onclick="manualCheckin(${a.agent_id})">Check In</button>`;
+      actions=`<button class="action-btn btn-checkin" onclick="manualCheckin(${a.agent_id})">${t('btn_checkin')}</button>`;
     }else if(a.attendance_status==='ACTIVE'||a.attendance_status==='SICK'){
-      actions=`<button class="action-btn btn-logout" onclick="manualLogout(${a.agent_id})">Log Off</button>`;
+      actions=`<button class="action-btn btn-logout" onclick="manualLogout(${a.agent_id})">${t('btn_logoff')}</button>`;
     }else if(emerg){
-      actions=`<button class="action-btn btn-ack" onclick="ackEmergency(${a.status_log_id})">Acknowledge &amp; Log Off</button>`;
+      actions=`<button class="action-btn btn-ack" onclick="ackEmergency(${a.status_log_id})">${t('btn_ack_emergency')}</button>`;
     }
 
     tr.innerHTML=
       '<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
-      '<td><span class="pill '+(a.attendance_status||'')+'">'+( STATUS_LABELS[a.attendance_status]||a.attendance_status||'--')+'</span></td>'+
+      '<td><span class="pill '+(a.attendance_status||'')+'">'+t(attStatusKey(a.attendance_status||'NOT_CHECKED_IN'))+'</span></td>'+
       '<td>'+checkin+'</td>'+
       '<td>'+onShift+'</td>'+
       '<td>'+checkout+'</td>'+
@@ -1295,7 +1773,7 @@ function renderLive(agents){
 
   document.getElementById('emerg-banner').style.display=hasEmerg?'block':'none';
   if(hasEmerg)playAlert();
-  document.getElementById('last-update').textContent='Updated: '+new Date().toLocaleTimeString('de-DE');
+  document.getElementById('last-update').textContent=t('last_updated')+new Date().toLocaleTimeString(locale());
 }
 
 function updateCounters(agents){
@@ -1310,45 +1788,85 @@ function updateCounters(agents){
 
 async function manualCheckin(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('Check in this agent? / Agent einchecken?\\nPerformed by / Durchgefuehrt von: '+pb))return;
+  if(!confirm(t('confirm_checkin')+pb))return;
   const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
-  if(!r.ok)alert('Error: '+await r.text());
+  if(!r.ok)alert(t('err_generic')+await r.text());
   else{setTimeout(refreshData,500);}
 }
 
 async function manualLogout(agentId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('Log off this agent? / Agent abmelden?\\nPerformed by / Durchgefuehrt von: '+pb))return;
+  if(!confirm(t('confirm_logoff')+pb))return;
   const r=await fetch('/api/manual-logout',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
-  if(!r.ok)alert('Error: '+await r.text());
+  if(!r.ok)alert(t('err_generic')+await r.text());
   else{setTimeout(refreshData,500);}
 }
 
 async function ackEmergency(statusLogId){
   const pb=document.getElementById('performedBy').value||'Supervisor';
-  if(!confirm('ACKNOWLEDGE EMERGENCY? / NOTFALL BESTAETIGEN?\\nPerformed by / Durchgefuehrt von: '+pb))return;
+  if(!confirm(t('confirm_ack')+pb))return;
   const r=await fetch('/api/emergency/ack/'+statusLogId,{method:'POST',headers:HEADERS,body:JSON.stringify({acked_by:pb})});
-  if(!r.ok)alert('Error: '+await r.text());
+  if(!r.ok)alert(t('err_generic')+await r.text());
 }
 
 function renderSummary(rows){
   const body=document.getElementById('summaryBody');body.innerHTML='';
+  if(!rows||!rows.length){
+    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    return;
+  }
   rows.forEach(r=>{
     const tr=document.createElement('tr');
-    if(r.was_auto_logout)tr.style.background='#FF174410';
-    const dur=r.duration_minutes!=null?Math.floor(r.duration_minutes/60)+'h '+(r.duration_minutes%60)+'m':'<em>Active / Aktiv</em>';
-    tr.innerHTML='<td>'+r.agent_username+'</td><td>'+r.agent_hostname+'</td><td>'+(r.work_date||'')+'</td>'+
-      '<td>'+(r.shift_start?new Date(r.shift_start).toLocaleString('de-DE'):'--')+'</td>'+
-      '<td>'+(r.shift_end?new Date(r.shift_end).toLocaleString('de-DE'):'--')+'</td>'+
+    if(r.is_ongoing) tr.style.background='#00C85108';
+    else if(r.was_auto_logout) tr.style.background='#FF174410';
+    const dur=r.duration_minutes!=null
+      ?Math.floor(r.duration_minutes/60)+'h '+(r.duration_minutes%60)+'m'
+      :'--';
+    const login=r.shift_start
+      ?new Date(r.shift_start).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})
+      :'--';
+    const logout=r.shift_end
+      ?new Date(r.shift_end).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})
+      :(r.is_ongoing?'<em style="color:#00C851">'+t('remark_ongoing')+'</em>':'--');
+    const remark=r.is_ongoing
+      ?'<span class="pill ON_SHIFT">'+t('remark_ongoing')+'</span>'
+      :(r.was_auto_logout
+        ?'<span class="pill AUTO_LOGOUT">'+t('s_auto_logout')+'</span>'
+        :'<span class="pill DONE">'+t('dur_normal')+'</span>');
+    const dateStr=r.work_date
+      ?new Date(r.work_date+'T00:00:00').toLocaleDateString(locale())
+      :'--';
+    tr.innerHTML=
+      '<td>'+dateStr+'</td>'+
+      '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
+      '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+login+'</td>'+
+      '<td>'+logout+'</td>'+
       '<td>'+dur+'</td>'+
-      '<td>'+(r.was_auto_logout?'<span class="pill AUTO_LOGOUT">Auto Logout</span>':'<span class="pill DONE">Normal</span>')+'</td>';
+      '<td>'+remark+'</td>';
     body.appendChild(tr);
   });
 }
 
+function setThisWeek(){
+  const today=new Date();
+  const day=today.getDay(); // 0=Sun,1=Mon..6=Sat
+  const daysToMon=day===0?6:day-1; // ISO: Monday is first day
+  const mon=new Date(today);
+  mon.setDate(today.getDate()-daysToMon);
+  document.getElementById('summaryFrom').value=mon.toISOString().split('T')[0];
+  document.getElementById('summaryTo').value=today.toISOString().split('T')[0];
+}
+
 async function loadSummary(){
-  const d=document.getElementById('summaryDate').value;
-  const r=await fetch('/api/summary?'+(d?'date='+d:''),{headers:{'X-API-Key':SESSION_TOKEN}});
+  const from=document.getElementById('summaryFrom').value;
+  const to=document.getElementById('summaryTo').value;
+  const tl=document.getElementById('summaryTLFilter').value;
+  let q='';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  const r=await fetch('/api/summary?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
   renderSummary(await r.json());
 }
 
@@ -1365,7 +1883,7 @@ async function loadAgentList(){
     const tr=document.createElement('tr');
     tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+a.employee_id+'</td>'+
       '<td>'+a.windows_username+'</td><td>'+a.location+'</td>'+
-      '<td>'+(a.active?'<span style="color:#00C851">Active</span>':'<span style="color:#666">Inactive</span>')+'</td>';
+      '<td>'+(a.active?'<span style="color:#00C851">'+t('agent_active')+'</span>':'<span style="color:#666">'+t('agent_inactive')+'</span>')+'</td>';
     body.appendChild(tr);
   });
 }
@@ -1373,7 +1891,7 @@ async function loadAgentList(){
 async function loadTeamDropdowns(){
   const r=await fetch('/api/teams',{headers:{'X-API-Key':SESSION_TOKEN}});
   const teams=await r.json();
-  ['tlFilter','agentTLFilter'].forEach(id=>{
+  ['tlFilter','agentTLFilter','summaryTLFilter','workedTLFilter'].forEach(id=>{
     const sel=document.getElementById(id);
     while(sel.options.length>1)sel.remove(1);
     teams.forEach(t=>{const o=document.createElement('option');o.value=t;o.text=t;sel.appendChild(o);});
@@ -1386,7 +1904,7 @@ async function loadAuditLog(){
   const body=document.getElementById('auditBody');body.innerHTML='';
   rows.forEach(row=>{
     const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+(row.performed_at?new Date(row.performed_at).toLocaleString('de-DE'):'')+'</td>'+
+    tr.innerHTML='<td>'+(row.performed_at?new Date(row.performed_at).toLocaleString(locale()):'')+'</td>'+
       '<td>'+row.agent_full_name+'</td><td>'+row.action+'</td><td>'+row.performed_by+'</td><td>'+row.note+'</td>';
     body.appendChild(tr);
   });
@@ -1398,8 +1916,13 @@ function exportAttendanceCSV(){
   window.open('/api/export/attendance/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportSummaryCSV(){
-  const d=document.getElementById('summaryDate').value;
-  let q=d?'date='+d+'&':'';
+  const from=document.getElementById('summaryFrom').value;
+  const to=document.getElementById('summaryTo').value;
+  const tl=document.getElementById('summaryTLFilter').value;
+  let q='lang='+LANG+'&';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  if(tl)q+='tl='+encodeURIComponent(tl)+'&';
   window.open('/api/export/summary/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportAgentsCSV(){
@@ -1409,8 +1932,55 @@ function exportAgentsCSV(){
   if(inactive)q+='active=false&';
   window.open('/api/agents/export/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
-function exportWorkedReport(){
-  window.open('/api/worked-report/xlsx?token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+function exportWorkedReport(){switchTab('worked');}
+
+function setWorkedThisWeek(){
+  const today=new Date();
+  const day=today.getDay();
+  const daysToMon=day===0?6:day-1;
+  const mon=new Date(today);
+  mon.setDate(today.getDate()-daysToMon);
+  document.getElementById('workedFrom').value=mon.toISOString().split('T')[0];
+  document.getElementById('workedTo').value=today.toISOString().split('T')[0];
+}
+function renderWorkedReport(rows){
+  const body=document.getElementById('workedBody');body.innerHTML='';
+  if(!rows||!rows.length){
+    body.innerHTML='<tr><td colspan="6" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    return;
+  }
+  rows.forEach(r=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML=
+      '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
+      '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+r.days_worked+'</td>'+
+      '<td>'+(r.total_hours!=null?r.total_hours.toFixed(2):'--')+'</td>'+
+      '<td>'+(r.avg_hours_day!=null?r.avg_hours_day.toFixed(2):'--')+'</td>'+
+      '<td>'+(r.auto_logouts||0)+'</td>';
+    body.appendChild(tr);
+  });
+}
+async function loadWorkedReport(){
+  const from=document.getElementById('workedFrom').value;
+  const to=document.getElementById('workedTo').value;
+  const tl=document.getElementById('workedTLFilter').value;
+  let q='';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  const r=await fetch('/api/worked-report?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
+  renderWorkedReport(await r.json());
+}
+function exportWorkedCSV(){
+  const from=document.getElementById('workedFrom').value;
+  const to=document.getElementById('workedTo').value;
+  const tl=document.getElementById('workedTLFilter').value;
+  let q='lang='+LANG+'&';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  window.open('/api/worked-report/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
 function showLive(){liveMode=true;renderLive(allAgents);}
@@ -1431,7 +2001,7 @@ function connectWS(){
     if(msg.type==='ping')return;
     if(msg.agents){renderLive(msg.agents);updateCounters(msg.agents);}
     if(msg.teams){
-      ['tlFilter','agentTLFilter'].forEach(id=>{
+      ['tlFilter','agentTLFilter','summaryTLFilter','workedTLFilter'].forEach(id=>{
         const sel=document.getElementById(id);
         while(sel.options.length>1)sel.remove(1);
         msg.teams.forEach(t=>{const o=document.createElement('option');o.value=t;o.text=t;sel.appendChild(o);});
@@ -1440,6 +2010,79 @@ function connectWS(){
   };
   ws.onclose=()=>{document.getElementById('reconnect-banner').style.display='block';setTimeout(connectWS,3000);};
   ws.onerror=()=>ws.close();
+}
+
+// WIC Agenten popup
+function showWaPopup(evt,a){
+  evt.stopPropagation();
+  const pop=document.getElementById('waPopup');
+  const fmt=s=>{if(!s)return'—';try{return new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'});}catch(e){return s;}};
+  const stMap={ON_SHIFT:'ACTIVE',OFF:'DONE',AUTO_LOGOUT:'AUTO_LOGOUT',SICK_LEAVE:'SICK',EMERGENCY:'EMERGENCY'};
+  const stCls=stMap[a.status]||'NOT_CHECKED_IN';
+  pop.innerHTML=
+    `<div class="pop-name">${a.name}</div>`+
+    `<span class="pill ${stCls} pop-status">${t(rawStatusKey(a.status||''))}</span>`+
+    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_tl')}</span><span class="pop-val">${a.team_leader||'—'}</span></div>`+
+    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkin')}</span><span class="pop-val">${fmt(a.checkin)}</span></div>`+
+    `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkout')}</span><span class="pop-val">${fmt(a.checkout)}</span></div>`;
+  const r=evt.target.getBoundingClientRect();
+  pop.style.display='block';
+  const pw=pop.offsetWidth;
+  let left=r.left+window.scrollX;
+  if(left+pw>window.innerWidth-10)left=window.innerWidth-pw-10;
+  pop.style.left=left+'px';
+  pop.style.top=(r.bottom+window.scrollY+6)+'px';
+}
+document.addEventListener('click',()=>{const p=document.getElementById('waPopup');if(p)p.style.display='none';});
+
+// WIC Agenten
+let wicAgentsData=[];
+function loadWicAgents(){
+  fetch('/api/wic-agents',{headers:{'X-API-Key':SESSION_TOKEN}})
+    .then(r=>r.json())
+    .then(d=>{
+      wicAgentsData=d;
+      document.getElementById('wicAgentsInfo').textContent=d.length+' '+t('wic_centers_label');
+      filterWicAgents(document.getElementById('wicAgentsFilter').value);
+    })
+    .catch(e=>console.error('wicAgents error:',e));
+}
+function filterWicAgents(q){
+  const lq=(q||'').toLowerCase();
+  const filtered=!lq?wicAgentsData:wicAgentsData.filter(c=>
+    c.city.toLowerCase().includes(lq)||
+    [...c.main,...c.backup,...c.regional].some(a=>a.name.toLowerCase().includes(lq))
+  );
+  renderWicAgents(filtered);
+}
+function renderWicAgents(centers){
+  const body=document.getElementById('wicAgentsBody');
+  body.innerHTML='';
+  if(!centers||!centers.length){
+    body.innerHTML='<tr><td colspan="5" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    return;
+  }
+  const fmtT=s=>{try{return s?new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):''}catch(e){return ''}};
+  const chipCls=a=>{if(a.status==='ON_SHIFT')return 'wa-on';if(a.status==='OFF'||a.status==='AUTO_LOGOUT')return 'wa-done';return 'wa-absent';};
+  const chipLabel=a=>{
+    const cin=fmtT(a.checkin);const cout=fmtT(a.checkout);
+    if(a.status==='ON_SHIFT'&&cin)return a.name+' <small>'+cin+'</small>';
+    if((a.status==='OFF'||a.status==='AUTO_LOGOUT')&&cin)return a.name+' <small>'+cin+(cout?'–'+cout:'')+'</small>';
+    return a.name;
+  };
+  const chips=(arr)=>arr.length
+    ?arr.map(a=>`<span class="wa-chip ${chipCls(a)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a)}</span>`).join('')
+    :'<span style="color:#444;font-size:.78rem">—</span>';
+  centers.forEach(c=>{
+    const tr=document.createElement('tr');
+    tr.innerHTML=
+      '<td><b>'+c.city+'</b>'+(c.location?'<br><span style="color:#555;font-size:.73rem">'+c.location+'</span>':'')+'</td>'+
+      '<td><span class="wa-days">'+(c.hours&&c.hours.length?c.hours.join('<br>'):(c.opening_day||'—'))+'</span></td>'+
+      '<td>'+chips(c.main)+'</td>'+
+      '<td>'+chips(c.backup)+'</td>'+
+      '<td>'+chips(c.regional)+'</td>';
+    body.appendChild(tr);
+  });
 }
 
 // WIC Centers
@@ -1466,8 +2109,8 @@ function renderWicCenters(){
       '<td>'+(w.address||'')+'</td>'+
       '<td>'+(hours.length>25?hours.slice(0,25)+'…':hours)+'</td>'+
       '<td>'+
-        '<button class="action-btn btn-logout" onclick="editWicCenter('+w.id+')">Edit / Bearbeiten</button>'+
-        '<button class="action-btn" style="background:#FF1744;color:#fff" onclick="deleteWicCenter('+w.id+')">Delete / Loeschen</button>'+
+        '<button class="action-btn btn-logout" onclick="editWicCenter('+w.id+')">'+t('btn_edit')+'</button>'+
+        '<button class="action-btn" style="background:#FF1744;color:#fff" onclick="deleteWicCenter('+w.id+')">'+t('btn_delete')+'</button>'+
       '</td>';
     body.appendChild(tr);
   });
@@ -1493,8 +2136,8 @@ function showWicForm(editId){
     document.getElementById('wicLocation').value='';
     document.getElementById('wicAddress').value='';
     ['wicMon','wicTue','wicWed','wicThu','wicFri'].forEach(i=>document.getElementById(i).value='');
-    document.getElementById('wicSat').value='Closed';
-    document.getElementById('wicSun').value='Closed';
+    document.getElementById('wicSat').value=t('val_closed');
+    document.getElementById('wicSun').value=t('val_closed');
   }
 }
 function cancelWicForm(){document.getElementById('wicForm').style.display='none';}
@@ -1529,26 +2172,26 @@ async function saveWicCenter(){
     saturday:document.getElementById('wicSat').value.trim(),
     sunday:document.getElementById('wicSun').value.trim()
   };
-  if(!payload.city){alert('City is required / Stadt ist erforderlich');return;}
+  if(!payload.city){alert(t('err_city_required'));return;}
   const r=await fetch(id?'/api/wic-centers/'+id:'/api/wic-centers',
     {method:id?'PUT':'POST',headers:HEADERS,body:JSON.stringify(payload)});
-  if(!r.ok){alert('Error: '+await r.text());return;}
+  if(!r.ok){alert(t('err_generic')+await r.text());return;}
   cancelWicForm();loadWicCenters();
 }
 
 async function deleteWicCenter(id){
-  if(!confirm('Delete this WIC center? / WIC-Zentrum loeschen?'))return;
+  if(!confirm(t('err_delete_wic')))return;
   const r=await fetch('/api/wic-centers/'+id,{method:'DELETE',headers:HEADERS});
-  if(!r.ok){alert('Error: '+await r.text());return;}
+  if(!r.ok){alert(t('err_generic')+await r.text());return;}
   loadWicCenters();
 }
 
 async function loadWicCoverage(){
   const date=document.getElementById('wicDate').value;
   const wicId=document.getElementById('wicSelect').value;
-  if(!date||!wicId){alert('Please select date and WIC center / Datum und WIC-Zentrum auswaehlen');return;}
+  if(!date||!wicId){alert(t('err_wic_select_date'));return;}
   const r=await fetch('/api/wic-coverage?date='+date+'&wic_id='+wicId,{headers:{'X-API-Key':SESSION_TOKEN}});
-  if(!r.ok){alert('Error loading coverage / Fehler beim Laden');return;}
+  if(!r.ok){alert(t('err_coverage_load'));return;}
   renderWicCoverage(await r.json());
 }
 
@@ -1557,21 +2200,21 @@ function renderWicCoverage(data){
   const sample=data.agents[0]||{};
   document.getElementById('wicCoverageInfo').textContent=
     data.wic.name+' — '+data.date+
-    (data.hours_str?' — '+(data.hours_str):'')+(data.hours_str===''?' — Closed / Geschlossen':'')+
-    ' | Covered / Abgedeckt: '+covered+'/'+data.agents.length;
+    (data.hours_str?' — '+(data.hours_str):'')+(data.hours_str===''?' — '+t('info_closed'):'')+
+    ' | '+t('info_covered_label')+': '+covered+'/'+data.agents.length;
   const body=document.getElementById('wicCoverageBody');body.innerHTML='';
   data.agents.forEach(a=>{
     const tr=document.createElement('tr');
     if(a.covered)tr.style.background='#00C85110';
     else if(a.checkin_time)tr.style.background='#FF174410';
-    const cin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
-    const cout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString('de-DE',{hour:'2-digit',minute:'2-digit'}):'--';
+    const cin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
+    const cout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
     tr.innerHTML='<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
       '<td>'+cin+'</td><td>'+cout+'</td>'+
       '<td>'+a.wic_open+'</td><td>'+a.wic_close+'</td>'+
       '<td><span class="pill '+(a.covered?'ACTIVE':'EMERGENCY')+'">'+
-        (a.covered?'YES / JA':'NO / NEIN')+'</span></td>';
+        (a.covered?t('covered_yes'):t('covered_no'))+'</span></td>';
     body.appendChild(tr);
   });
 }
@@ -1579,8 +2222,28 @@ function renderWicCoverage(data){
 function exportWicXlsx(){
   const date=document.getElementById('wicDate').value;
   const wicId=document.getElementById('wicSelect').value;
-  if(!date||!wicId){alert('Please select date and WIC center / Datum und WIC-Zentrum auswaehlen');return;}
+  if(!date||!wicId){alert(t('err_wic_select_date'));return;}
   window.open('/api/wic-coverage/export/xlsx?date='+date+'&wic_id='+wicId+'&token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+
+function applyI18n(){
+  document.querySelectorAll('[data-i18n]').forEach(el=>{el.textContent=t(el.dataset.i18n);});
+  document.querySelectorAll('[data-i18n-ph]').forEach(el=>{el.placeholder=t(el.dataset.i18nPh);});
+  // banners
+  document.getElementById('emerg-banner').textContent=t('banner_emergency');
+  document.getElementById('reconnect-banner').textContent=t('banner_reconnect');
+  // header buttons
+  document.getElementById('muteBtn').textContent=muted?t('btn_unmute'):t('btn_mute');
+  const isLight=document.body.classList.contains('light');
+  document.getElementById('themeBtn').textContent=isLight?t('btn_go_dark'):t('btn_go_light');
+  document.getElementById('refreshBtn').textContent=t('btn_refresh_hdr');
+  // lang toggle highlight
+  document.getElementById('btnDE').style.opacity=LANG==='de'?'1':'0.5';
+  document.getElementById('btnEN').style.opacity=LANG==='en'?'1':'0.5';
+  // page title
+  document.title=t('page_title');
+  // re-render dynamic content
+  renderLive(allAgents);
 }
 
 // Init — fetch a short-lived session token first; the master API key never reaches the browser
@@ -1594,9 +2257,12 @@ async function initDashboard(){
   fetch('/api/attendance',{headers:HEADERS}).then(r=>r.json()).then(d=>{if(Array.isArray(d)){allAgents=d;renderLive(d);updateCounters(d);}}).catch(e=>console.error('Attendance load error:',e));
   connectWS();
   loadTeamDropdowns();
+  setThisWeek();
+  setWorkedThisWeek();
   document.getElementById('wicDate').value=new Date().toISOString().split('T')[0];
   const _savedTheme=localStorage.getItem('kiosk_theme');
-  if(_savedTheme==='light'){document.body.classList.add('light');document.getElementById('themeBtn').textContent='\\u{1F319} Dunkel';}
+  if(_savedTheme==='light'){document.body.classList.add('light');}
+  applyI18n();
 }
 initDashboard();
 </script>

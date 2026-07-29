@@ -1,5 +1,40 @@
 # Changelog
 
+## 2026-07-15 (sessions 10–12 — Dual-language auto-detect, portability, ASLR fix, agent installer)
+
+### Changed
+
+- **Dual-language system** (`kiosk/main_kiosk.py`)
+  - All kiosk UI strings moved into a `STRINGS` dict with `"de"` and `"en"` sub-dicts. Every visible text in Phase 1 and Phase 2 is rendered via `t(key)` — zero hardcoded strings in the UI layer.
+  - `AUTO_LOGOUT` note changed to single-language English: `"Auto-logout: agent did not sign out"` (was mixed DE+EN).
+  - Server-side status codes (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`) remain English-only internal values and are never translated.
+
+- **`get_lang()` — auto-detect from Windows UI language** (`kiosk/main_kiosk.py`)
+  - Previous behaviour: read `[settings] language` from `config.ini`, fallback `"de"`.
+  - New behaviour: explicit `de`/`en` in config wins; `auto` (or missing key/section) calls `GetUserDefaultUILanguage()` Windows API; primary language ID `0x07` → `"de"` (all German variants), everything else → `"en"`; any exception → `"en"`. Never raises to caller.
+  - `config.ini [settings] language` changed from `de` to `auto` in both `kiosk/` and `deploy/`.
+
+- **`BASE_DIR` portability** (`kiosk/main_kiosk.py`)
+  - Was: `Path("C:/ShiftKiosk/kiosk")` — hardcoded, broke when script was run from any other location.
+  - Now: `Path(__file__).resolve().parent` — `config.ini`, `pending_queue.json`, and `kiosk.log` always resolve relative to the script's own folder, regardless of deployment path.
+
+### Added
+
+- **`deploy/install_kiosk.bat`** — agent installer for MWP devices (run as Administrator)
+  - [1/5] Checks `py -3.12 --version`; prints clear instructions and exits if missing.
+  - [2/5] Runs `install_requirements.bat` if present alongside the bat, otherwise `pip install requests`.
+  - [3/5] Creates `C:\ShiftKiosk\kiosk\` if absent.
+  - [4/5] Copies `main_kiosk.py` and `config.ini` from the bat's own folder (`%~dp0`) — always overwrites (`/Y`).
+  - [5/5] Resolves `python.exe` via `py -3.12`, derives `TCL_LIBRARY`/`TK_LIBRARY` from same install, registers `\ShiftKiosk` task via PowerShell: principal `BUILTIN\Users` (`S-1-5-32-545`), RunLevel Highest, AtLogon with 60-second delay, `cmd.exe` wrapper to set TCL/TK env vars.
+  - Idempotent (safe to run twice). Does **not** register `\ShiftKioskServer` or `\ShiftKioskTunnel` — those are supervisor-machine-only.
+
+- **`fix_bash_aslr.ps1`** — ASLR exclusion fix script
+  - Adds Exploit Guard process-level exclusions (`ForceRelocateImages = Off`) for Git Bash, MSYS2, and related executables.
+  - Required when Mandatory ASLR is enforced by Intune/GPO — without it, `git`, `bash`, and Cygwin `fork()` fail with exit code `0xC0000142`.
+  - May need to be rerun after Intune policy sync.
+
+---
+
 ## 2026-06-17 (session 9 — Fix SQL GROUP BY error in /api/worked-report/xlsx)
 
 ### Fixed
