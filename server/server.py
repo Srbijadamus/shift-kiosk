@@ -695,8 +695,9 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
 
                 if existing:
                     cur.execute("""UPDATE agents SET team_leader=?,location=?,engagement=?,
+                                   windows_username=CASE WHEN ?<>'' THEN ? ELSE windows_username END,
                                    updated_at=GETDATE() WHERE id=?""",
-                                tl, loc, eng, existing[0])
+                                tl, loc, eng, win_usr, win_usr, existing[0])
                     updated += 1
                 else:
                     cur.execute("""INSERT INTO agents
