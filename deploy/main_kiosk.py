@@ -103,6 +103,7 @@ STRINGS = {
         "loc_error_title":           "Anmeldefehler",
         "loc_error_unknown":         "Dieser Computer ist nicht im System registriert.\nBitte wenden Sie sich an Ihren Vorgesetzten.",
         "loc_error_server":          "Server nicht erreichbar. Bitte Verbindung prüfen.",
+        "loc_error_conn":            "Verbindung zum Server fehlgeschlagen.\nBitte erneut versuchen.",
         "loc_select_title":          "Standort wählen",
         "loc_select_prompt":         "Wo arbeiten Sie heute?",
         "loc_confirm_center_title":  "WIC-Zentrum bestätigen",
@@ -181,6 +182,7 @@ STRINGS = {
         "loc_error_title":           "Login Error",
         "loc_error_unknown":         "This computer is not registered in the system.\nPlease contact your supervisor.",
         "loc_error_server":          "Server unreachable. Please check your connection.",
+        "loc_error_conn":            "Connection to server failed.\nPlease try again.",
         "loc_select_title":          "Select Location",
         "loc_select_prompt":         "Where are you working today?",
         "loc_confirm_center_title":  "Confirm WIC Center",
@@ -312,9 +314,10 @@ def http_health():
 # ---------------------------------------------------------------------------
 # Agent identity — resolved at startup from Windows username
 # ---------------------------------------------------------------------------
-_agent_id = None  # cached for the session after _resolve_agent_identity()
+_agent_id = None  # cached for the session
 
 def _resolve_agent_identity():
+    """Single lookup attempt. Returns 'ok', 'not_found', or 'error'."""
     global _agent_id
     try:
         r = requests.get(
@@ -326,12 +329,30 @@ def _resolve_agent_identity():
         if r.status_code == 200:
             _agent_id = r.json().get("agent_id")
             log(f"Identity resolved: {USERNAME} -> agent_id={_agent_id}")
+            return "ok"
+        elif r.status_code == 404:
+            log(f"Identity: username={USERNAME} not in agents table")
+            _agent_id = None
+            return "not_found"
         else:
             log(f"Identity resolution: HTTP {r.status_code} for username={USERNAME}")
             _agent_id = None
+            return "error"
     except Exception as e:
         log(f"Identity resolution error: {e}")
         _agent_id = None
+        return "error"
+
+def _startup_identity_thread():
+    """Background thread: resolve identity with retries on transient server failure."""
+    for attempt in range(1, 4):
+        result = _resolve_agent_identity()
+        if result in ("ok", "not_found"):
+            return
+        if attempt < 3:
+            log(f"Identity lookup attempt {attempt} failed, retrying in 5s...")
+            time.sleep(5)
+    log("Identity lookup failed after 3 attempts; will retry on demand at clock-in")
 
 def get_today_holiday():
     try:
@@ -562,11 +583,20 @@ def _ask_work_location_v2(parent):
     NO login step — identity from Windows session only.
     """
     global _agent_id
+    last_result = "ok" if _agent_id is not None else "error"
     if _agent_id is None:
-        _resolve_agent_identity()  # retry if background thread hasn't finished
+        for attempt in range(1, 4):
+            last_result = _resolve_agent_identity()
+            if last_result in ("ok", "not_found"):
+                break
+            if attempt < 3:
+                time.sleep(1)
 
     if _agent_id is None:
-        messagebox.showerror(t("loc_error_title"), t("loc_error_unknown"), parent=parent)
+        if last_result == "not_found":
+            messagebox.showerror(t("loc_error_title"), t("loc_error_unknown"), parent=parent)
+        else:
+            messagebox.showerror(t("loc_error_title"), t("loc_error_conn"), parent=parent)
         return None, None
 
     try:
@@ -683,7 +713,7 @@ class Phase1Kiosk:
                 pady=8
             )
             log(f"Holiday banner shown: {hol_name}")
-        threading.Thread(target=_resolve_agent_identity, daemon=True).start()
+        threading.Thread(target=_startup_identity_thread, daemon=True).start()
 
     def _setup_window(self):
         r = self.root
