@@ -18,7 +18,7 @@ from datetime import datetime
 from pathlib import Path
 
 import tkinter as tk
-from tkinter import messagebox, simpledialog
+from tkinter import messagebox, simpledialog, font as tkfont
 
 try:
     import requests
@@ -98,7 +98,7 @@ STRINGS = {
         "location_dialog_title":     "Schicht beginnen",
         "location_dialog_question":  "Von wo arbeiten Sie heute?",
         "btn_wic_center":            "WIC Center",
-        "btn_home_office":           "Home Office",
+        "btn_home_office":           "Virtueller WIC-Support",
         # Server-driven location dialog (new)
         "loc_error_title":           "Anmeldefehler",
         "loc_error_unknown":         "Dieser Computer ist nicht im System registriert.\nBitte wenden Sie sich an Ihren Vorgesetzten.",
@@ -108,9 +108,10 @@ STRINGS = {
         "loc_select_prompt":         "Wo arbeiten Sie heute?",
         "loc_confirm_center_title":  "WIC-Zentrum bestätigen",
         "loc_confirm_center_msg":    "Zugewiesenes WIC-Zentrum:\n{name} ({role})\n\nBestätigen?",
-        "loc_home_office":           "Home Office",
+        "loc_home_office":           "Virtueller WIC-Support",  # stored value: HOME_OFFICE
         "loc_confirm":               "Bestätigen",
         "loc_cancel":                "Abbrechen",
+        "credit_line":               "Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterstützung von Ion Ciuceanu.",
     },
     "en": {
         # Buttons — main screen
@@ -177,7 +178,7 @@ STRINGS = {
         "location_dialog_title":     "Start Shift",
         "location_dialog_question":  "Where are you working today?",
         "btn_wic_center":            "WIC Center",
-        "btn_home_office":           "Home Office",
+        "btn_home_office":           "Virtual WIC Support",
         # Server-driven location dialog (new)
         "loc_error_title":           "Login Error",
         "loc_error_unknown":         "This computer is not registered in the system.\nPlease contact your supervisor.",
@@ -187,9 +188,10 @@ STRINGS = {
         "loc_select_prompt":         "Where are you working today?",
         "loc_confirm_center_title":  "Confirm WIC Center",
         "loc_confirm_center_msg":    "Assigned WIC center:\n{name} ({role})\n\nConfirm?",
-        "loc_home_office":           "Home Office",
+        "loc_home_office":           "Virtual WIC Support",  # stored value: HOME_OFFICE
         "loc_confirm":               "Confirm",
         "loc_cancel":                "Cancel",
+        "credit_line":               "Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu.",
     },
 }
 
@@ -229,7 +231,10 @@ _CONFIRM_MAP = {
 def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{ts} {msg}"
-    print(line)
+    try:
+        print(line)
+    except UnicodeEncodeError:
+        print(line.encode("ascii", "replace").decode("ascii"))
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
@@ -244,14 +249,29 @@ API_KEY      = cfg.get("Server",  "api_key",   fallback="")
 USERNAME = os.getlogin()
 HOSTNAME = socket.gethostname()
 
-BG_COLOR      = "#0D1117"
-BTN_ON        = "#00C851"
-BTN_SICK      = "#FFD600"
-BTN_OFF       = "#2196F3"
-BTN_EMERG     = "#FF1744"
-BTN_PAUSE     = "#FF8C00"
-TEXT_COLOR    = "#FFFFFF"
-SUBTEXT_COLOR = "#8B949E"
+from theme import tok
+
+def pick(*candidates):
+    _tmp = tk.Tk(); _tmp.withdraw()
+    available = set(tkfont.families(_tmp))
+    _tmp.destroy()
+    for c in candidates:
+        if c in available:
+            return c
+    return candidates[-1]
+
+UI_FONT   = pick("Segoe UI Variable Text", "Segoe UI", "Tahoma")
+MONO_FONT = pick("Cascadia Mono", "Consolas", "Courier New")
+
+BG_COLOR      = tok("surface-page")
+BTN_ON        = tok("st-good-solid")
+BTN_SICK      = tok("st-warn-solid")
+BTN_OFF       = tok("action-solid")
+BTN_EMERG     = tok("st-crit-solid")
+BTN_PAUSE     = tok("st-neutral-solid")
+TEXT_COLOR    = tok("text-primary")
+SUBTEXT_COLOR = tok("text-secondary")
+BTN_FG_INV    = tok("text-inverse")
 
 _queue_lock = threading.Lock()
 
@@ -394,7 +414,7 @@ def _ask_work_location(parent):
     dlg.resizable(False, False)
     dlg.transient(parent)
 
-    w, h = 420, 220
+    w, h = 420, 240
     sw = parent.winfo_screenwidth(); sh = parent.winfo_screenheight()
     dlg.geometry(f"{w}x{h}+{(sw-w)//2}+{(sh-h)//2}")
 
@@ -403,9 +423,11 @@ def _ask_work_location(parent):
     dlg.focus_force()
     dlg.grab_set()
 
+    tk.Label(dlg, text=t("credit_line"), bg=BG_COLOR, fg=SUBTEXT_COLOR,
+             font=(UI_FONT, 8)).pack(pady=(6, 0))
     tk.Label(dlg, text=t("location_dialog_question"),
              bg=BG_COLOR, fg=TEXT_COLOR,
-             font=("Segoe UI", 14, "bold")).pack(pady=(28, 18))
+             font=(UI_FONT, 14, "bold")).pack(pady=(28, 18))
 
     btn_frame = tk.Frame(dlg, bg=BG_COLOR)
     btn_frame.pack()
@@ -415,16 +437,16 @@ def _ask_work_location(parent):
         dlg.destroy()
 
     tk.Button(btn_frame, text=t("btn_wic_center"),
-              bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+              bg=BTN_ON, fg=BTN_FG_INV, font=(UI_FONT, 12, "bold"),
               width=14, height=2, relief="flat", cursor="hand2",
               command=lambda: _pick("WIC")).pack(side="left", padx=10)
     tk.Button(btn_frame, text=t("btn_home_office"),
-              bg=BTN_OFF, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+              bg=BTN_OFF, fg=BTN_FG_INV, font=(UI_FONT, 12, "bold"),
               width=14, height=2, relief="flat", cursor="hand2",
               command=lambda: _pick("HOME_OFFICE")).pack(side="left", padx=10)
 
     tk.Button(dlg, text=t("confirm_no"),
-              bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 10),
+              bg=tok("action-solid"), fg=BTN_FG_INV, font=(UI_FONT, 10),
               relief="flat", cursor="hand2",
               command=dlg.destroy).pack(pady=(14, 0))
 
@@ -479,49 +501,55 @@ def _show_center_dialog(parent, centers):
 
     sw = parent.winfo_screenwidth()
     sh = parent.winfo_screenheight()
-    role_colors = {"MAIN": BTN_ON, "BACKUP": BTN_OFF, "REGIONAL": "#CE93D8"}
+    role_colors = {"MAIN": BTN_ON, "BACKUP": BTN_OFF, "REGIONAL": tok("st-learn-solid")}
+    role_fg     = {"MAIN": BTN_FG_INV, "BACKUP": BTN_FG_INV, "REGIONAL": TEXT_COLOR}
 
     if len(centers) == 1:
         c = centers[0]
-        w, h = 440, 250
+        w, h = 440, 270
         dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
 
+        tk.Label(dlg, text=t("credit_line"), bg=BG_COLOR, fg=SUBTEXT_COLOR,
+                 font=(UI_FONT, 8)).pack(pady=(6, 0))
         tk.Label(dlg, text=t("loc_select_prompt"),
                  bg=BG_COLOR, fg=TEXT_COLOR,
-                 font=("Segoe UI", 14, "bold")).pack(pady=(22, 8))
+                 font=(UI_FONT, 14, "bold")).pack(pady=(10, 8))
 
-        info = tk.Frame(dlg, bg="#161B22", padx=14, pady=10)
+        info = tk.Frame(dlg, bg=tok("surface-raised"), padx=14, pady=10)
         info.pack(padx=20, fill="x")
-        tk.Label(info, text=c["name"], bg="#161B22", fg=TEXT_COLOR,
-                 font=("Segoe UI", 13, "bold"), anchor="w").pack(fill="x")
+        tk.Label(info, text=c["name"], bg=tok("surface-raised"), fg=TEXT_COLOR,
+                 font=(UI_FONT, 13, "bold"), anchor="w").pack(fill="x")
         rc = role_colors.get(c["role"], BTN_ON)
-        tk.Label(info, text=c["role"], bg=rc, fg=TEXT_COLOR,
-                 font=("Segoe UI", 9, "bold"), padx=6, pady=2,
+        rfg = role_fg.get(c["role"], BTN_FG_INV)
+        tk.Label(info, text=c["role"], bg=rc, fg=rfg,
+                 font=(UI_FONT, 9, "bold"), padx=6, pady=2,
                  anchor="w").pack(anchor="w", pady=(3, 0))
 
         bf = tk.Frame(dlg, bg=BG_COLOR)
         bf.pack(pady=14)
         tk.Button(bf, text=t("loc_confirm"),
-                  bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 11, "bold"),
+                  bg=BTN_ON, fg=BTN_FG_INV, font=(UI_FONT, 11, "bold"),
                   width=11, height=2, relief="flat", cursor="hand2",
                   command=lambda: _pick("WIC", c["id"])).grid(row=0, column=0, padx=6)
         tk.Button(bf, text=t("loc_home_office"),
-                  bg=BTN_OFF, fg=TEXT_COLOR, font=("Segoe UI", 11, "bold"),
+                  bg=BTN_OFF, fg=BTN_FG_INV, font=(UI_FONT, 11, "bold"),
                   width=12, height=2, relief="flat", cursor="hand2",
                   command=lambda: _pick("HOME_OFFICE", None)).grid(row=0, column=1, padx=6)
         tk.Button(dlg, text=t("loc_cancel"),
-                  bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 10),
+                  bg=tok("action-solid"), fg=BTN_FG_INV, font=(UI_FONT, 10),
                   relief="flat", cursor="hand2",
                   command=dlg.destroy).pack(pady=(0, 8))
 
     else:  # 2+ centers
-        h = min(340 + len(centers) * 28, sh - 80)
+        h = min(360 + len(centers) * 28, sh - 80)
         w = 460
         dlg.geometry(f"{w}x{h}+{(sw - w) // 2}+{(sh - h) // 2}")
 
+        tk.Label(dlg, text=t("credit_line"), bg=BG_COLOR, fg=SUBTEXT_COLOR,
+                 font=(UI_FONT, 8)).pack(pady=(6, 0))
         tk.Label(dlg, text=t("loc_select_prompt"),
                  bg=BG_COLOR, fg=TEXT_COLOR,
-                 font=("Segoe UI", 14, "bold")).pack(pady=(22, 8))
+                 font=(UI_FONT, 14, "bold")).pack(pady=(10, 8))
 
         var = tk.StringVar(dlg, value=f"wic:{centers[0]['id']}")
 
@@ -529,23 +557,24 @@ def _show_center_dialog(parent, centers):
         scroll_frame.pack(padx=20, fill="x")
         for c in centers:
             rc = role_colors.get(c["role"], BTN_ON)
+            rfg = role_fg.get(c["role"], BTN_FG_INV)
             row_f = tk.Frame(scroll_frame, bg=BG_COLOR)
             row_f.pack(fill="x", pady=2)
             tk.Radiobutton(row_f, text=c["name"],
                            variable=var, value=f"wic:{c['id']}",
-                           bg=BG_COLOR, fg=TEXT_COLOR, selectcolor="#21262D",
+                           bg=BG_COLOR, fg=TEXT_COLOR, selectcolor=tok("surface-overlay"),
                            activebackground=BG_COLOR, activeforeground=TEXT_COLOR,
-                           font=("Segoe UI", 11), cursor="hand2",
+                           font=(UI_FONT, 11), cursor="hand2",
                            anchor="w").pack(side="left")
-            tk.Label(row_f, text=f" [{c['role']}]", bg=rc, fg=TEXT_COLOR,
-                     font=("Segoe UI", 8, "bold"), padx=4, pady=1).pack(side="left", padx=4)
+            tk.Label(row_f, text=f" [{c['role']}]", bg=rc, fg=rfg,
+                     font=(UI_FONT, 8, "bold"), padx=4, pady=1).pack(side="left", padx=4)
 
-        tk.Frame(dlg, bg="#30363D", height=1).pack(fill="x", padx=20, pady=8)
+        tk.Frame(dlg, bg=tok("border-default"), height=1).pack(fill="x", padx=20, pady=8)
         tk.Radiobutton(dlg, text=t("loc_home_office"),
                        variable=var, value="ho",
-                       bg=BG_COLOR, fg=BTN_OFF, selectcolor="#21262D",
+                       bg=BG_COLOR, fg=BTN_OFF, selectcolor=tok("surface-overlay"),
                        activebackground=BG_COLOR, activeforeground=BTN_OFF,
-                       font=("Segoe UI", 11, "bold"), cursor="hand2",
+                       font=(UI_FONT, 11, "bold"), cursor="hand2",
                        anchor="w").pack(padx=20, fill="x")
 
         def _confirm():
@@ -560,11 +589,11 @@ def _show_center_dialog(parent, centers):
         bf = tk.Frame(dlg, bg=BG_COLOR)
         bf.pack(pady=14)
         tk.Button(bf, text=t("loc_confirm"),
-                  bg=BTN_ON, fg=TEXT_COLOR, font=("Segoe UI", 12, "bold"),
+                  bg=BTN_ON, fg=BTN_FG_INV, font=(UI_FONT, 12, "bold"),
                   width=13, height=2, relief="flat", cursor="hand2",
                   command=_confirm).grid(row=0, column=0, padx=8)
         tk.Button(bf, text=t("loc_cancel"),
-                  bg="#333333", fg=SUBTEXT_COLOR, font=("Segoe UI", 12),
+                  bg=tok("action-solid"), fg=BTN_FG_INV, font=(UI_FONT, 12),
                   width=10, height=2, relief="flat", cursor="hand2",
                   command=dlg.destroy).grid(row=0, column=1, padx=8)
 
@@ -710,7 +739,8 @@ class Phase1Kiosk:
         if is_hol:
             self.holiday_lbl.config(
                 text=f"  {t('holiday_banner').format(name=hol_name)}  ",
-                pady=8
+                pady=8,
+                bg=tok("st-warn-solid")
             )
             log(f"Holiday banner shown: {hol_name}")
         threading.Thread(target=_startup_identity_thread, daemon=True).start()
@@ -726,42 +756,51 @@ class Phase1Kiosk:
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
         hdr = tk.Frame(r, bg=BG_COLOR)
-        hdr.place(x=0, y=0, width=sw, height=sh // 3)
-        tk.Label(hdr, text=COMPANY_NAME, font=("Segoe UI", 28, "bold"), bg=BG_COLOR, fg=TEXT_COLOR).pack(pady=(40,4))
-        tk.Label(hdr, text=f"{USERNAME}  |  {HOSTNAME}", font=("Segoe UI", 15), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=2)
-        self.date_lbl = tk.Label(hdr, text="", font=("Segoe UI", 13), bg=BG_COLOR, fg=SUBTEXT_COLOR)
+        hdr.place(x=0, y=0, width=sw)
+        tk.Label(hdr, text=t("credit_line"), bg=BG_COLOR, fg=SUBTEXT_COLOR,
+                 font=(UI_FONT, 8)).pack(pady=(6, 0))
+        tk.Label(hdr, text=COMPANY_NAME, font=(UI_FONT, 28, "bold"), bg=BG_COLOR, fg=TEXT_COLOR).pack(pady=(14,4))
+        tk.Label(hdr, text=f"{USERNAME}  |  {HOSTNAME}", font=(UI_FONT, 15), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=2)
+        self.date_lbl = tk.Label(hdr, text="", font=(UI_FONT, 13), bg=BG_COLOR, fg=SUBTEXT_COLOR)
         self.date_lbl.pack(pady=2)
-        self.clock_lbl = tk.Label(hdr, text="", font=("Segoe UI", 46, "bold"), bg=BG_COLOR, fg=TEXT_COLOR)
+        self.clock_lbl = tk.Label(hdr, text="", font=(MONO_FONT, 46, "bold"), bg=BG_COLOR, fg=TEXT_COLOR)
         self.clock_lbl.pack(pady=6)
         tk.Label(hdr, text=t("subtitle"),
-                 font=("Segoe UI", 14), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=(8,0))
-        self.holiday_lbl = tk.Label(hdr, text="", font=("Segoe UI", 13, "bold"),
-                                    bg="#FFD600", fg="#0D1117", padx=24, pady=0)
+                 font=(UI_FONT, 14), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=(8,0))
+        self.holiday_lbl = tk.Label(hdr, text="", font=(UI_FONT, 13, "bold"),
+                                    bg=BG_COLOR, fg=tok("text-inverse"), padx=24, pady=0)
         self.holiday_lbl.pack(pady=0)
+        hdr.update_idletasks()
+        hdr_h = hdr.winfo_reqheight()
         bw, bh = 200, 120
         bx_start = (sw - (4*bw + 3*20)) // 2
-        by = sh // 3 + 30
-        for i, (label_key, color, status) in enumerate([
-            ("btn_on_shift",  BTN_ON,    "ON_SHIFT"),
-            ("btn_sick_leave", BTN_SICK,  "SICK_LEAVE"),
-            ("btn_pause",     BTN_PAUSE, "PAUSE"),
-            ("btn_emergency", BTN_EMERG, "EMERGENCY"),
+        by = hdr_h + 40
+        if by + bh + 60 > sh:
+            log(f"LAYOUT: hdr={hdr_h} by={by} bh={bh} sh={sh} — ne staje")
+        for i, (label_key, color, fg_color, status) in enumerate([
+            ("btn_on_shift",   BTN_ON,    BTN_FG_INV,  "ON_SHIFT"),
+            ("btn_sick_leave", BTN_SICK,  BTN_FG_INV,  "SICK_LEAVE"),
+            ("btn_pause",      BTN_PAUSE, TEXT_COLOR,   "PAUSE"),
+            ("btn_emergency",  BTN_EMERG, BTN_FG_INV,  "EMERGENCY"),
         ]):
-            tk.Button(r, text=t(label_key), font=("Segoe UI", 14, "bold"), bg=color, fg=TEXT_COLOR,
-                      activebackground=color, activeforeground=TEXT_COLOR, relief="flat", bd=0,
+            tk.Button(r, text=t(label_key), font=(UI_FONT, 14, "bold"), bg=color, fg=fg_color,
+                      activebackground=color, activeforeground=fg_color, relief="flat", bd=0,
                       cursor="hand2", wraplength=190, command=lambda s=status: self._on_button(s)
                       ).place(x=bx_start + i*(bw+20), y=by, width=bw, height=bh)
-        self.feedback_lbl = tk.Label(r, text="", font=("Segoe UI", 15, "bold"), bg=BG_COLOR, fg="#00ff88")
+        self.feedback_lbl = tk.Label(r, text="", font=(UI_FONT, 15, "bold"), bg=BG_COLOR,
+                                     fg=tok("st-good-solid"))
         self.feedback_lbl.place(x=sw//2-320, y=by+bh+20, width=640, height=40)
-        self.queue_lbl = tk.Label(r, text="", font=("Segoe UI", 11), bg=BG_COLOR, fg="#FFD600")
+        self.queue_lbl = tk.Label(r, text="", font=(UI_FONT, 11), bg=BG_COLOR,
+                                  fg=tok("st-warn-solid"))
         self.queue_lbl.place(x=0, y=sh-36, width=sw, height=30)
-        self.overlay = tk.Frame(r, bg="#FFD600")
+        self.overlay = tk.Frame(r, bg=tok("st-warn-solid"))
         self.overlay.place(x=0, y=0, width=sw, height=sh)
         self.overlay.place_forget()
         tk.Label(self.overlay, text=t("autologout_body"),
-                 font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
+                 font=(UI_FONT, 26, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"), justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
-        self.countdown_lbl = tk.Label(self.overlay, text="", font=("Segoe UI", 64, "bold"), bg="#FFD600", fg="#0D1117")
+        self.countdown_lbl = tk.Label(self.overlay, text="",
+                                      font=(UI_FONT, 64, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"))
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
 
     def _start_clock(self):
@@ -790,7 +829,7 @@ class Phase1Kiosk:
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
-                            "#00C851" if ok else "#FFD600")
+                            tok("st-good-solid") if ok else tok("st-warn-solid"))
         self.root.after(2000, lambda: self._post_action(status))
 
     def _show_feedback(self, msg, color):
@@ -859,8 +898,8 @@ class Phase2Widget:
     def _setup_window(self):
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
-        W, H = 640, 80
-        r.title(t("window_title")); r.configure(bg="#1a1a2e")
+        W, H = 640, 98
+        r.title(t("window_title")); r.configure(bg=tok("surface-raised"))
         r.overrideredirect(True); r.attributes("-topmost", True)
         r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.geometry(f"{W}x{H}+{(sw-W)//2}+{sh-H-40}")
@@ -873,35 +912,39 @@ class Phase2Widget:
 
     def _build_ui(self):
         r = self.root
-        tk.Frame(r, bg="#2196F3", height=3).pack(fill="x")
-        main_frame = tk.Frame(r, bg="#1a1a2e")
+        main_frame = tk.Frame(r, bg=tok("surface-raised"))
         main_frame.pack(fill="both", expand=True, padx=4, pady=3)
-        clock_frame = tk.Frame(main_frame, bg="#1a1a2e", width=160)
-        clock_frame.pack(side="left", fill="y", padx=(2,0))
-        clock_frame.pack_propagate(False)
+        credit_lbl = tk.Label(main_frame, text=t("credit_line"), bg=tok("surface-raised"),
+                              fg=SUBTEXT_COLOR, font=(UI_FONT, 7))
+        credit_lbl.grid(row=0, column=0, columnspan=3, sticky="ew")
+        main_frame.grid_columnconfigure(0, minsize=160)
+        main_frame.grid_columnconfigure(2, weight=1)
+        main_frame.grid_rowconfigure(1, weight=1)
+        clock_frame = tk.Frame(main_frame, bg=tok("surface-raised"))
+        clock_frame.grid(row=1, column=0, sticky="ns", padx=(2,0))
         self.clock_time_lbl = tk.Label(clock_frame, text="--:--:--",
-            font=("Segoe UI", 20, "bold"), bg="#1a1a2e", fg=TEXT_COLOR, anchor="center", cursor="fleur")
-        self.clock_time_lbl.pack(side="top", expand=True, fill="both", pady=(4,0))
+            font=(MONO_FONT, 20, "bold"), bg=tok("surface-raised"), fg=TEXT_COLOR, anchor="center", cursor="fleur")
+        self.clock_time_lbl.pack(side="top", fill="x", pady=(4,0))
         self.clock_date_lbl = tk.Label(clock_frame, text="",
-            font=("Segoe UI", 11), bg="#1a1a2e", fg=SUBTEXT_COLOR, anchor="center", cursor="fleur")
+            font=(UI_FONT, 11), bg=tok("surface-raised"), fg=SUBTEXT_COLOR, anchor="center", cursor="fleur")
         self.clock_date_lbl.pack(side="top", fill="x", pady=(0,4))
         self.update_clock()
         for w in (self.clock_time_lbl, self.clock_date_lbl, clock_frame):
             w.bind("<ButtonPress-1>",   self._drag_start)
             w.bind("<B1-Motion>",       self._drag_motion)
             w.bind("<ButtonRelease-1>", self._drag_release)
-        self.separator = tk.Frame(main_frame, bg="#30363D", width=1)
-        self.separator.pack(side="left", fill="y", padx=4)
-        self.btn_frame = tk.Frame(main_frame, bg="#1a1a2e")
-        self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
-        for i, (label_key, color, status) in enumerate([
-            ("btn_sick_leave_widget", BTN_SICK,  "SICK_LEAVE"),
-            ("btn_emergency_widget",  BTN_EMERG, "EMERGENCY"),
-            ("btn_pause",            BTN_PAUSE, "PAUSE"),
-            ("btn_off_widget",        BTN_OFF,   "OFF"),
+        self.separator = tk.Frame(main_frame, bg=tok("border-default"), width=1)
+        self.separator.grid(row=1, column=1, sticky="ns", padx=4)
+        self.btn_frame = tk.Frame(main_frame, bg=tok("surface-raised"))
+        self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=(0,2))
+        for i, (label_key, color, fg_color, status) in enumerate([
+            ("btn_sick_leave_widget", BTN_SICK,  BTN_FG_INV,  "SICK_LEAVE"),
+            ("btn_emergency_widget",  BTN_EMERG, BTN_FG_INV,  "EMERGENCY"),
+            ("btn_pause",             BTN_PAUSE, TEXT_COLOR,   "PAUSE"),
+            ("btn_off_widget",        BTN_OFF,   BTN_FG_INV,  "OFF"),
         ]):
-            btn = tk.Button(self.btn_frame, text=t(label_key), font=("Segoe UI", 9, "bold"),
-                            bg=color, fg=TEXT_COLOR, activebackground=color, activeforeground=TEXT_COLOR,
+            btn = tk.Button(self.btn_frame, text=t(label_key), font=(UI_FONT, 9, "bold"),
+                            bg=color, fg=fg_color, activebackground=color, activeforeground=fg_color,
                             relief="flat", bd=0, cursor="hand2", wraplength=110,
                             command=lambda s=status: self._on_button(s))
             btn.grid(row=0, column=i, padx=3, pady=2, sticky="nsew", ipady=4)
@@ -926,13 +969,19 @@ class Phase2Widget:
 
     def _toggle_buttons(self):
         if self.buttons_visible:
-            self.btn_frame.pack_forget()
-            self.separator.pack_forget()
-            self.root.geometry("165x80")
+            try:
+                self.btn_frame.grid_remove()
+                self.separator.grid_remove()
+                self.root.geometry("165x98")
+            except Exception as e:
+                log(f"TOGGLE ERROR: {e}")
         else:
-            self.separator.pack(side="left", fill="y", padx=4)
-            self.btn_frame.pack(side="left", fill="both", expand=True, padx=(0,2))
-            self.root.geometry("640x80")
+            try:
+                self.separator.grid(row=1, column=1, sticky="ns", padx=4)
+                self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=(0, 2))
+                self.root.geometry("640x98")
+            except Exception as e:
+                log(f"TOGGLE ERROR: {e}")
         self.buttons_visible = not self.buttons_visible
 
     def update_clock(self):
@@ -966,7 +1015,7 @@ class Phase2Widget:
                 self._paused = False
                 if self.pause_btn:
                     self.pause_btn.config(text=t("btn_pause"))
-                log(f"Phase2 PAUSE_END → ON_SHIFT online={ok}")
+                log(f"Phase2 PAUSE_END -> ON_SHIFT online={ok}")
             return
         title_key, msg_key = _CONFIRM_MAP.get(status, ("confirm_off_title", "confirm_off_message"))
         if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
@@ -991,11 +1040,12 @@ class Phase2Widget:
         sw = self.root.winfo_screenwidth(); sh = self.root.winfo_screenheight()
         self.warn_win = tk.Toplevel(self.root)
         self.warn_win.overrideredirect(True); self.warn_win.attributes("-topmost", True)
-        self.warn_win.configure(bg="#FFD600"); self.warn_win.geometry(f"{sw}x{sh}+0+0")
+        self.warn_win.configure(bg=tok("st-warn-solid")); self.warn_win.geometry(f"{sw}x{sh}+0+0")
         tk.Label(self.warn_win, text=t("autologout_body"),
-                 font=("Segoe UI", 26, "bold"), bg="#FFD600", fg="#0D1117", justify="center"
+                 font=(UI_FONT, 26, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"), justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
-        self.countdown_lbl = tk.Label(self.warn_win, text="", font=("Segoe UI", 64, "bold"), bg="#FFD600", fg="#0D1117")
+        self.countdown_lbl = tk.Label(self.warn_win, text="", font=(UI_FONT, 64, "bold"),
+                                      bg=tok("st-warn-solid"), fg=tok("text-inverse"))
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
         remaining = [WARNING_SECONDS]
         def countdown():

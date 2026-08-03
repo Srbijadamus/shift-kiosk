@@ -6,6 +6,7 @@ $KioskDir   = "C:\ShiftKiosk\kiosk"
 $LogFile    = "C:\ShiftKiosk\deploy_log.txt"
 $PythonInst = "$ScriptRoot\Files\python-3.12.10-amd64.exe"
 $KioskSrc   = "$ScriptRoot\Files\main_kiosk.py"
+$ThemeSrc   = "$ScriptRoot\Files\theme.py"
 $ConfigSrc  = "$ScriptRoot\Files\config.ini"
 
 $PYTHON_EXE = "C:\Users\LAPSADMIN\AppData\Local\Programs\Python\Python312\python.exe"
@@ -82,10 +83,12 @@ if ($LASTEXITCODE -ne 0) { $S3="WARN"; Write-Warn "pip exit $LASTEXITCODE" } els
 # STEP 4 - Fajlovi
 Write-Info "[STEP 4] Deploying files..."
 if (-not (Test-Path $KioskSrc))  { $S4="FAIL"; Write-Fatal "Missing: $KioskSrc" }
+if (-not (Test-Path $ThemeSrc))  { $S4="FAIL"; Write-Fatal "Missing: $ThemeSrc" }
 if (-not (Test-Path $ConfigSrc)) { $S4="FAIL"; Write-Fatal "Missing: $ConfigSrc" }
 New-Item -Path $KioskDir -ItemType Directory -Force | Out-Null
 Copy-Item $KioskSrc  "$KioskDir\main_kiosk.py" -Force
-Copy-Item $ConfigSrc "$KioskDir\config.ini"    -Force
+Copy-Item $ThemeSrc  "$KioskDir\theme.py"       -Force
+Copy-Item $ConfigSrc "$KioskDir\config.ini"     -Force
 if (-not (Test-Path "$KioskDir\pending_queue.json")) {
     Set-Content "$KioskDir\pending_queue.json" "[]" -Encoding UTF8
 }
@@ -127,6 +130,7 @@ try {
 Write-Info "[STEP 7] Verification..."
 $ok=$true
 if (-not (Test-Path "$KioskDir\main_kiosk.py")) { Write-Err "main_kiosk.py missing!"; $ok=$false }
+if (-not (Test-Path "$KioskDir\theme.py"))      { Write-Err "theme.py missing!";      $ok=$false }
 if (-not (Test-Path "$KioskDir\config.ini"))    { Write-Err "config.ini missing!";    $ok=$false }
 if (-not (Test-Path $PYTHON_EXE))               { Write-Err "python.exe missing!";    $ok=$false }
 & schtasks /Query /TN "ShiftKiosk" 2>&1 | Out-Null

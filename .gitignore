@@ -5,3 +5,7 @@ pending_queue.json
 backup/
 diagnostic_*.log
 server_config.ini
+*_backup_*.py
+*_b_*.py
+*.backup_*.py
+*_backup_*.md

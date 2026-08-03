@@ -134,7 +134,8 @@ ShiftKiosk je dvodelni sistem za evidenciju prisustva na smeni za tim **Infosys 
 **Verzija:** 2.0.0 (server.py linija 2 i linija 550)  
 **Framework:** FastAPI sa CORS middleware (allow_origins=`*`) (linija 550–551)  
 **Runtime:** `uvicorn.run("server:app", host=host, port=port, reload=False)` (linija 1580)  
-**Log:** `C:/ShiftKiosk/server/server.log` (linija 20)
+**Log:** `C:/ShiftKiosk/server/server.log` (linija 20)  
+**Python:** 32-bitni (`Python312-32`) — neophodan zbog 32-bitnog ODBC drajvera (`ODBC Driver 17 for SQL Server`); putanja: `C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe`
 
 ### 4.1 Baza podataka — konekcija
 
@@ -393,10 +394,19 @@ from datetime import datetime
 from pathlib import Path
 import tkinter as tk
 from tkinter import messagebox, simpledialog
-import requests  # jedina pip zavisnost; auto-instalira se ako nema
+import requests  # jedina pip zavisnost
 ```
 
-Jedina **pip** zavisnost je `requests`. Sve ostalo je stdlib (Python 3.x).
+Jedina **pip** zavisnost je `requests` (2.34.2). Sve ostalo je stdlib (Python 3.x).
+
+**Python:** 64-bitni, system-wide na `C:\Program Files\Python312` — nasuprot serverovom 32-bitnom `Python312-32`. Instalacija: `winget install Python.Python.3.12 --scope machine` ili offline installer `/quiet InstallAllUsers=1`.
+
+**Offline instalacija `requests`** (jedino podržan način za agentove laptopove):
+```powershell
+& 'C:\Program Files\Python312\python.exe' -m pip install --no-index `
+    --find-links "<paket>\Files\wheels" requests
+```
+Server paketi (`fastapi`, `uvicorn`, `pyodbc`, `openpyxl`, `httpx`) se **ne instaliraju** na agentove mašine.
 
 ### 6.2 Fullscreen blokada — faze i linije
 
@@ -515,6 +525,8 @@ def t(key):
 ---
 
 ## 7. Config fajlovi
+
+> **Bezbednost — git istorija:** `api_key` vrednost se nalazi u git istoriji (commit-i `0717d87`, `560ba47`, `77304d3`); repozitorijum mora ostati **privatan**.
 
 ### 7.1 `server/server_config.ini` (linija 29–45 u server.py)
 
@@ -649,10 +661,14 @@ powershell -ExecutionPolicy Bypass -File .\install.ps1
 
 ### 9.2 Restart servera (primena izmena u server.py)
 
+`ShiftKioskServer` task pokreće `C:\HealthCheck\watchdog_shiftkiosk_server.ps1` koji startuje **32-bitni Python** (`C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe`) i automatski restartuje server na izlazu (10s pauza između pokušaja, 30s inicijalni delay). **Ne pokretati `server.py` ručno** — ostavlja siroče koje drži port 8000 (tri takva siroče, svi `C:\Python39\python.exe`, uklonjena 2026-08-03).
+
 ```powershell
 # Na CPCS69307-SSJE1, kao S69307:
-Stop-ScheduledTask  -TaskName ShiftKioskServer
-Start-ScheduledTask -TaskName ShiftKioskServer
+schtasks /End /TN ShiftKioskServer
+schtasks /Run /TN ShiftKioskServer
+Start-Sleep -Seconds 40        # 30s watchdog delay + ~10s server boot
+curl http://localhost:8000/health
 ```
 
 > `reload=False` (server.py linija 1580) — izmene u `server.py` se vide **tek posle restarta taska**.
@@ -748,4 +764,173 @@ Sledeće stavke su u EON enterprise okruženju i **nisu verifikovane** — ne iz
 
 ---
 
-*Dokument generisan čitanjem koda, ne pretpostavkama. Poslednje ažuriranje: 2026-06-17.*
+*Dokument generisan čitanjem koda, ne pretpostavkama. Poslednje ažuriranje: 2026-08-03.*
+
+---
+
+## 12. Kiosk deployment to an agent laptop
+
+Every item in this section caused a failure or lost time on 2026-08-03. Nothing here is theoretical.
+
+### 12.1 Prerequisites (verify BEFORE touching the target machine)
+
+- Agent KID must exist in `agents.windows_username` — bare KID, no domain prefix (e.g. `G23290`, not `U-DOM1\G23290`). Verified: `os.getlogin()` returns the bare KID; UAC elevation does not change it.
+  Verify: `GET /api/agent-lookup?username=<KID>` with `X-API-Key` → HTTP 200 + `agent_id`.
+  404 → kiosk starts, but every button click returns "not registered", and it gives **no error at startup**.
+- Cloud PC: confirm Dedicated, not Pooled. On a Pooled Cloud PC the install does not survive a reset.
+- The dev workstation must stay logged in. `ShiftKioskServer` and `ShiftKioskTunnel` tasks are Interactive/AtLogon under S69307. Sign-out kills both. Use **Disconnect**, never sign out. Batch logon was attempted and fails: error `2147943726` (`ERROR_LOGON_FAILURE`) — Entra account cannot batch-logon on Cloud PC. This also rules out NSSM and auto-logon.
+
+### 12.2 Python installation
+
+Required: Python 3.12 **system-wide** at `C:\Program Files\Python312`. Never per-user. A profile-scoped install (`InstallAllUsers=0`) lands in the elevating admin's profile (e.g. `C:\Users\LAPSADMIN\...`) and is unreadable to the logged-in agent — the scheduled task then silently does nothing.
+
+**Preferred method:**
+```powershell
+winget install Python.Python.3.12 --scope machine `
+    --accept-package-agreements --accept-source-agreements
+```
+
+**winget is frequently unavailable** — it is a per-user App Installer package. An elevated session running as a different account (LAPSADMIN) does not see it in PATH. Microsoft Store may be blocked by policy. Observed on CPCJ57916-T32SI: `winget` absent, `Get-AppxPackage Microsoft.DesktopAppInstaller` returned nothing.
+
+Diagnose with:
+```powershell
+winget --version
+where.exe winget
+Get-AppxPackage Microsoft.DesktopAppInstaller
+```
+
+**Offline fallback** (always keep the installer available):
+```powershell
+Start-Process -Wait -FilePath "<path>\python-3.12.10-amd64.exe" `
+    -ArgumentList "/quiet InstallAllUsers=1 PrependPath=0 Include_tcltk=1"
+```
+`/quiet` gives **no feedback and fails silently**. If nothing appears afterwards, re-run without `/quiet` and check `%TEMP%\Python*.log`.
+
+Verify all three paths — all must exist:
+```
+C:\Program Files\Python312\python.exe
+C:\Program Files\Python312\tcl\tcl8.6
+C:\Program Files\Python312\tcl\tk8.6
+```
+
+**requests offline install** (run from an elevated console — non-elevated pip installs into the current user's profile only):
+```powershell
+& 'C:\Program Files\Python312\python.exe' -m pip install --no-index `
+    --find-links "<pkg>\Files\wheels" requests
+```
+
+Confirm both at once:
+```powershell
+& 'C:\Program Files\Python312\python.exe' -c "import requests, tkinter; print(requests.__version__, 'tk OK')"
+```
+
+### 12.3 Package transfer — hard rules
+
+- Transfer target must be `C:\Users\<KID>\Downloads` or `C:\Temp`. **Never a OneDrive Desktop folder.** Observed repeatedly: the file "transfers" successfully but the destination keeps old bytes, or a synced copy is restored later. OneDrive files carry ReparsePoint attributes; a stale copy is indistinguishable from a fresh one by name and timestamp alone.
+- **Verify byte size after every transfer**, never just existence.
+  `theme.py` must be **1281 B**. 968 B is the old version that reads `C:\GSDDashboard\Frontend\src\styles\tokens.css` at runtime and raises `FileNotFoundError` on any machine without GSDDashboard.
+- Delete every `*_backup_*` file from the package before running anything. Clicking the wrong `.ps1` happened and silently installed with stale LAPSADMIN paths, logging `S2:FAIL` with an empty kiosk folder.
+- Run `hostname` in every console before any check. The dev machine and the target have different locale (German vs English `dir` output) and different Volume Serial Numbers. Confusing the two cost real time.
+
+### 12.4 Running the installer
+
+Must be an **elevated PowerShell** with the policy line first:
+```powershell
+Set-ExecutionPolicy Bypass -Scope Process -Force
+& "<pkg>\Deploy-Application.ps1"
+```
+
+Do **not** use double-click or right-click → Run with PowerShell. Execution policy blocks the file before the script's own `Set-ExecutionPolicy` line can run. The self-elevation block opens a new window that the policy rejects, and the window closes with no message — it looks exactly like a crash.
+
+All 7 steps must report OK. Log: `C:\ShiftKiosk\deploy_log.txt` (format: `timestamp | COMPUTERNAME | USERNAME | python path | S1..S7 | overall`). The `USERNAME` field shows which account actually elevated — use it to confirm.
+
+### 12.5 First start
+
+Task trigger is AtLogon with PT1M delay, principal `BUILTIN\Users` (S-1-5-32-545). AtLogon is **not retroactive**: if the agent is already logged in, the task will not fire until the next sign-in.
+
+Correct action: agent signs out and signs back in. A restart is not required and does not help — after a restart the machine sits at the lock screen and the kiosk still waits for sign-in.
+
+Do **not** start the kiosk manually from an elevated admin console for testing; run it in the agent's own session, otherwise the identity context differs from normal operation.
+
+`pythonw.exe` writes nothing on failure. For diagnostics use `python.exe` with a console — that is how the `tokens.css` dependency was found.
+
+### 12.6 Acceptance test
+
+1. Kiosk appears fullscreen: company name, `<KID> | <HOSTNAME>`, clock, credit line
+2. Colours correct, nothing hot-pink (`#FF00FF` is `theme.py`'s fallback for an unknown token name — pink on screen means a wrong token name or old `theme.py`)
+3. Button click → location dialog, **not** "not registered"
+4. Confirm location → button changes colour, no "server unreachable"
+5. Supervisor dashboard, Live tab → agent status changes in real time
+6. Close the test check-in via dashboard manual logout; otherwise it stays OPEN (the auto-logout timer lives in the kiosk process and dies with the machine)
+
+### 12.7 Rollback — TARGET MACHINE ONLY
+
+Verify `hostname` first. On the dev workstation, `Remove-Item C:\ShiftKiosk\kiosk -Recurse -Force` destroys the master source.
+
+```powershell
+# Filter by FULL PATH — other projects use identical file names
+Get-WmiObject Win32_Process | Where-Object { $_.CommandLine -like '*C:\ShiftKiosk\kiosk\main_kiosk.py*' } |
+    ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Unregister-ScheduledTask -TaskName "ShiftKiosk" -Confirm:$false
+Remove-Item "C:\ShiftKiosk\kiosk" -Recurse -Force
+Remove-Item "HKLM:\SOFTWARE\ShiftKiosk" -Recurse -Force
+```
+
+---
+
+## 13. Tunnel access control (NOT in code)
+
+This state lives on the Microsoft devtunnels service. It is in no repository file, which is why it was never documented and why an outage took hours to diagnose.
+
+### 13.1 Required ACL state
+
+| Level | Entry | Value |
+|---|---|---|
+| Tunnel-level | AAD Tenant [connect] | `b914a242-e718-443b-a47c-6b4c649d8c0a` |
+| Port 8000-level | Anonymous [connect] | **REQUIRED** — the kiosk has no AAD account |
+
+Restore anonymous access after it is lost:
+```
+devtunnel access create shift-kiosk -p 8000 --anonymous
+```
+
+### 13.2 Critical warning — port delete destroys ACL
+
+`devtunnel port delete` removes the port-level ACL together with the port. Recreating the port does **not** restore anonymous access.
+
+Symptom: HTTP 302 to AAD login on every request. The browser still works (the operator is AAD-authenticated), so it looks healthy — while every kiosk is cut off.
+
+Measured evidence that tunnel-level AAD alone does not gate kiosk access: `gsd-dashboard-v2` and `puzzled-plane-1cfdm0z` carry the identical tunnel-level AAD entry and still answer HTTP 200 to a plain curl with no token, because their ports carry `+Anonymous [connect]`.
+
+### 13.3 Mandatory snapshot before ANY tunnel work
+
+```
+devtunnel show <id>
+devtunnel port list <id>
+devtunnel access list <id>
+devtunnel access list <id> -p <port>     ← the entry that was missing from all prior snapshots
+```
+
+Never use `devtunnel port delete` on a live tunnel.
+
+### 13.4 Known open item — watchdog health probe
+
+The tunnel watchdog's health probe follows redirects by default. A 302 to an AAD login page is read as 200 and logged as `HEALTH OK`. The probe should use `-MaximumRedirection 0` and treat any 3xx as a failure. Not yet fixed.
+
+---
+
+## 14. Deploy rules — self-contained files
+
+Any file shipped to an agent laptop must be **self-contained**:
+- No disk reads at runtime
+- No absolute paths outside `C:\ShiftKiosk`
+- Values are baked in at build time, never read from another project at runtime
+
+**Pre-deploy gate** — must return 0 hits across `kiosk/*.py`:
+```
+grep -r "C:\GSDDashboard" kiosk/
+grep -r "C:\\Users\\S69307" kiosk/
+grep -rP "C:\\\\(?!ShiftKiosk)" kiosk/
+```
+
+Root cause on record: `theme.py` (old version, 968 B) read `C:\GSDDashboard\Frontend\src\styles\tokens.css` at import time. It passed every MD5 check, shipped, and raised `FileNotFoundError` on the first agent machine that did not have GSDDashboard installed. Current `theme.py` (1281 B) bakes all colour tokens inline.

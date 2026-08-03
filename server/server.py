@@ -203,6 +203,95 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
     result.sort(key=lambda x: (x['full_name'] or x['agent_username']).lower())
     return result
 
+def db_get_logout_audit(date_from: str, date_to: str, type_filter: str = 'all') -> list:
+    conn = get_conn(); cur = conn.cursor()
+    q = """
+        WITH arrivals AS (
+            SELECT
+                sl.agent_id,
+                COALESCE(a.full_name, sl.agent_username) AS full_name,
+                COALESCE(a.team_leader, '') AS team_leader,
+                COALESCE(wc.city, '') AS wic_center,
+                CAST(sl.agent_timestamp AS DATE) AS shift_date,
+                MIN(sl.agent_timestamp) AS check_in
+            FROM status_log sl
+            LEFT JOIN agents a ON a.id = sl.agent_id
+            LEFT JOIN wic_centers wc ON wc.id = sl.wic_center_id
+            WHERE sl.status = 'ON_SHIFT'
+              AND sl.agent_id IS NOT NULL
+              AND CAST(sl.agent_timestamp AS DATE) BETWEEN ? AND ?
+            GROUP BY
+                sl.agent_id, sl.agent_username,
+                COALESCE(a.full_name, sl.agent_username),
+                COALESCE(a.team_leader, ''),
+                COALESCE(wc.city, ''),
+                CAST(sl.agent_timestamp AS DATE)
+        )
+        SELECT
+            CONVERT(NVARCHAR(10), ar.shift_date, 120) AS date,
+            ar.full_name,
+            ar.team_leader,
+            ar.wic_center,
+            ar.check_in,
+            dep.departure_ts AS check_out,
+            CASE
+                WHEN dep.departure_ts IS NOT NULL
+                THEN DATEDIFF(MINUTE, ar.check_in, dep.departure_ts)
+                ELSE NULL
+            END AS minutes_worked,
+            CASE
+                WHEN dep.dep_status = 'AUTO_LOGOUT' THEN 'AUTO'
+                WHEN dep.dep_status = 'OFF' AND dep.dep_hostname = 'MANUAL' THEN 'MANUAL'
+                WHEN dep.dep_status = 'OFF' THEN 'SELF'
+                WHEN dep.departure_ts IS NULL THEN 'OPEN'
+                ELSE 'SELF'
+            END AS logout_type,
+            CASE
+                WHEN dep.dep_status = 'OFF' AND dep.dep_hostname = 'MANUAL'
+                THEN CASE
+                    WHEN dep.dep_note LIKE 'Manual logout by % /%'
+                         AND CHARINDEX(' / ', dep.dep_note) > 18
+                    THEN LTRIM(RTRIM(SUBSTRING(dep.dep_note, 18, CHARINDEX(' / ', dep.dep_note) - 18)))
+                    ELSE dep.dep_hostname
+                END
+                WHEN dep.dep_status = 'AUTO_LOGOUT' THEN 'System'
+                ELSE NULL
+            END AS closed_by,
+            CASE
+                WHEN dep.departure_ts IS NOT NULL
+                     AND DATEDIFF(MINUTE, ar.check_in, dep.departure_ts) >= 540 THEN 1
+                ELSE 0
+            END AS over_threshold,
+            CASE
+                WHEN dep.departure_ts IS NOT NULL
+                     AND DATEDIFF(MINUTE, ar.check_in, dep.departure_ts) < 0 THEN 1
+                ELSE 0
+            END AS is_invalid
+        FROM arrivals ar
+        OUTER APPLY (
+            SELECT TOP 1
+                d.status AS dep_status,
+                d.agent_hostname AS dep_hostname,
+                d.note AS dep_note,
+                d.agent_timestamp AS departure_ts
+            FROM status_log d
+            WHERE d.agent_id = ar.agent_id
+              AND CAST(d.agent_timestamp AS DATE) = ar.shift_date
+              AND d.status IN ('OFF', 'AUTO_LOGOUT')
+              AND d.agent_timestamp > ar.check_in
+            ORDER BY d.agent_timestamp ASC, d.id ASC
+        ) dep
+        WHERE dep.departure_ts IS NOT NULL
+           OR ar.shift_date < CAST(GETDATE() AS DATE)
+        ORDER BY ar.shift_date DESC, ar.full_name
+    """
+    cur.execute(q, date_from, date_to)
+    rows = _rows(cur); conn.close()
+    if type_filter and type_filter.upper() != 'ALL':
+        tf = type_filter.upper()
+        rows = [r for r in rows if (r.get('logout_type') or '') == tf]
+    return rows
+
 def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     center_filter = "AND sl.wic_center_id = ?" if filter_center_id else ""
@@ -567,34 +656,51 @@ def db_get_wic_coverage(filter_date: str, wic_id: int):
         h, m = map(int, s.split(":")); return h * 60 + m
     wic_open_min  = _mins(wic_open_str)
     wic_close_min = _mins(wic_close_str)
+    # wic_first: first ON_SHIFT at THIS center today (Einchecken display)
+    # last_wic:  most-recent ON_SHIFT at ANY WIC center today (stored value HOME_OFFICE excluded)
+    # covered = last_wic is THIS center AND no global OFF came after it
     cur.execute("""
         SELECT a.full_name, a.team_leader,
-               first_on.agent_timestamp AS checkin_time,
-               last_off.agent_timestamp AS checkout_time
+               wic_first.agent_timestamp AS checkin_time,
+               last_off.agent_timestamp  AS checkout_time,
+               last_wic.wic_center_id    AS current_wic_id,
+               last_wic.agent_timestamp  AS last_wic_ts
         FROM agents a
         LEFT JOIN (
           SELECT agent_username, agent_id, MIN(agent_timestamp) AS agent_timestamp
           FROM status_log WHERE status='ON_SHIFT'
+          AND wic_center_id = ?
           AND CAST(agent_timestamp AS DATE) = CAST(? AS DATE)
           GROUP BY agent_username, agent_id
-        ) first_on ON (a.windows_username=first_on.agent_username OR a.id=first_on.agent_id)
+        ) wic_first ON (a.windows_username=wic_first.agent_username OR a.id=wic_first.agent_id)
         LEFT JOIN (
           SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
           FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
           AND CAST(agent_timestamp AS DATE) = CAST(? AS DATE)
           GROUP BY agent_username, agent_id
         ) last_off ON (a.windows_username=last_off.agent_username OR a.id=last_off.agent_id)
+        LEFT JOIN (
+          SELECT agent_username, agent_id, wic_center_id, agent_timestamp
+          FROM (
+            SELECT agent_username, agent_id, wic_center_id, agent_timestamp,
+                   ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
+            FROM status_log
+            WHERE status='ON_SHIFT' AND wic_center_id IS NOT NULL
+            AND CAST(agent_timestamp AS DATE) = CAST(? AS DATE)
+          ) x WHERE rn=1
+        ) last_wic ON (a.windows_username=last_wic.agent_username OR a.id=last_wic.agent_id)
         WHERE a.active=1
         ORDER BY a.full_name
-    """, filter_date, filter_date)
+    """, wic_id, filter_date, filter_date, filter_date)
     agents = []
     for row in cur.fetchall():
-        full_name, team_leader, checkin_dt, checkout_dt = row
-        covered = False
-        if checkin_dt and checkout_dt and wic_open_min is not None:
-            cin_min  = checkin_dt.hour  * 60 + checkin_dt.minute
-            cout_min = checkout_dt.hour * 60 + checkout_dt.minute
-            covered  = cin_min <= wic_open_min and cout_min >= wic_close_min
+        full_name, team_leader, checkin_dt, checkout_dt, current_wic_id, last_wic_ts = row
+        covered = (
+            current_wic_id is not None and
+            current_wic_id == wic_id and
+            last_wic_ts is not None and
+            (checkout_dt is None or checkout_dt < last_wic_ts)
+        )
         agents.append({
             "full_name":    full_name    or "",
             "team_leader":  team_leader  or "",
@@ -1297,6 +1403,94 @@ async def export_worked_report_csv(
     return StreamingResponse(io.BytesIO(out.getvalue().encode('utf-8-sig')),
         media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
+@app.get("/api/logout-audit", dependencies=[Depends(verify_api_key)])
+async def get_logout_audit(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    type:      str           = Query('all'),
+):
+    today = _date.today().isoformat()
+    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    return db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
+
+@app.get("/api/logout-audit/csv", dependencies=[Depends(verify_api_key)])
+async def export_logout_audit_csv(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    type:      str           = Query('all'),
+    lang:      str           = Query('de'),
+):
+    today = _date.today().isoformat()
+    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
+    is_de = lang == 'de'
+    _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
+           'AUTO': ('Automatisch','Automatic'), 'OPEN': ('Offen','Open')}
+    def _fmt_dt(s):
+        if not s: return ''
+        try: return str(s)[:16].replace('T', ' ')
+        except: return str(s)
+    def _fmt_min(m):
+        if m is None: return ''
+        return f"{int(m)//60}h {int(m)%60}m"
+    def _lbl(k): return _TL.get(k or '', ('',''))[0 if is_de else 1]
+    def _bool(v): return ('Ja' if v else 'Nein') if is_de else ('Yes' if v else 'No')
+    hdrs = (['Datum','Name','Team Leader','WIC','Anmeldung','Abmeldung','Stunden','Abmeldeart','Geschlossen von','Über Grenzwert']
+            if is_de else
+            ['Date','Name','Team Leader','WIC','Check-in','Check-out','Hours','Logout Type','Closed By','Over Threshold'])
+    out = io.StringIO()
+    w = csv.writer(out)
+    w.writerow(hdrs)
+    for r in rows:
+        w.writerow([r.get('date',''), r.get('full_name',''), r.get('team_leader',''), r.get('wic_center',''),
+                    _fmt_dt(r.get('check_in','')), _fmt_dt(r.get('check_out','')),
+                    _fmt_min(r.get('minutes_worked')), _lbl(r.get('logout_type','')),
+                    r.get('closed_by','') or '', _bool(r.get('over_threshold'))])
+    out.seek(0)
+    return StreamingResponse(io.BytesIO(out.getvalue().encode('utf-8-sig')),
+        media_type='text/csv', headers={"Content-Disposition": "attachment; filename=logout-audit.csv"})
+
+@app.get("/api/logout-audit/xlsx", dependencies=[Depends(verify_api_key)])
+async def export_logout_audit_xlsx(
+    date_from: Optional[str] = Query(None),
+    date_to:   Optional[str] = Query(None),
+    type:      str           = Query('all'),
+    lang:      str           = Query('de'),
+):
+    today = _date.today().isoformat()
+    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
+    is_de = lang == 'de'
+    _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
+           'AUTO': ('Automatisch','Automatic'), 'OPEN': ('Offen','Open')}
+    def _fmt_dt(s):
+        if not s: return ''
+        try: return str(s)[:16].replace('T', ' ')
+        except: return str(s)
+    def _fmt_min(m):
+        if m is None: return ''
+        return f"{int(m)//60}h {int(m)%60}m"
+    def _lbl(k): return _TL.get(k or '', ('',''))[0 if is_de else 1]
+    def _bool(v): return ('Ja' if v else 'Nein') if is_de else ('Yes' if v else 'No')
+    hdrs = (['Datum','Name','Team Leader','WIC','Anmeldung','Abmeldung','Stunden','Abmeldeart','Geschlossen von','Über Grenzwert']
+            if is_de else
+            ['Date','Name','Team Leader','WIC','Check-in','Check-out','Hours','Logout Type','Closed By','Over Threshold'])
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    wb = Workbook(); ws_xl = wb.active
+    ws_xl.title = 'Abmelde-Prüfung' if is_de else 'Logout Audit'
+    ws_xl.append(hdrs)
+    for cell in ws_xl[1]: cell.font = Font(bold=True)
+    for r in rows:
+        ws_xl.append([r.get('date',''), r.get('full_name',''), r.get('team_leader',''), r.get('wic_center',''),
+                      _fmt_dt(r.get('check_in','')), _fmt_dt(r.get('check_out','')),
+                      _fmt_min(r.get('minutes_worked')), _lbl(r.get('logout_type','')),
+                      r.get('closed_by','') or '', _bool(r.get('over_threshold'))])
+    buf = io.BytesIO(); wb.save(buf); buf.seek(0)
+    return StreamingResponse(buf,
+        media_type='application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+        headers={"Content-Disposition": "attachment; filename=logout-audit.xlsx"})
+
 @app.get("/api/wic-attendance", dependencies=[Depends(verify_api_key)])
 async def get_wic_attendance(
     date_from: Optional[str] = Query(None),
@@ -1426,135 +1620,181 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Shift Kiosk Dashboard – Infosys E.ON</title>
 <style>
+:root{
+  --surface-page:      11  14  20;--surface-raised:    19  24  34;--surface-sunken:    15  19  27;
+  --surface-overlay:   26  33  48;--surface-hover:     26  33  48;--surface-active:    34  42  60;
+  --surface-scrim:      0   0   0;
+  --border-subtle:     32  40  57;--border-default:    44  53  71;--border-strong:     71  84 103;
+  --text-primary:     232 236 243;--text-secondary:   152 162 179;--text-tertiary:    102 112 133;
+  --text-disabled:     71  84 103;--text-inverse:      11  14  20;
+  --action-solid:     232 236 243;--action-solid-hover:255 255 255;--action-fg:         11  14  20;
+  --focus-ring:       132 202 255;
+  --brand-eon:        227   0  15;--brand-eon-ink:    255 255 255;
+  --st-good-fg:       117 224 167;--st-good-bg:         5  51  33;--st-good-bd:         8  93  58;--st-good-solid:   71 205 137;
+  --st-warn-fg:       254 200  75;--st-warn-bg:        78  29   9;--st-warn-bd:       147  55  13;--st-warn-solid:  253 176  34;
+  --st-crit-fg:       253 162 155;--st-crit-bg:        85  22  12;--st-crit-bd:       145  32  24;--st-crit-solid:  249 112 102;
+  --st-info-fg:       132 202 255;--st-info-bg:        16  42  86;--st-info-bd:        24  73 169;--st-info-solid:   83 162 253;
+  --st-neutral-fg:    152 162 179;--st-neutral-bg:     26  33  48;--st-neutral-bd:     44  53  71;--st-neutral-solid:102 112 133;
+  --st-muted-fg:      102 112 133;--st-muted-bg:       15  19  27;--st-muted-bd:       32  40  57;--st-muted-solid:   71  84 103;
+  --st-learn-fg:      195 181 253;--st-learn-bg:       38  20  90;--st-learn-bd:       89  37 220;--st-learn-solid:  158 119 237;
+  --st-good-mid:   12 118  74;--st-warn-mid:  147  85  13;--st-crit-mid:  145  50  42;
+  --st-info-mid:   24  92 169;--st-neutral-mid: 62  74  96;--st-muted-mid:  38  46  62;
+  --shadow-xs:0 1px 2px rgb(0 0 0/.40);
+  --shadow-sm:0 1px 3px rgb(0 0 0/.50),0 1px 2px rgb(0 0 0/.40);
+  --shadow-md:0 4px 8px -2px rgb(0 0 0/.55),0 2px 4px -2px rgb(0 0 0/.40);
+  --shadow-lg:0 12px 16px -4px rgb(0 0 0/.55),0 4px 6px -2px rgb(0 0 0/.35);
+  --shadow-xl:0 20px 24px -4px rgb(0 0 0/.60),0 8px 8px -4px rgb(0 0 0/.40);
+  --ease-out:cubic-bezier(.2,.8,.2,1);--dur-fast:120ms;--dur-base:180ms;--dur-slow:240ms;
+  --signal-live:34 208 122;
+}
+body.light{
+  --surface-page:     247 248 250;--surface-raised:   255 255 255;--surface-sunken:   238 240 244;
+  --surface-overlay:  255 255 255;--surface-hover:    244 245 248;--surface-active:   235 238 243;
+  --surface-scrim:     16  24  40;
+  --border-subtle:    228 231 236;--border-default:   208 213 221;--border-strong:    152 162 179;
+  --text-primary:      16  24  40;--text-secondary:    71  84 103;--text-tertiary:    102 112 133;
+  --text-disabled:    152 162 179;--text-inverse:     255 255 255;
+  --action-solid:      22  24  29;--action-solid-hover: 47  51  60;--action-fg:        255 255 255;
+  --focus-ring:        91 141 239;
+  --st-good-fg:         6 118  71;--st-good-bg:       236 253 243;--st-good-bd:       171 239 198;--st-good-solid:   18 158  99;
+  --st-warn-fg:       181  71   8;--st-warn-bg:       255 250 235;--st-warn-bd:       254 223 137;--st-warn-solid:  247 144   9;
+  --st-crit-fg:       180  35  24;--st-crit-bg:       254 243 242;--st-crit-bd:       254 205 202;--st-crit-solid:  240  68  56;
+  --st-info-fg:        23  92 211;--st-info-bg:       239 248 255;--st-info-bd:       178 221 255;--st-info-solid:   46 144 250;
+  --st-neutral-fg:     71  84 103;--st-neutral-bg:    242 244 247;--st-neutral-bd:    208 213 221;--st-neutral-solid:152 162 179;
+  --st-muted-fg:      152 162 179;--st-muted-bg:      248 249 251;--st-muted-bd:      228 231 236;--st-muted-solid:  208 213 221;
+  --st-learn-fg:      105  65 198;--st-learn-bg:      244 243 255;--st-learn-bd:      217 214 254;--st-learn-solid:  127  86 217;
+  --st-good-mid:  108 233 166;--st-warn-mid:  254 200  75;--st-crit-mid:  253 162 155;
+  --st-info-mid:  132 202 255;--st-neutral-mid:208 213 221;--st-muted-mid: 234 236 240;
+  --shadow-xs:0 1px 2px rgb(16 24 40/.05);
+  --shadow-sm:0 1px 3px rgb(16 24 40/.10),0 1px 2px rgb(16 24 40/.06);
+  --shadow-md:0 4px 8px -2px rgb(16 24 40/.10),0 2px 4px -2px rgb(16 24 40/.06);
+  --shadow-lg:0 12px 16px -4px rgb(16 24 40/.08),0 4px 6px -2px rgb(16 24 40/.03);
+  --shadow-xl:0 20px 24px -4px rgb(16 24 40/.10),0 8px 8px -4px rgb(16 24 40/.04);
+}
 *{box-sizing:border-box;margin:0;padding:0}
-body{font-family:'Segoe UI',sans-serif;background:#0D1117;color:#e0e0e0;font-size:14px}
-header{background:#161B22;padding:12px 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid #30363D}
-header h1{font-size:1.2rem;color:#fff}
+body{font-family:'Segoe UI Variable Text','Segoe UI',system-ui;background:rgb(var(--surface-page));color:rgb(var(--text-primary));font-size:14px;overflow-x:hidden}
+header{background:rgb(var(--surface-raised));padding:12px 20px;display:flex;align-items:center;justify-content:space-between;border-bottom:1px solid rgb(var(--border-default))}
+header h1{font-size:1.2rem;color:rgb(var(--text-primary))}
 .header-right{display:flex;align-items:center;gap:12px}
-#clock{font-size:.85rem;color:#8B949E}
-.counters{display:flex;gap:10px;padding:12px 20px;flex-wrap:wrap;background:#0D1117;border-bottom:1px solid #21262D}
+#clock{font-size:.85rem;color:rgb(var(--text-secondary))}
+.counters{display:flex;gap:10px;padding:12px 20px;flex-wrap:wrap;background:rgb(var(--surface-page));border-bottom:1px solid rgb(var(--border-subtle))}
 .counter{padding:10px 16px;border-radius:8px;font-weight:700;font-size:.85rem;min-width:120px;text-align:center;cursor:pointer;transition:opacity .2s}
 .counter:hover{opacity:.8}
-.c-on{background:#00C85118;border:2px solid #00C851;color:#00C851}
-.c-sick{background:#FFD60018;border:2px solid #FFD600;color:#FFD600}
-.c-off{background:#2196F318;border:2px solid #2196F3;color:#2196F3}
-.c-emerg{background:#FF174418;border:2px solid #FF1744;color:#FF1744}
-.c-notchecked{background:#55555518;border:2px solid #666;color:#aaa}
-#emerg-banner{display:none;background:#FF1744;color:#fff;padding:10px 20px;font-weight:700;animation:blink 1s infinite;cursor:pointer}
+.live-dot{display:inline-block;width:8px;height:8px;border-radius:50%;background:rgb(var(--signal-live));margin-right:5px;vertical-align:middle}
+.seg-ctrl{display:inline-flex;border:1px solid rgb(var(--border-default));border-radius:6px;overflow:hidden;gap:0}
+.seg-btn{background:transparent;border:none;color:rgb(var(--text-secondary));padding:5px 12px;cursor:pointer;font-size:.85rem;white-space:nowrap;display:inline-flex;align-items:center;gap:4px}
+.seg-btn.active{background:rgb(var(--action-solid));color:rgb(var(--action-fg))}
+.seg-btn:not(.active):hover{background:rgb(var(--surface-hover));color:rgb(var(--text-primary))}
+.c-on{background:rgb(var(--st-good-bg));border:1px solid rgb(var(--st-good-bd));color:rgb(var(--st-good-fg))}
+.c-sick{background:rgb(var(--st-warn-bg));border:1px solid rgb(var(--st-warn-bd));color:rgb(var(--st-warn-fg))}
+.c-off{background:rgb(var(--st-neutral-bg));border:1px solid rgb(var(--st-neutral-bd));color:rgb(var(--st-neutral-fg))}
+.c-emerg{background:rgb(var(--st-crit-bg));border:1px solid rgb(var(--st-crit-bd));color:rgb(var(--st-crit-fg))}
+.c-notchecked{background:rgb(var(--st-muted-bg));border:1px solid rgb(var(--st-muted-bd));color:rgb(var(--text-primary))}
+.c-pause{background:rgb(var(--st-neutral-bg));border:1px solid rgb(var(--st-neutral-bd));color:rgb(var(--st-neutral-fg))}
+.counter [data-i18n]{color:rgb(var(--text-secondary))}
+#emerg-banner{display:none;background:rgb(var(--st-crit-solid));color:rgb(var(--text-inverse));padding:10px 20px;font-weight:700;animation:blink 1s infinite;cursor:pointer}
 @keyframes blink{0%,100%{opacity:1}50%{opacity:.5}}
-#reconnect-banner{display:none;background:#FFD600;color:#000;padding:8px 20px;font-weight:700}
-.toolbar{padding:8px 20px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:#161B22;border-bottom:1px solid #30363D}
-.toolbar select,.toolbar input{background:#0D1117;border:1px solid #30363D;color:#e0e0e0;padding:5px 10px;border-radius:6px;font-size:.85rem}
-.toolbar button{background:#21262D;border:1px solid #30363D;color:#e0e0e0;padding:5px 12px;border-radius:6px;cursor:pointer;font-size:.85rem}
-.toolbar button:hover{background:#30363D}
-.btn-primary{background:#2196F3!important;border-color:#2196F3!important;color:#fff!important}
-.tabs{display:flex;padding:0 20px;background:#161B22;border-bottom:1px solid #30363D}
-.tab{padding:10px 18px;cursor:pointer;border-bottom:3px solid transparent;color:#8B949E;font-size:.85rem}
-.tab.active{color:#fff;border-bottom-color:#2196F3}
-.tab-content{display:none}.tab-content.active{display:block}
-table{width:100%;border-collapse:collapse}
-thead th{background:#161B22;padding:8px 14px;text-align:left;border-bottom:1px solid #30363D;font-size:.78rem;color:#8B949E;white-space:nowrap;position:sticky;top:0;z-index:1}
-tbody tr{border-bottom:1px solid #21262D;transition:background .15s}
-tbody tr:hover{background:#161B2266}
+#reconnect-banner{display:none;background:rgb(var(--st-warn-solid));color:rgb(var(--st-warn-fg));padding:8px 20px;font-weight:700}
+.toolbar{padding:8px 20px;display:flex;gap:8px;flex-wrap:wrap;align-items:center;background:rgb(var(--surface-raised));border-bottom:1px solid rgb(var(--border-default))}
+.toolbar select,.toolbar input{background:rgb(var(--surface-page));border:1px solid rgb(var(--border-default));color:rgb(var(--text-primary));padding:5px 10px;border-radius:6px;font-size:.85rem}
+.toolbar button{background:rgb(var(--surface-raised));border:1px solid rgb(var(--border-default));color:rgb(var(--text-primary));padding:5px 12px;border-radius:6px;cursor:pointer;font-size:.85rem}
+.toolbar button:hover{background:rgb(var(--surface-hover))}
+.btn-primary{background:rgb(var(--action-solid))!important;border-color:rgb(var(--action-solid))!important;color:rgb(var(--action-fg))!important}
+.credit-bar{height:28px;line-height:28px;background:rgb(var(--surface-raised));border-bottom:1px solid rgb(var(--border-subtle));color:rgb(var(--text-secondary));font-size:.74rem;text-align:center}
+.tabs{display:flex;padding:0 20px;background:rgb(var(--surface-raised));border-bottom:1px solid rgb(var(--border-default))}
+.tab{padding:10px 18px;cursor:pointer;border-bottom:3px solid transparent;color:rgb(var(--text-secondary));font-size:.85rem}
+.tab.active{color:rgb(var(--text-primary));border-bottom-color:rgb(var(--action-solid))}
+.tab-content{display:none}.tab-content.active{display:block;overflow-x:auto}
+table{width:100%;border-collapse:collapse}.table-wrap{overflow-x:auto;width:100%}
+thead th{background:rgb(var(--surface-sunken));padding:8px 14px;text-align:left;border-bottom:1px solid rgb(var(--border-default));font-size:.78rem;color:rgb(var(--text-secondary));white-space:nowrap;position:sticky;top:0;z-index:1;will-change:transform}
+tbody tr{border-bottom:1px solid rgb(var(--border-subtle))}
+tbody tr:hover{background:rgb(var(--surface-raised) / .40)}
 td{padding:7px 14px;font-size:.82rem}
 .pill{padding:2px 9px;border-radius:10px;font-size:.74rem;font-weight:700;white-space:nowrap}
-.ON_SHIFT,.ACTIVE{background:#00C85120;color:#00C851;border:1px solid #00C851}
-.SICK_LEAVE,.SICK{background:#FFD60020;color:#FFD600;border:1px solid #FFD600}
-.OFF,.DONE{background:#2196F320;color:#2196F3;border:1px solid #2196F3}
-.EMERGENCY{background:#FF174420;color:#FF1744;border:1px solid #FF1744;animation:blink 1.5s infinite}
-.AUTO_LOGOUT{background:#FF174420;color:#FF1744;border:1px solid #FF1744}
-.NOT_CHECKED_IN{background:#55555520;color:#aaa;border:1px solid #666}
-.PAUSE{background:#FF8C0020;color:#FF8C00;border:1px solid #FF8C00}
-tr.emergency-row{background:#FF174410}
-tr.not-checked-row{background:#1a1a1a}
-tr.pause-row{background:#FF8C0008}
-.warn-icon{color:#FFD600;font-size:.85rem}
+.ON_SHIFT,.ACTIVE{background:rgb(var(--st-good-bg));color:rgb(var(--st-good-fg));border:1px solid rgb(var(--st-good-bd))}
+.SICK_LEAVE,.SICK{background:rgb(var(--st-warn-bg));color:rgb(var(--st-warn-fg));border:1px solid rgb(var(--st-warn-bd))}
+.OFF,.DONE{background:rgb(var(--st-neutral-bg));color:rgb(var(--st-neutral-fg));border:1px solid rgb(var(--st-neutral-bd))}
+.EMERGENCY{background:rgb(var(--st-crit-bg));color:rgb(var(--st-crit-fg));border:1px solid rgb(var(--st-crit-bd));animation:blink 1.5s infinite}
+.AUTO_LOGOUT{background:rgb(var(--st-crit-bg));color:rgb(var(--st-crit-fg));border:1px solid rgb(var(--st-crit-bd))}
+.NOT_CHECKED_IN{background:rgb(var(--st-muted-bg));color:rgb(var(--st-muted-fg));border:1px solid rgb(var(--st-muted-bd))}
+.PAUSE{background:rgb(var(--st-neutral-bg));color:rgb(var(--st-neutral-fg));border:1px solid rgb(var(--st-neutral-bd))}
+tr.emergency-row{background:rgb(var(--st-crit-bg))}
+tr.not-checked-row{background:rgb(var(--surface-sunken))}
+tr.pause-row{background:rgb(var(--st-neutral-bg))}
+.warn-icon{color:rgb(var(--st-warn-solid));font-size:.85rem}
+.la-section{padding:18px 20px 6px;border-top:1px solid rgb(var(--border-default));margin-top:10px}
+.la-section-title{font-size:.8rem;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:rgb(var(--text-secondary));margin-bottom:10px}
+.la-kpi-row{display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px}
+.la-kpi{padding:10px 16px;border-radius:8px;font-weight:700;font-size:.85rem;min-width:110px;text-align:center;cursor:pointer;transition:opacity .2s;border-width:1px;border-style:solid}
+.la-kpi:hover{opacity:.8}
+.la-kpi.active{outline:2px solid rgb(var(--focus-ring));outline-offset:2px}
+.la-SELF{background:rgb(var(--st-good-bg));border-color:rgb(var(--st-good-bd));color:rgb(var(--st-good-fg))}
+.la-MANUAL{background:rgb(var(--st-info-bg));border-color:rgb(var(--st-info-bd));color:rgb(var(--st-info-fg))}
+.la-AUTO{background:rgb(var(--st-warn-bg));border-color:rgb(var(--st-warn-bd));color:rgb(var(--st-warn-fg))}
+.la-OPEN{background:rgb(var(--st-crit-bg));border-color:rgb(var(--st-crit-bd));color:rgb(var(--st-crit-fg))}
+.chip-SELF{background:rgb(var(--st-good-bg));color:rgb(var(--st-good-fg));border:1px solid rgb(var(--st-good-bd));display:inline-block;padding:1px 7px;border-radius:4px;font-size:.74rem;font-weight:600}
+.chip-MANUAL{background:rgb(var(--st-info-bg));color:rgb(var(--st-info-fg));border:1px solid rgb(var(--st-info-bd));display:inline-block;padding:1px 7px;border-radius:4px;font-size:.74rem;font-weight:600}
+.chip-AUTO{background:rgb(var(--st-warn-bg));color:rgb(var(--st-warn-fg));border:1px solid rgb(var(--st-warn-bd));display:inline-block;padding:1px 7px;border-radius:4px;font-size:.74rem;font-weight:600}
+.chip-OPEN{background:rgb(var(--st-crit-bg));color:rgb(var(--st-crit-fg));border:1px solid rgb(var(--st-crit-bd));display:inline-block;padding:1px 7px;border-radius:4px;font-size:.74rem;font-weight:600}
+.chip-INVALID{background:rgb(var(--st-crit-solid));color:rgb(var(--text-inverse));border:1px solid rgb(var(--st-crit-bd));display:inline-block;padding:1px 7px;border-radius:4px;font-size:.74rem;font-weight:600}
+tr.la-open-row{background:rgb(var(--st-crit-bg))}
+tr.la-invalid-row{background:rgb(var(--st-crit-bg));outline:1px solid rgb(var(--st-crit-bd))}
 .action-btn{padding:3px 10px;border-radius:5px;border:none;cursor:pointer;font-size:.75rem;font-weight:600;margin-left:4px}
-.btn-checkin{background:#00C851;color:#000}
-.btn-logout{background:#2196F3;color:#fff}
-.btn-ack{background:#FF1744;color:#fff;animation:blink 1s infinite}
-.mute-btn,.icon-btn{background:#21262D;border:1px solid #30363D;color:#e0e0e0;padding:5px 10px;border-radius:6px;cursor:pointer;font-size:.82rem}
-.lang-btn{font-weight:400;min-width:32px;text-align:center;transition:opacity .2s}
-.section-title{padding:10px 20px;font-weight:700;color:#8B949E;font-size:.8rem;text-transform:uppercase;letter-spacing:.5px;background:#0D1117;border-bottom:1px solid #21262D}
+.btn-checkin{background:rgb(var(--action-solid));color:rgb(var(--action-fg))}
+.btn-logout{background:rgb(var(--action-solid));color:rgb(var(--action-fg))}
+.btn-ack{background:rgb(var(--st-crit-solid));color:rgb(var(--text-inverse));animation:blink 1s infinite}
+.mute-btn,.icon-btn{background:rgb(var(--surface-raised));border:1px solid rgb(var(--border-default));color:rgb(var(--text-primary));padding:5px 10px;border-radius:6px;cursor:pointer;font-size:.82rem}
+.lang-btn{font-weight:400;min-width:32px;text-align:center}
+.section-title{padding:10px 20px;font-weight:700;color:rgb(var(--text-secondary));font-size:.8rem;text-transform:uppercase;letter-spacing:.5px;background:rgb(var(--surface-page));border-bottom:1px solid rgb(var(--border-subtle))}
 .import-box{padding:20px;max-width:600px}
-.import-box h3{color:#fff;margin-bottom:12px}
-.import-box input[type=file]{display:block;margin:10px 0;color:#e0e0e0}
-.result-box{margin-top:12px;padding:12px;background:#161B22;border-radius:6px;border:1px solid #30363D}
-.err-list{color:#FF1744;margin-top:8px;font-size:.8rem}
-.tl-badge{display:inline-block;padding:2px 8px;border-radius:10px;background:#2196F318;color:#2196F3;font-size:.74rem;border:1px solid #2196F340}
-.performed-by-input{background:#0D1117;border:1px solid #30363D;color:#e0e0e0;padding:4px 8px;border-radius:5px;font-size:.8rem;width:160px}
-/* ---- Light Mode ---- */
-body.light{background:#f6f8fa;color:#24292f}
-body.light header{background:#ffffff;border-bottom-color:#d0d7de}
-body.light header h1{color:#24292f}
-body.light #clock{color:#57606a}
-body.light .counters{background:#f6f8fa;border-bottom-color:#d0d7de}
-body.light .toolbar{background:#f0f0f0;border-bottom-color:#d0d7de}
-body.light .toolbar select,body.light .toolbar input{background:#ffffff;border-color:#d0d7de;color:#24292f}
-body.light .toolbar button{background:#e8eaed;border-color:#d0d7de;color:#24292f}
-body.light .tabs{background:#f0f0f0;border-bottom-color:#d0d7de}
-body.light .tab{color:#57606a}
-body.light .tab.active{color:#0969da;border-bottom-color:#0969da}
-body.light thead th{background:#f0f6fc;border-bottom-color:#d0d7de;color:#57606a}
-body.light tbody tr{border-bottom-color:#eaeef2}
-body.light tbody tr:hover{background:#f0f6fc}
-body.light tr.not-checked-row{background:#fafafa}
-body.light .mute-btn,body.light .icon-btn,body.light #themeBtn{background:#e8eaed;border-color:#d0d7de;color:#24292f}
-body.light .section-title{background:#f6f8fa;border-bottom-color:#d0d7de;color:#57606a}
-body.light .result-box{background:#ffffff;border-color:#d0d7de}
-body.light .performed-by-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
-body.light .tl-badge{background:#0969da18;color:#0969da;border-color:#0969da40}
-body.light .import-box h3{color:#24292f}
-body.light .import-box p{color:#57606a}
-.wic-form-panel{padding:16px 20px;background:#161B22;border-bottom:1px solid #30363D}
-.wic-form-panel label{font-size:.82rem;display:flex;flex-direction:column;gap:4px;color:#e0e0e0}
-.form-input{background:#0D1117;border:1px solid #30363D;color:#e0e0e0;padding:5px 10px;border-radius:6px;font-size:.85rem}
-body.light .wic-form-panel{background:#f0f0f0;border-bottom-color:#d0d7de}
-body.light .wic-form-panel label{color:#24292f}
-body.light .form-input{background:#ffffff;border-color:#d0d7de;color:#24292f}
+.import-box h3{color:rgb(var(--text-primary));margin-bottom:12px}
+.import-box input[type=file]{display:block;margin:10px 0;color:rgb(var(--text-primary))}
+.result-box{margin-top:12px;padding:12px;background:rgb(var(--surface-raised));border-radius:6px;border:1px solid rgb(var(--border-default))}
+.err-list{color:rgb(var(--st-crit-fg));margin-top:8px;font-size:.8rem}
+.tl-badge{display:inline-block;padding:2px 8px;border-radius:10px;background:rgb(var(--st-info-bg));color:rgb(var(--st-info-fg));font-size:.74rem;border:1px solid rgb(var(--st-info-bd))}
+.performed-by-input{background:rgb(var(--surface-page));border:1px solid rgb(var(--border-default));color:rgb(var(--text-primary));padding:4px 8px;border-radius:5px;font-size:.8rem;width:160px}
+.wic-form-panel{padding:16px 20px;background:rgb(var(--surface-raised));border-bottom:1px solid rgb(var(--border-default))}
+.wic-form-panel label{font-size:.82rem;display:flex;flex-direction:column;gap:4px;color:rgb(var(--text-primary))}
+.form-input{background:rgb(var(--surface-page));border:1px solid rgb(var(--border-default));color:rgb(var(--text-primary));padding:5px 10px;border-radius:6px;font-size:.85rem}
 .wa-chip{display:inline-block;padding:2px 8px;border-radius:4px;margin:2px 3px 2px 0;font-size:.74rem;cursor:default;white-space:nowrap}
-.wa-main{background:#00C85115;color:#00C851;border:1px solid #00C85140}
-.wa-backup{background:#2196F315;color:#2196F3;border:1px solid #2196F340}
-.wa-regional{background:#9C27B015;color:#CE93D8;border:1px solid #9C27B040}
-.wa-present{background:#00C851;color:#000;border:2px solid #00a040;font-weight:700;font-size:.78rem;padding:3px 9px}
+.wa-main{background:rgb(var(--st-good-bg));color:rgb(var(--st-good-fg));border:1px solid rgb(var(--st-good-bd))}
+.wa-backup{background:rgb(var(--st-info-bg));color:rgb(var(--st-info-fg));border:1px solid rgb(var(--st-info-bd))}
+.wa-regional{background:rgb(var(--st-learn-bg));color:rgb(var(--st-learn-fg));border:1px solid rgb(var(--st-learn-bd))}
+.wa-present{background:rgb(var(--st-good-solid));color:rgb(var(--text-inverse));border:2px solid rgb(var(--st-good-bd));font-weight:700;font-size:.78rem;padding:3px 9px}
 .wa-present small{color:rgba(0,0,0,.55);font-weight:400}
-.wa-assigned{background:transparent;color:#484f58;border:1px solid #2d333b}
-body.light .wa-present{background:#1a7f37;color:#fff;border-color:#116329}
+body.light .wa-present{background:rgb(var(--st-good-fg));color:rgb(var(--text-inverse));border-color:rgb(var(--st-good-bd))}
 body.light .wa-present small{color:rgba(255,255,255,.7)}
-body.light .wa-assigned{background:transparent;color:#9ca3af;border-color:#d0d7de}
-.wa-days{font-size:.78rem;color:#8B949E;white-space:nowrap}
-.btn-toggle.active{background:#2196F340!important;border-color:#2196F3!important;color:#58a6ff!important}
-body.light .btn-toggle.active{background:#d0e8ff!important;border-color:#0969da!important;color:#0969da!important}
-#waPopup{position:fixed;z-index:9999;background:#1C2128;border:1px solid #30363D;border-radius:8px;padding:12px 16px;min-width:220px;box-shadow:0 4px 20px #0008;font-size:.82rem;display:none}
-#waPopup .pop-name{font-weight:700;color:#fff;margin-bottom:6px;font-size:.9rem}
-#waPopup .pop-row{display:flex;justify-content:space-between;gap:16px;padding:3px 0;border-bottom:1px solid #21262D}
+.wa-assigned{background:transparent;color:rgb(var(--text-secondary));border:1px solid rgb(var(--border-default))}
+.wa-days{font-size:.78rem;color:rgb(var(--text-secondary));white-space:nowrap}
+.btn-toggle.active{background:rgb(var(--action-solid))!important;border-color:rgb(var(--action-solid))!important;color:rgb(var(--action-fg))!important}
+body.light .btn-toggle.active{background:rgb(var(--st-info-bg))!important;border-color:rgb(var(--st-info-bd))!important;color:rgb(var(--st-info-fg))!important}
+#waPopup{position:fixed;z-index:9999;background:rgb(var(--surface-overlay));border:1px solid rgb(var(--border-default));border-radius:8px;padding:12px 16px;min-width:220px;box-shadow:var(--shadow-lg);font-size:.82rem;display:none}
+#waPopup .pop-name{font-weight:700;color:rgb(var(--text-primary));margin-bottom:6px;font-size:.9rem}
+#waPopup .pop-row{display:flex;justify-content:space-between;gap:16px;padding:3px 0;border-bottom:1px solid rgb(var(--border-subtle))}
 #waPopup .pop-row:last-child{border:none}
-#waPopup .pop-label{color:#8B949E}
-#waPopup .pop-val{color:#e0e0e0;font-weight:600}
+#waPopup .pop-label{color:rgb(var(--text-secondary))}
+#waPopup .pop-val{color:rgb(var(--text-primary));font-weight:600}
 #waPopup .pop-status{display:inline-block;padding:1px 8px;border-radius:8px;font-size:.74rem;font-weight:700;margin-bottom:6px}
-body.light #waPopup{background:#ffffff;border-color:#d0d7de;box-shadow:0 4px 20px #0002}
-body.light #waPopup .pop-name{color:#24292f}
-body.light #waPopup .pop-label{color:#57606a}
-body.light #waPopup .pop-val{color:#24292f}
-body.light #waPopup .pop-row{border-color:#eaeef2}
-body.light .wa-main{background:#d4f5e2;color:#1a7f37;border-color:#1a7f3740}
-body.light .wa-backup{background:#d0e8ff;color:#0969da;border-color:#0969da40}
-body.light .wa-regional{background:#f3e8ff;color:#8250df;border-color:#8250df40}
-body.light .wa-days{color:#57606a}
 </style>
 </head>
 <body>
 <header>
-  <h1>&#128202; <span data-i18n="page_title">Shift Kiosk Dashboard – Infosys E.ON</span></h1>
+  <h1><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:6px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="page_title">Shift Kiosk Dashboard</span></h1>
   <div class="header-right">
-    <button class="mute-btn lang-btn" id="btnDE" onclick="setLang('de')" style="opacity:1;font-weight:700">DE</button>
-    <button class="mute-btn lang-btn" id="btnEN" onclick="setLang('en')" style="opacity:0.5">EN</button>
-    <button class="mute-btn" id="muteBtn" onclick="toggleMute()"></button>
-    <button class="mute-btn" id="themeBtn" onclick="toggleTheme()"></button>
-    <button class="icon-btn" id="refreshBtn" onclick="refreshData()"></button>
+    <div class="seg-ctrl">
+      <button class="seg-btn active" id="btnDE" onclick="setLang('de')">DE</button>
+      <button class="seg-btn" id="btnEN" onclick="setLang('en')">EN</button>
+    </div>
+    <div class="seg-ctrl" id="themeCtrl">
+      <button class="seg-btn" id="btnLight" onclick="setThemeMode('light')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg><span data-i18n="lbl_light">Hell</span></button>
+      <button class="seg-btn active" id="btnDark" onclick="setThemeMode('dark')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span data-i18n="lbl_dark">Dunkel</span></button>
+    </div>
+    <button class="mute-btn" id="muteBtn" onclick="toggleMute()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg><span id="muteBtnText"></span></button>
+    <button class="icon-btn" id="refreshBtn" onclick="refreshData()"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg><span data-i18n="btn_refresh_hdr"></span></button>
     <span id="clock"></span>
   </div>
 </header>
+<div class="credit-bar" data-i18n="credit_line"></div>
 <div id="emerg-banner" onclick="switchTab('live')"></div>
 <div id="waPopup"></div>
 <div id="reconnect-banner"></div>
@@ -1564,17 +1804,17 @@ body.light .wa-days{color:#57606a}
   <div class="counter c-off" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Abwesend</span><br><span id="cnt-off">0</span></div>
   <div class="counter c-emerg" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Notfall</span><br><span id="cnt-emerg">0</span></div>
   <div class="counter c-notchecked" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Nicht eingecheckt</span><br><span id="cnt-notchecked">0</span></div>
-  <div class="counter" style="background:#FF8C0015;border-color:#FF8C00" onclick="filterByStatus('PAUSE')"><span data-i18n="cnt_pause_lbl">Pause</span><br><span id="cnt-pause">0</span></div>
+  <div class="counter c-pause" onclick="filterByStatus('PAUSE')"><span data-i18n="cnt_pause_lbl">Pause</span><br><span id="cnt-pause">0</span></div>
 </div>
 <div class="tabs">
-  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')" data-i18n="tab_live">🟢 Anwesenheit</div>
-  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')" data-i18n="tab_summary">🔷 Schichtübersicht</div>
-  <div class="tab" id="tab-btn-import" onclick="switchTab('import')" data-i18n="tab_import">📤 Import / Admin</div>
-  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')" data-i18n="tab_audit">📋 Protokoll</div>
-  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')" data-i18n="tab_wic">🏪 WIC-Bericht</div>
-  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')" data-i18n="tab_wicagents">👥 WIC Agenten</div>
-  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')" data-i18n="tab_wicreport">📍 WIC Anwesenheit</div>
-  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')" data-i18n="tab_worked">📊 Arbeitsstunden</div>
+  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')"><span class="live-dot"></span><span data-i18n="tab_live">Anwesenheit</span></div>
+  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span data-i18n="tab_summary">Schichtübersicht</span></div>
+  <div class="tab" id="tab-btn-import" onclick="switchTab('import')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><span data-i18n="tab_import">Import / Admin</span></div>
+  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span data-i18n="tab_audit">Protokoll</span></div>
+  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="tab_wic">WIC-Bericht</span></div>
+  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span data-i18n="tab_wicagents">WIC Agenten</span></div>
+  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span data-i18n="tab_wicreport">WIC Anwesenheit</span></div>
+  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="tab_worked">Arbeitsstunden</span></div>
 </div>
 
 <!-- LIVE TAB -->
@@ -1597,12 +1837,12 @@ body.light .wa-days{color:#57606a}
     <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
       <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="Supervisor">
     </label>
-    <button onclick="exportAttendanceCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
-    <button onclick="exportWorkedReport()" data-i18n="btn_worked_report">📊 Arbeits-Bericht</button>
-    <button onclick="showLive()" class="btn-primary" data-i18n="btn_live">🟢 Live</button>
-    <span id="last-update" style="color:#8B949E;font-size:.78rem;margin-left:8px"></span>
+    <button onclick="exportAttendanceCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
+    <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Arbeits-Bericht</span></button>
+    <button onclick="showLive()" class="btn-primary"><span class="live-dot"></span><span data-i18n="btn_live">Live</span></button>
+    <span id="last-update" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
-  <table>
+  <div class="table-wrap"><table>
     <thead id="liveHead"><tr>
       <th data-i18n="th_full_name">Name</th>
       <th data-i18n="th_tl">Team Leader</th>
@@ -1614,7 +1854,7 @@ body.light .wa-days{color:#57606a}
       <th data-i18n="th_actions">Aktionen</th>
     </tr></thead>
     <tbody id="liveBody"></tbody>
-  </table>
+  </table></div>
 </div>
 
 <!-- SUMMARY TAB -->
@@ -1627,9 +1867,9 @@ body.light .wa-days{color:#57606a}
       <option value="" data-i18n="opt_all_teams">Alle Teams</option>
     </select></label>
     <button onclick="loadSummary()" data-i18n="btn_filter">Filtern</button>
-    <button onclick="exportSummaryCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
+    <button onclick="exportSummaryCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
-  <table><thead><tr>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="lbl_date">Datum</th>
     <th data-i18n="th_full_name">Name</th>
     <th data-i18n="th_tl">Team Leader</th>
@@ -1637,7 +1877,7 @@ body.light .wa-days{color:#57606a}
     <th data-i18n="th_logout">Abmeldung</th>
     <th data-i18n="th_hours">Stunden</th>
     <th data-i18n="th_remark">Anmerkung</th>
-  </tr></thead><tbody id="summaryBody"></tbody></table>
+  </tr></thead><tbody id="summaryBody"></tbody></table></div>
 </div>
 
 <!-- WORKED REPORT TAB -->
@@ -1645,21 +1885,54 @@ body.light .wa-days{color:#57606a}
   <div class="toolbar">
     <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="workedFrom"></label>
     <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="workedTo"></label>
-    <button onclick="setWorkedThisWeek();loadWorkedReport();" data-i18n="btn_this_week">Diese Woche</button>
+    <button onclick="setWorkedThisWeek();loadWorkedReport();loadLogoutAudit();" data-i18n="btn_this_week">Diese Woche</button>
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="workedTLFilter" onchange="loadWorkedReport()">
       <option value="" data-i18n="opt_all_teams">Alle Teams</option>
     </select></label>
-    <button onclick="loadWorkedReport()" data-i18n="btn_filter">Filtern</button>
-    <button onclick="exportWorkedCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
+    <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filtern</button>
+    <button onclick="exportWorkedCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
-  <table><thead><tr>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_full_name">Name</th>
     <th data-i18n="th_tl">Team Leader</th>
     <th data-i18n="th_days_worked">Arbeitstage</th>
     <th data-i18n="th_total_hours">Gesamtstunden</th>
     <th data-i18n="th_avg_hours">\xD8 Std/Tag</th>
     <th data-i18n="th_auto_logouts">Auto-Abmeldungen</th>
-  </tr></thead><tbody id="workedBody"></tbody></table>
+  </tr></thead><tbody id="workedBody"></tbody></table></div>
+
+  <!-- LOGOUT AUDIT SECTION -->
+  <div class="la-section">
+    <div class="la-section-title" data-i18n="la_title">Abmelde-Prüfung</div>
+    <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap">
+      <div class="seg-ctrl" id="laTypeCtrl">
+        <button class="seg-btn active" data-type="all" onclick="setLaType('all')" data-i18n="la_all">Alle</button>
+        <button class="seg-btn" data-type="SELF" onclick="setLaType('SELF')" data-i18n="la_self">Selbst</button>
+        <button class="seg-btn" data-type="MANUAL" onclick="setLaType('MANUAL')" data-i18n="la_manual">Manuell</button>
+        <button class="seg-btn" data-type="AUTO" onclick="setLaType('AUTO')" data-i18n="la_auto">Automatisch</button>
+        <button class="seg-btn" data-type="OPEN" onclick="setLaType('OPEN')" data-i18n="la_open">Offen</button>
+      </div>
+      <button onclick="exportLaCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>CSV</button>
+      <button onclick="exportLaXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>XLSX</button>
+    </div>
+    <div class="la-kpi-row" id="laKpiRow">
+      <div class="la-kpi la-SELF" id="laKpiSelf" onclick="setLaType('SELF')"><div id="laKpiSelfN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_self">Selbst</div></div>
+      <div class="la-kpi la-MANUAL" id="laKpiManual" onclick="setLaType('MANUAL')"><div id="laKpiManualN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_manual">Manuell</div></div>
+      <div class="la-kpi la-AUTO" id="laKpiAuto" onclick="setLaType('AUTO')"><div id="laKpiAutoN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_auto">Automatisch</div></div>
+      <div class="la-kpi la-OPEN" id="laKpiOpen" onclick="setLaType('OPEN')"><div id="laKpiOpenN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_open">Offen</div></div>
+    </div>
+    <div class="table-wrap"><table><thead><tr>
+      <th data-i18n="th_date">Datum</th>
+      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_tl">Team Leader</th>
+      <th>WIC</th>
+      <th data-i18n="la_checkin">Anmeldung</th>
+      <th data-i18n="la_checkout">Abmeldung</th>
+      <th data-i18n="la_hours">Stunden</th>
+      <th data-i18n="la_logout_type">Abmeldeart</th>
+      <th data-i18n="la_closed_by">Geschlossen von</th>
+    </tr></thead><tbody id="laBody"></tbody></table></div>
+  </div>
 </div>
 
 <!-- IMPORT TAB -->
@@ -1670,12 +1943,12 @@ body.light .wa-days{color:#57606a}
       <option value="" data-i18n="opt_all_simple">Alle</option>
     </select></label>
     <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Inaktive anzeigen</span></label>
-    <button onclick="exportAgentsCSV()" data-i18n="btn_export_csv">📥 Export CSV</button>
+    <button onclick="exportAgentsCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
-  <table><thead><tr>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Mitarb.-Nr.</th>
     <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th><th data-i18n="th_active_hdr">Aktiv</th>
-  </tr></thead><tbody id="agentListBody"></tbody></table>
+  </tr></thead><tbody id="agentListBody"></tbody></table></div>
   <div class="section-title" data-i18n="sec_wic_centers">WIC-Zentren</div>
   <div class="toolbar">
     <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ WIC-Zentrum hinzufügen</button>
@@ -1696,15 +1969,15 @@ body.light .wa-days{color:#57606a}
       <label><span data-i18n="lbl_sat">Sa</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
       <label><span data-i18n="lbl_sun">So</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
       <div style="display:flex;gap:6px;align-items:flex-end">
-        <button onclick="saveWicCenter()" class="btn-primary toolbar button" data-i18n="btn_save">💾 Speichern</button>
+        <button onclick="saveWicCenter()" class="btn-primary toolbar button"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg><span data-i18n="btn_save">Speichern</span></button>
         <button onclick="cancelWicForm()" class="toolbar button" data-i18n="btn_cancel">Abbrechen</button>
       </div>
     </div>
   </div>
-  <table><thead><tr>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_wic_city">Stadt</th><th data-i18n="th_wic_location">Standort</th><th data-i18n="th_wic_address">Adresse</th>
     <th data-i18n="th_mon_fri">Mo–Fr</th><th data-i18n="th_wic_actions">Aktionen</th>
-  </tr></thead><tbody id="wicCentersBody"></tbody></table>
+  </tr></thead><tbody id="wicCentersBody"></tbody></table></div>
 </div>
 
 <!-- AUDIT TAB -->
@@ -1712,9 +1985,9 @@ body.light .wa-days{color:#57606a}
   <div class="toolbar">
     <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Aktualisieren</button>
   </div>
-  <table><thead><tr>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_time">Zeit</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Aktion</th><th data-i18n="th_performed_by">Durchgeführt von</th><th data-i18n="th_note">Notiz</th>
-  </tr></thead><tbody id="auditBody"></tbody></table>
+  </tr></thead><tbody id="auditBody"></tbody></table></div>
 </div>
 
 <!-- WIC AGENTEN TAB -->
@@ -1722,18 +1995,18 @@ body.light .wa-days{color:#57606a}
   <div class="toolbar">
     <label><span data-i18n="lbl_search">Suche</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
     <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Aktualisieren</button>
-    <span id="wicAgentsInfo" style="color:#8B949E;font-size:.78rem;margin-left:8px"></span>
+    <span id="wicAgentsInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
-  <table>
+  <div class="table-wrap"><table>
     <thead><tr>
       <th data-i18n="th_wic_city">Stadt</th>
       <th data-i18n="th_opening_days">Öffnungstage</th>
-      <th style="color:#00C851">MAIN</th>
-      <th style="color:#2196F3">BACKUP</th>
-      <th style="color:#CE93D8">REGIONAL</th>
+      <th style="color:rgb(var(--st-good-fg))">MAIN</th>
+      <th style="color:rgb(var(--st-info-fg))">BACKUP</th>
+      <th style="color:rgb(var(--st-learn-fg))">REGIONAL</th>
     </tr></thead>
     <tbody id="wicAgentsBody"></tbody>
-  </table>
+  </table></div>
 </div>
 
 <!-- WIC ATTENDANCE REPORT TAB -->
@@ -1749,16 +2022,16 @@ body.light .wa-days{color:#57606a}
       </select>
     </label>
     <button onclick="loadWicReport()" data-i18n="btn_filter">Filtern</button>
-    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')" data-i18n="btn_by_agent">👤 Nach Agent</button>
-    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')" data-i18n="btn_by_center">🏪 Nach Zentrum</button>
-    <button onclick="exportWicRptCSV()" data-i18n="btn_export_csv">📥 CSV</button>
-    <button onclick="exportWicRptXLSX()" data-i18n="btn_export_xlsx">📊 XLSX</button>
+    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="btn_by_agent">Nach Agent</span></button>
+    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="btn_by_center">Nach Zentrum</span></button>
+    <button onclick="exportWicRptCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">CSV</span></button>
+    <button onclick="exportWicRptXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_export_xlsx">XLSX</span></button>
   </div>
-  <div id="wicRptInfo" style="color:#8B949E;font-size:.78rem;padding:4px 0 8px 0"></div>
-  <table>
+  <div id="wicRptInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;padding:4px 0 8px 0"></div>
+  <div class="table-wrap"><table>
     <thead><tr id="wicRptHead"></tr></thead>
     <tbody id="wicRptBody"></tbody>
-  </table>
+  </table></div>
 </div>
 
 <!-- WIC COVERAGE TAB -->
@@ -1770,43 +2043,44 @@ body.light .wa-days{color:#57606a}
         <option value="" data-i18n="opt_select_wic">-- Auswählen --</option>
       </select>
     </label>
-    <button onclick="loadWicCoverage()" class="btn-primary" data-i18n="btn_load">🔍 Laden</button>
-    <button onclick="exportWicXlsx()" data-i18n="btn_export_excel">📥 Excel exportieren</button>
+    <button onclick="loadWicCoverage()" class="btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span data-i18n="btn_load">Laden</span></button>
+    <button onclick="exportWicXlsx()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_excel">Excel exportieren</span></button>
   </div>
-  <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:#8B949E"></div>
-  <table><thead><tr>
+  <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:rgb(var(--text-secondary))"></div>
+  <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th>
     <th data-i18n="th_checkin">Einchecken</th><th data-i18n="th_checkout">Abmelden</th>
     <th data-i18n="th_wic_open">WIC Öffnung</th><th data-i18n="th_wic_close">WIC Schließung</th>
     <th data-i18n="th_covered">Abgedeckt</th>
-  </tr></thead><tbody id="wicCoverageBody"></tbody></table>
+  </tr></thead><tbody id="wicCoverageBody"></tbody></table></div>
 </div>
 
 <script>
 const I18N={
 de:{
   page_title:'Shift Kiosk Dashboard – Infosys E.ON',
-  btn_mute:'Ton aus',btn_unmute:'Ton an',
-  btn_go_light:'☀️ Hell',btn_go_dark:'🌙 Dunkel',
-  btn_refresh_hdr:'↻ Aktualisieren',
-  banner_emergency:'🚨 NOTFALL — zum Anzeigen klicken',
-  banner_reconnect:'⚠ Verbindung getrennt — wird wiederhergestellt…',
+  btn_mute:'Stumm',btn_unmute:'Ton an',
+  btn_refresh_hdr:'Aktualisieren',
+  lbl_light:'Hell',lbl_dark:'Dunkel',
+  banner_emergency:'NOTFALL — zum Anzeigen klicken',
+  banner_reconnect:'Verbindung getrennt — wird wiederhergestellt…',
+  credit_line:'Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterst\xFCtzung von Ion Ciuceanu.',
   cnt_on_lbl:'Im Dienst',cnt_sick_lbl:'Krank',cnt_off_lbl:'Abwesend',
   cnt_emerg_lbl:'Notfall',cnt_notchecked_lbl:'Nicht eingecheckt',cnt_pause_lbl:'Pause',
-  tab_live:'🟢 Anwesenheit',tab_summary:'🔷 Schicht\xFCbersicht',
-  tab_import:'📤 Import / Admin',tab_audit:'📋 Protokoll',
-  tab_wic:'🏪 WIC-Bericht',tab_wicagents:'👥 WIC Agenten',
+  tab_live:'Anwesenheit',tab_summary:'Schicht\xFCbersicht',
+  tab_import:'Import / Admin',tab_audit:'Audit-Protokoll',
+  tab_wic:'WIC-Abdeckung',tab_wicagents:'WIC-Agenten',
   lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
   lbl_status:'Status',opt_all:'Alle',
   opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
   opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',opt_pause:'Pause',
   lbl_agent:'Agent',ph_search_name:'Name suchen',
   lbl_performed_by:'Durchgef\xFChrt von',ph_your_name:'Ihr Name',
-  btn_export_csv:'📥 Export CSV',
-  btn_worked_report:'📊 Arbeits-Bericht',btn_live:'🟢 Live',
+  btn_export_csv:'Export CSV',
+  btn_worked_report:'Arbeitsstunden-Bericht',btn_live:'Live',
   th_full_name:'Name',th_tl:'Team Leader',th_status:'Status',
-  th_checkin:'Einchecken',th_on_shift:'Im Dienst',
-  th_checkout:'Abmelden',th_note:'Notiz',th_actions:'Aktionen',
+  th_checkin:'Check-in',th_on_shift:'Im Dienst',
+  th_checkout:'Check-out',th_note:'Notiz',th_actions:'Aktionen',
   lbl_date:'Datum',btn_filter:'Filtern',
   th_agent:'Agent',th_hostname:'Hostname',th_start:'Beginn',
   th_end:'Ende',th_duration:'Dauer',th_auto_logout_hdr:'Auto-Abmeldung',
@@ -1820,7 +2094,7 @@ de:{
   lbl_mon:'Mo',lbl_tue:'Di',lbl_wed:'Mi',lbl_thu:'Do',
   lbl_fri:'Fr',lbl_sat:'Sa',lbl_sun:'So',
   val_closed:'Geschlossen',
-  btn_save:'💾 Speichern',btn_cancel:'Abbrechen',
+  btn_save:'Speichern',btn_cancel:'Abbrechen',
   th_wic_city:'Stadt',th_wic_location:'Standort',th_wic_address:'Adresse',
   th_mon_fri:'Mo–Fr',th_wic_actions:'Aktionen',
   btn_audit_refresh:'↻ Aktualisieren',
@@ -1830,7 +2104,7 @@ de:{
   th_opening_days:'\xD6ffnungstage',
   lbl_wic_date:'Datum',lbl_wic_center:'WIC-Zentrum',
   opt_select_wic:'-- Ausw\xE4hlen --',
-  btn_load:'🔍 Laden',btn_export_excel:'📥 Excel exportieren',
+  btn_load:'Laden',btn_export_excel:'Excel exportieren',
   th_wic_open:'WIC \xD6ffnung',th_wic_close:'WIC Schlie\xDFung',th_covered:'Abgedeckt',
   s_not_checked:'Nicht eingecheckt',s_active:'Aktiv',s_done:'Abwesend',
   s_sick:'Krankmeldung',s_emergency:'Notfall',s_auto_logout:'Auto-Abmeldung',s_pause:'Pause',
@@ -1859,45 +2133,51 @@ de:{
   lbl_date_from:'Von',lbl_date_to:'Bis',btn_this_week:'Diese Woche',
   th_login:'Anmeldung',th_logout:'Abmeldung',th_hours:'Stunden',
   th_remark:'Anmerkung',remark_ongoing:'laufend',
-  tab_worked:'📊 Arbeitsstunden',
+  tab_worked:'Stundenbericht',
   th_days_worked:'Arbeitstage',th_total_hours:'Gesamtstunden',
   th_avg_hours:'\xD8 Std/Tag',th_auto_logouts:'Auto-Abmeldungen',
+  la_title:'Abmelde-Pr\xFCfung',la_all:'Alle',la_self:'Selbst',la_manual:'Manuell',
+  la_auto:'Automatisch',la_open:'Offen',la_checkin:'Anmeldung',la_checkout:'Abmeldung',
+  la_hours:'Stunden',la_logout_type:'Abmeldeart',la_closed_by:'Geschlossen von',
+  la_system:'System',la_never:'Nie abgemeldet',la_over_threshold:'\xDCber Grenzwert',
+  th_date:'Datum',
   loc_modal_title:'Standort ausw\xE4hlen',
   loc_modal_question:'Von wo arbeitet der Agent heute?',
   loc_preselect_confirm:'Einchecken best\xE4tigen',
-  loc_home_office:'Home Office',loc_cancel:'Abbrechen',
+  loc_home_office:'Virtueller WIC-Support',loc_cancel:'Abbrechen',
   loc_select_center:'WIC-Zentrum ausw\xE4hlen',
-  wa_at_center:'Hier',wa_elsewhere:'Anderes WIC',wa_home_office_loc:'Home Office',
+  wa_at_center:'Hier',wa_elsewhere:'Anderes WIC',wa_home_office_loc:'Virtueller WIC-Support',
   wa_not_checked_loc:'Nicht eingecheckt',wa_pause_lbl:'Pause',
   popup_lbl_pause:'Pause',popup_lbl_location:'Standort',
-  tab_wicreport:'📍 WIC Anwesenheit',
-  btn_today:'Heute',btn_by_agent:'👤 Nach Agent',btn_by_center:'🏪 Nach Zentrum',
-  btn_export_xlsx:'📊 XLSX',opt_all_wic:'Alle WIC-Zentren',
+  tab_wicreport:'WIC-Anwesenheit',
+  btn_today:'Heute',btn_by_agent:'Nach Agent',btn_by_center:'Nach Zentrum',
+  btn_export_xlsx:'XLSX',opt_all_wic:'Alle WIC-Zentren',
   th_wic_center_col:'WIC-Zentrum',th_arrival:'Ankunft',th_departure:'Abgang',
   th_worked_hours:'Arbeitsstunden',th_pause:'Pause',
-  wicr_ongoing:'laufend',wicr_rows:'Eintr\xE4ge',
+  wicr_ongoing:'laufend',wicr_rows:'{{n}} Eintr\xE4ge',
   wicr_no_data:'Keine WIC-Eintr\xE4ge f\xFCr diesen Zeitraum',
 },
 en:{
   page_title:'Shift Kiosk Dashboard – Infosys E.ON',
   btn_mute:'Mute',btn_unmute:'Unmute',
-  btn_go_light:'☀️ Light',btn_go_dark:'🌙 Dark',
-  btn_refresh_hdr:'↻ Refresh',
-  banner_emergency:'🚨 EMERGENCY — click to view',
-  banner_reconnect:'⚠ Connection lost — reconnecting…',
+  btn_refresh_hdr:'Refresh',
+  lbl_light:'Light',lbl_dark:'Dark',
+  banner_emergency:'EMERGENCY — click to view',
+  banner_reconnect:'Connection lost — reconnecting…',
+  credit_line:'Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu.',
   cnt_on_lbl:'On Shift',cnt_sick_lbl:'Sick',cnt_off_lbl:'Off',
   cnt_emerg_lbl:'Emergency',cnt_notchecked_lbl:'Not checked in',cnt_pause_lbl:'Pause',
-  tab_live:'🟢 Live',tab_summary:'🔷 Shift Summary',
-  tab_import:'📤 Import / Admin',tab_audit:'📋 Audit Log',
-  tab_wic:'🏪 WIC Coverage',tab_wicagents:'👥 WIC Agents',
+  tab_live:'Live',tab_summary:'Shift Summary',
+  tab_import:'Import / Admin',tab_audit:'Audit Log',
+  tab_wic:'WIC Coverage',tab_wicagents:'WIC Agents',
   lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
   lbl_status:'Status',opt_all:'All',
   opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
   opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',opt_pause:'Pause',
   lbl_agent:'Agent',ph_search_name:'Search name',
   lbl_performed_by:'Performed by',ph_your_name:'Your name',
-  btn_export_csv:'📥 Export CSV',
-  btn_worked_report:'📊 Worked Report',btn_live:'🟢 Live',
+  btn_export_csv:'Export CSV',
+  btn_worked_report:'Hours Report',btn_live:'Live',
   th_full_name:'Full Name',th_tl:'Team Leader',th_status:'Status',
   th_checkin:'Check-in',th_on_shift:'On Shift',
   th_checkout:'Check-out',th_note:'Note',th_actions:'Actions',
@@ -1914,7 +2194,7 @@ en:{
   lbl_mon:'Mon',lbl_tue:'Tue',lbl_wed:'Wed',lbl_thu:'Thu',
   lbl_fri:'Fri',lbl_sat:'Sat',lbl_sun:'Sun',
   val_closed:'Closed',
-  btn_save:'💾 Save',btn_cancel:'Cancel',
+  btn_save:'Save',btn_cancel:'Cancel',
   th_wic_city:'City',th_wic_location:'Location',th_wic_address:'Address',
   th_mon_fri:'Mon–Fri',th_wic_actions:'Actions',
   btn_audit_refresh:'↻ Refresh',
@@ -1924,7 +2204,7 @@ en:{
   th_opening_days:'Opening Days',
   lbl_wic_date:'Date',lbl_wic_center:'WIC Center',
   opt_select_wic:'-- Select --',
-  btn_load:'🔍 Load',btn_export_excel:'📥 Export Excel',
+  btn_load:'Load',btn_export_excel:'Export Excel',
   th_wic_open:'WIC Open',th_wic_close:'WIC Close',th_covered:'Covered',
   s_not_checked:'Not Checked In',s_active:'Active',s_done:'Off',
   s_sick:'Sick Leave',s_emergency:'Emergency',s_auto_logout:'Auto Logout',s_pause:'Pause',
@@ -1953,23 +2233,28 @@ en:{
   lbl_date_from:'From',lbl_date_to:'To',btn_this_week:'This Week',
   th_login:'Login',th_logout:'Logout',th_hours:'Hours',
   th_remark:'Remark',remark_ongoing:'ongoing',
-  tab_worked:'📊 Hours Report',
+  tab_worked:'Hours Report',
   th_days_worked:'Days Worked',th_total_hours:'Total Hours',
   th_avg_hours:'Avg h/Day',th_auto_logouts:'Auto-Logouts',
+  la_title:'Logout Audit',la_all:'All',la_self:'Self',la_manual:'Manual',
+  la_auto:'Automatic',la_open:'Open',la_checkin:'Check-in',la_checkout:'Check-out',
+  la_hours:'Hours',la_logout_type:'Logout Type',la_closed_by:'Closed By',
+  la_system:'System',la_never:'Never logged out',la_over_threshold:'Over Threshold',
+  th_date:'Date',
   loc_modal_title:'Select Location',
   loc_modal_question:'Where is the agent working today?',
   loc_preselect_confirm:'Confirm Check-in',
-  loc_home_office:'Home Office',loc_cancel:'Cancel',
+  loc_home_office:'Virtual WIC Support',loc_cancel:'Cancel',  // stored value: HOME_OFFICE
   loc_select_center:'Select WIC Center',
-  wa_at_center:'Here',wa_elsewhere:'Other WIC',wa_home_office_loc:'Home Office',
+  wa_at_center:'Here',wa_elsewhere:'Other WIC',wa_home_office_loc:'Virtual WIC Support',
   wa_not_checked_loc:'Not checked in',wa_pause_lbl:'Pause',
   popup_lbl_pause:'Pause',popup_lbl_location:'Location',
-  tab_wicreport:'📍 WIC Attendance',
-  btn_today:'Today',btn_by_agent:'👤 By Agent',btn_by_center:'🏪 By Center',
-  btn_export_xlsx:'📊 XLSX',opt_all_wic:'All WIC Centers',
+  tab_wicreport:'WIC Attendance',
+  btn_today:'Today',btn_by_agent:'By Agent',btn_by_center:'By Center',
+  btn_export_xlsx:'XLSX',opt_all_wic:'All WIC Centers',
   th_wic_center_col:'WIC Center',th_arrival:'Arrival',th_departure:'Departure',
   th_worked_hours:'Hours Worked',th_pause:'Pause',
-  wicr_ongoing:'ongoing',wicr_rows:'entries',
+  wicr_ongoing:'ongoing',wicr_rows:'{{n}} entries',
   wicr_no_data:'No WIC entries for this period',
 }};
 let LANG=localStorage.getItem('dash_lang')||'de';
@@ -1979,8 +2264,8 @@ function rawStatusKey(code){return{ON_SHIFT:'raw_on_shift',OFF:'raw_off',AUTO_LO
 function attStatusKey(code){return{NOT_CHECKED_IN:'s_not_checked',ACTIVE:'s_active',DONE:'s_done',SICK:'s_sick',EMERGENCY:'s_emergency',AUTO_LOGOUT:'s_auto_logout',PAUSE:'s_pause'}[code]||'s_not_checked';}
 function setLang(lang){
   LANG=lang;localStorage.setItem('dash_lang',lang);
-  document.getElementById('btnDE').style.opacity=lang==='de'?'1':'0.5';
-  document.getElementById('btnEN').style.opacity=lang==='en'?'1':'0.5';
+  document.getElementById('btnDE').classList.toggle('active',lang==='de');
+  document.getElementById('btnEN').classList.toggle('active',lang==='en');
   applyI18n();
 }
 
@@ -1997,9 +2282,11 @@ function showError(msg){
   el._t=setTimeout(()=>el.style.display='none',8000);
 }
 
-function toggleMute(){muted=!muted;document.getElementById('muteBtn').textContent=muted?t('btn_unmute'):t('btn_mute');}
+function toggleMute(){muted=!muted;document.getElementById('muteBtnText').textContent=muted?t('btn_unmute'):t('btn_mute');}
 function playAlert(){if(muted)return;try{if(!audioCtx)audioCtx=new(window.AudioContext||window.webkitAudioContext)();const o=audioCtx.createOscillator(),g=audioCtx.createGain();o.connect(g);g.connect(audioCtx.destination);o.frequency.value=880;g.gain.setValueAtTime(.4,audioCtx.currentTime);g.gain.exponentialRampToValueAtTime(.001,audioCtx.currentTime+1.2);o.start();o.stop(audioCtx.currentTime+1.2);}catch(e){}}
-function updateClock(){document.getElementById('clock').textContent=new Date().toLocaleString(locale());}
+function fmtDate(ds){if(!ds)return'--';const d=new Date(ds+'T00:00:00');return String(d.getDate()).padStart(2,'0')+'.'+String(d.getMonth()+1).padStart(2,'0')+'.'+d.getFullYear();}
+function fmtDateTime(ds){if(!ds)return'--';const d=new Date(String(ds).replace(' ','T'));return String(d.getDate()).padStart(2,'0')+'.'+String(d.getMonth()+1).padStart(2,'0')+'.'+d.getFullYear()+' '+String(d.getHours()).padStart(2,'0')+':'+String(d.getMinutes()).padStart(2,'0');}
+function updateClock(){const n=new Date();document.getElementById('clock').textContent=String(n.getDate()).padStart(2,'0')+'.'+String(n.getMonth()+1).padStart(2,'0')+'.'+n.getFullYear()+' '+String(n.getHours()).padStart(2,'0')+':'+String(n.getMinutes()).padStart(2,'0');}
 setInterval(updateClock,1000);updateClock();
 
 function switchTab(name){
@@ -2008,7 +2295,7 @@ function switchTab(name){
     document.getElementById('tab-'+t).classList.toggle('active',t===name);
   });
   if(name==='summary')loadSummary();
-  if(name==='worked')loadWorkedReport();
+  if(name==='worked'){loadWorkedReport();loadLogoutAudit();}
   if(name==='import'){loadAgentList();loadTeamDropdowns();loadWicCenters();}
   if(name==='audit')loadAuditLog();
   if(name==='wic')loadWicCenters();
@@ -2033,10 +2320,12 @@ function filterByStatus(s){
 function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);}
 function applyStatusFilter(v){currentStatusFilter=v;renderLive(allAgents);}
 function applyAgentFilter(v){currentAgentFilter=v;renderLive(allAgents);}
-function toggleTheme(){
-  const isLight=document.body.classList.toggle('light');
-  document.getElementById('themeBtn').textContent=isLight?t('btn_go_dark'):t('btn_go_light');
-  localStorage.setItem('kiosk_theme',isLight?'light':'dark');
+function setThemeMode(mode){
+  const isLight=mode==='light';
+  document.body.classList.toggle('light',isLight);
+  document.getElementById('btnLight').classList.toggle('active',isLight);
+  document.getElementById('btnDark').classList.toggle('active',!isLight);
+  localStorage.setItem('kiosk_theme',mode);
 }
 
 function renderLive(agents){
@@ -2059,7 +2348,7 @@ function renderLive(agents){
 
     const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
     const checkout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):
-      (a.attendance_status==='ACTIVE'?'<em style="color:#8B949E">'+t('s_active')+'</em>':'--');
+      (a.attendance_status==='ACTIVE'?'<em style="color:rgb(var(--text-secondary))">'+t('s_active')+'</em>':'--');
 
     let onShift='--';
     if(a.attendance_status==='ACTIVE'&&a.checkin_time){
@@ -2081,9 +2370,9 @@ function renderLive(agents){
     }
 
     const locBadge=a.work_location==='WIC'
-      ?'<span class="pill" style="background:#00C85115;color:#00C851;border:1px solid #00C851;margin-left:5px">WIC</span>'
+      ?'<span class="pill" style="background:rgb(var(--st-good-bg));color:rgb(var(--st-good-fg));border:1px solid rgb(var(--st-good-bd));margin-left:5px">WIC</span>'
       :a.work_location==='HOME_OFFICE'
-        ?'<span class="pill" style="background:#2196F315;color:#2196F3;border:1px solid #2196F3;margin-left:5px">Home Office</span>'
+        ?'<span class="pill" style="background:rgb(var(--st-info-bg));color:rgb(var(--st-info-fg));border:1px solid rgb(var(--st-info-bd));margin-left:5px">'+t('loc_home_office')+'</span>'
         :'';
     tr.innerHTML=
       '<td><b>'+a.full_name+'</b></td>'+
@@ -2092,7 +2381,7 @@ function renderLive(agents){
       '<td>'+checkin+'</td>'+
       '<td>'+onShift+'</td>'+
       '<td>'+checkout+'</td>'+
-      '<td style="color:#8B949E;max-width:180px;overflow:hidden;text-overflow:ellipsis">'+((a.attendance_status==='EMERGENCY'||a.attendance_status==='SICK')?a.status_note||'':'')+'</td>'+
+      '<td style="color:rgb(var(--text-secondary));max-width:180px;overflow:hidden;text-overflow:ellipsis">'+((a.attendance_status==='EMERGENCY'||a.attendance_status==='SICK')?a.status_note||'':'')+'</td>'+
       '<td>'+actions+'</td>';
     body.appendChild(tr);
   });
@@ -2126,16 +2415,15 @@ async function showLocationModal(agentId){
   const centers=opts.wic_centers||[];
   if(centers.length===0)return{work_location:'HOME_OFFICE',wic_center_id:null};
   return new Promise((resolve)=>{
-    const isDark=!document.body.classList.contains('light');
-    const bg=isDark?'#1C2128':'#ffffff';
-    const fg=isDark?'#e0e0e0':'#24292f';
-    const muted=isDark?'#8B949E':'#57606a';
-    const border=isDark?'#30363D':'#d0d7de';
-    const inputBg=isDark?'#0D1117':'#f6f8fa';
+    const bg='rgb(var(--surface-overlay))';
+    const fg='rgb(var(--text-primary))';
+    const muted='rgb(var(--text-secondary))';
+    const border='rgb(var(--border-default))';
+    const inputBg='rgb(var(--surface-page))';
     const overlay=document.createElement('div');
-    overlay.style.cssText='position:fixed;inset:0;background:#00000099;z-index:10001;display:flex;align-items:center;justify-content:center';
+    overlay.style.cssText='position:fixed;inset:0;background:rgb(var(--surface-scrim) / .60);z-index:10001;display:flex;align-items:center;justify-content:center';
     const dlg=document.createElement('div');
-    dlg.style.cssText=`background:${bg};border:1px solid ${border};border-radius:10px;padding:24px 28px;min-width:360px;max-width:520px;font-family:Segoe UI,sans-serif;box-shadow:0 8px 32px #0006`;
+    dlg.style.cssText=`background:${bg};border:1px solid ${border};border-radius:10px;padding:24px 28px;min-width:360px;max-width:520px;font-family:'Segoe UI Variable Text','Segoe UI',system-ui;box-shadow:var(--shadow-xl)`;
     function dismiss(result){overlay.remove();resolve(result);}
     overlay.addEventListener('click',e=>{if(e.target===overlay)dismiss(null);});
     let html=`<div style="font-size:1rem;font-weight:700;color:${fg};margin-bottom:10px">${t('loc_modal_title')}</div>`;
@@ -2146,9 +2434,9 @@ async function showLocationModal(agentId){
       html+=`<div style="background:${inputBg};border:1px solid ${border};border-radius:6px;padding:12px 14px;margin-bottom:16px">`;
       html+=`<span style="font-weight:700;color:${fg}">${c.name}</span> <span class="wa-chip ${roleCls}" style="margin-left:6px;font-size:.74rem">${c.role}</span></div>`;
       html+=`<div style="display:flex;gap:8px">`;
-      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:#00C851;color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
-      html+=`<button id="lmHO" style="flex:1;padding:9px;background:#2196F3;color:#fff;border:none;border-radius:6px;font-weight:600;cursor:pointer;font-size:.88rem">${t('loc_home_office')}</button>`;
-      html+=`<button id="lmCancel" style="padding:9px 14px;background:${isDark?'#21262D':'#e8eaed'};color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
+      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:rgb(var(--action-solid));color:rgb(var(--action-fg));border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
+      html+=`<button id="lmHO" style="flex:1;padding:9px;background:rgb(var(--action-solid));color:rgb(var(--action-fg));border:none;border-radius:6px;font-weight:600;cursor:pointer;font-size:.88rem">${t('loc_home_office')}</button>`;
+      html+=`<button id="lmCancel" style="padding:9px 14px;background:rgb(var(--surface-raised));color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
       html+=`</div>`;
       dlg.innerHTML=html;overlay.appendChild(dlg);document.body.appendChild(overlay);
       dlg.querySelector('#lmConfirm').onclick=()=>dismiss({work_location:'WIC',wic_center_id:c.id});
@@ -2159,8 +2447,8 @@ async function showLocationModal(agentId){
       centers.forEach(c=>{html+=`<option value="wic:${c.id}">${c.name} (${c.role})</option>`;});
       html+=`<option value="ho">${t('loc_home_office')}</option></select>`;
       html+=`<div style="display:flex;gap:8px">`;
-      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:#00C851;color:#000;border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
-      html+=`<button id="lmCancel" style="padding:9px 14px;background:${isDark?'#21262D':'#e8eaed'};color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
+      html+=`<button id="lmConfirm" style="flex:1;padding:9px;background:rgb(var(--action-solid));color:rgb(var(--action-fg));border:none;border-radius:6px;font-weight:700;cursor:pointer;font-size:.88rem">${t('loc_preselect_confirm')}</button>`;
+      html+=`<button id="lmCancel" style="padding:9px 14px;background:rgb(var(--surface-raised));color:${fg};border:1px solid ${border};border-radius:6px;cursor:pointer;font-size:.88rem">${t('loc_cancel')}</button>`;
       html+=`</div>`;
       dlg.innerHTML=html;overlay.appendChild(dlg);document.body.appendChild(overlay);
       dlg.querySelector('#lmConfirm').onclick=()=>{
@@ -2202,13 +2490,13 @@ async function ackEmergency(statusLogId){
 function renderSummary(rows){
   const body=document.getElementById('summaryBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
     const tr=document.createElement('tr');
-    if(r.is_ongoing) tr.style.background='#00C85108';
-    else if(r.was_auto_logout) tr.style.background='#FF174410';
+    if(r.is_ongoing) tr.style.background='rgb(var(--st-good-bg))';
+    else if(r.was_auto_logout) tr.style.background='rgb(var(--st-crit-bg))';
     const dur=r.duration_minutes!=null
       ?Math.floor(r.duration_minutes/60)+'h '+(r.duration_minutes%60)+'m'
       :'--';
@@ -2217,15 +2505,13 @@ function renderSummary(rows){
       :'--';
     const logout=r.shift_end
       ?new Date(r.shift_end).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'})
-      :(r.is_ongoing?'<em style="color:#00C851">'+t('remark_ongoing')+'</em>':'--');
+      :(r.is_ongoing?'<span class="pill ON_SHIFT">'+t('remark_ongoing')+'</span>':'--');
     const remark=r.is_ongoing
       ?'<span class="pill ON_SHIFT">'+t('remark_ongoing')+'</span>'
       :(r.was_auto_logout
         ?'<span class="pill AUTO_LOGOUT">'+t('s_auto_logout')+'</span>'
         :'<span class="pill DONE">'+t('dur_normal')+'</span>');
-    const dateStr=r.work_date
-      ?new Date(r.work_date+'T00:00:00').toLocaleDateString(locale())
-      :'--';
+    const dateStr=fmtDate(r.work_date);
     tr.innerHTML=
       '<td>'+dateStr+'</td>'+
       '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
@@ -2273,7 +2559,7 @@ async function loadAgentList(){
     const tr=document.createElement('tr');
     tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+a.employee_id+'</td>'+
       '<td>'+a.windows_username+'</td><td>'+a.location+'</td>'+
-      '<td>'+(a.active?'<span style="color:#00C851">'+t('agent_active')+'</span>':'<span style="color:#666">'+t('agent_inactive')+'</span>')+'</td>';
+      '<td>'+(a.active?'<span style="color:rgb(var(--st-good-fg))">'+t('agent_active')+'</span>':'<span style="color:rgb(var(--text-secondary))">'+t('agent_inactive')+'</span>')+'</td>';
     body.appendChild(tr);
   });
 }
@@ -2294,7 +2580,7 @@ async function loadAuditLog(){
   const body=document.getElementById('auditBody');body.innerHTML='';
   rows.forEach(row=>{
     const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+(row.performed_at?new Date(row.performed_at).toLocaleString(locale()):'')+'</td>'+
+    tr.innerHTML='<td>'+(row.performed_at?fmtDateTime(row.performed_at):'')+'</td>'+
       '<td>'+row.agent_full_name+'</td><td>'+row.action+'</td><td>'+row.performed_by+'</td><td>'+row.note+'</td>';
     body.appendChild(tr);
   });
@@ -2336,7 +2622,7 @@ function setWorkedThisWeek(){
 function renderWorkedReport(rows){
   const body=document.getElementById('workedBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="6" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="6" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
@@ -2371,6 +2657,84 @@ function exportWorkedCSV(){
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
   window.open('/api/worked-report/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+
+// ---- LOGOUT AUDIT ----
+let laData=[], laCurrentType='all';
+function _laTypeLabel(k){return{SELF:t('la_self'),MANUAL:t('la_manual'),AUTO:t('la_auto'),OPEN:t('la_open')}[k]||k;}
+function _laFmtDT(s){if(!s)return'—';try{return new Date(String(s).replace(' ','T')).toLocaleString(locale(),{day:'2-digit',month:'2-digit',year:'numeric',hour:'2-digit',minute:'2-digit'});}catch(e){return String(s).slice(0,16)||'—';}}
+function _laFmtMin(m){if(m==null||m===undefined)return'—';const h=Math.floor(m/60),mn=m%60;return(h?h+'h ':'')+mn+'m';}
+async function loadLogoutAudit(){
+  const from=document.getElementById('workedFrom').value;
+  const to=document.getElementById('workedTo').value;
+  let q='type=all&';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  const r=await fetch('/api/logout-audit?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
+  laData=await r.json();
+  laCurrentType='all';
+  document.querySelectorAll('#laTypeCtrl .seg-btn').forEach(b=>b.classList.toggle('active',b.dataset.type==='all'));
+  document.querySelectorAll('.la-kpi').forEach(k=>k.classList.remove('active'));
+  _laUpdateKpi(); renderLaTable(laData);
+}
+function setLaType(type){
+  laCurrentType=type;
+  document.querySelectorAll('#laTypeCtrl .seg-btn').forEach(b=>b.classList.toggle('active',b.dataset.type===type));
+  const kpiIds={SELF:'laKpiSelf',MANUAL:'laKpiManual',AUTO:'laKpiAuto',OPEN:'laKpiOpen'};
+  document.querySelectorAll('.la-kpi').forEach(k=>k.classList.remove('active'));
+  if(kpiIds[type]) document.getElementById(kpiIds[type]).classList.add('active');
+  const filtered=type==='all'?laData:laData.filter(r=>r.logout_type===type);
+  renderLaTable(filtered);
+}
+function _laUpdateKpi(){
+  const cnt=t=>laData.filter(r=>r.logout_type===t).length;
+  document.getElementById('laKpiSelfN').textContent=cnt('SELF');
+  document.getElementById('laKpiManualN').textContent=cnt('MANUAL');
+  document.getElementById('laKpiAutoN').textContent=cnt('AUTO');
+  document.getElementById('laKpiOpenN').textContent=cnt('OPEN');
+}
+function renderLaTable(rows){
+  const body=document.getElementById('laBody'); body.innerHTML='';
+  if(!rows||!rows.length){
+    body.innerHTML='<tr><td colspan="9" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
+    return;
+  }
+  rows.forEach(r=>{
+    const tr=document.createElement('tr');
+    if(r.is_invalid) tr.classList.add('la-invalid-row');
+    else if(r.logout_type==='OPEN') tr.classList.add('la-open-row');
+    const chip=r.is_invalid
+      ?'<span class="chip-INVALID">INVALID</span>'
+      :(r.logout_type?'<span class="chip-'+r.logout_type+'">'+_laTypeLabel(r.logout_type)+'</span>':'');
+    const cb=r.closed_by?r.closed_by:'—';
+    const dt=r.date?r.date.replace(/-/g,'.').slice(5)+'.'+r.date.slice(0,4):'';
+    tr.innerHTML='<td>'+dt+'</td>'+
+      '<td><b>'+(r.full_name||'')+'</b></td>'+
+      '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+(r.wic_center||'')+'</td>'+
+      '<td>'+_laFmtDT(r.check_in)+'</td>'+
+      '<td>'+(r.check_out?_laFmtDT(r.check_out):'<em style="color:rgb(var(--st-crit-fg))">'+t('la_never')+'</em>')+'</td>'+
+      '<td>'+_laFmtMin(r.minutes_worked)+(r.over_threshold?'<span class="warn-icon" title="'+t('la_over_threshold')+'"> &#9679;</span>':'')+'</td>'+
+      '<td>'+chip+'</td>'+
+      '<td>'+cb+'</td>';
+    body.appendChild(tr);
+  });
+}
+function exportLaCSV(){
+  const from=document.getElementById('workedFrom').value;
+  const to=document.getElementById('workedTo').value;
+  let q='lang='+LANG+'&type='+laCurrentType+'&';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  window.open('/api/logout-audit/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
+}
+function exportLaXLSX(){
+  const from=document.getElementById('workedFrom').value;
+  const to=document.getElementById('workedTo').value;
+  let q='lang='+LANG+'&type='+laCurrentType+'&';
+  if(from)q+='date_from='+from+'&';
+  if(to)q+='date_to='+to+'&';
+  window.open('/api/logout-audit/xlsx?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
 function showLive(){liveMode=true;renderLive(allAgents);}
@@ -2410,8 +2774,8 @@ function showWaPopup(evt,a){
   const stMap={ON_SHIFT:'ACTIVE',OFF:'DONE',AUTO_LOGOUT:'AUTO_LOGOUT',SICK_LEAVE:'SICK',EMERGENCY:'EMERGENCY'};
   const stCls=stMap[a.status]||'NOT_CHECKED_IN';
   const locLabel=a=>{
-    if(a.actual_work_location==='HOME_OFFICE')return'<span style="color:#2196F3">Home Office</span>';
-    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)return'<span style="color:#00C851">WIC #'+a.actual_wic_center_id+'</span>';
+    if(a.actual_work_location==='HOME_OFFICE')return'<span style="color:rgb(var(--st-info-fg))">'+t('loc_home_office')+'</span>';
+    if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)return'<span style="color:rgb(var(--st-good-fg))">WIC #'+a.actual_wic_center_id+'</span>';
     return'—';
   };
   const pauseLabel=a=>{
@@ -2426,7 +2790,7 @@ function showWaPopup(evt,a){
     `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkin')}</span><span class="pop-val">${fmt(a.checkin)}</span></div>`+
     `<div class="pop-row"><span class="pop-label">${t('popup_lbl_checkout')}</span><span class="pop-val">${fmt(a.checkout)}</span></div>`+
     `<div class="pop-row"><span class="pop-label">${t('popup_lbl_location')}</span><span class="pop-val">${locLabel(a)}</span></div>`+
-    (a.pause_minutes>0?`<div class="pop-row"><span class="pop-label">${t('popup_lbl_pause')}</span><span class="pop-val" style="color:#FF8C00">${pauseLabel(a)}</span></div>`:'');
+    (a.pause_minutes>0?`<div class="pop-row"><span class="pop-label">${t('popup_lbl_pause')}</span><span class="pop-val" style="color:rgb(var(--st-neutral-fg))">${pauseLabel(a)}</span></div>`:'');
   const r=evt.target.getBoundingClientRect();
   pop.style.display='block';
   const pw=pop.offsetWidth;
@@ -2461,7 +2825,7 @@ function renderWicAgents(centers){
   const body=document.getElementById('wicAgentsBody');
   body.innerHTML='';
   if(!centers||!centers.length){
-    body.innerHTML='<tr><td colspan="5" style="text-align:center;color:#555;padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="5" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   const fmtT=s=>{try{return s?new Date(s).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):''}catch(e){return ''}};
@@ -2470,15 +2834,15 @@ function renderWicAgents(centers){
     // Only show on muted (assigned) chips — the present chip IS the location indicator
     if(!a.checkin||a.actual_wic_center_id===centerId)return'';
     if(a.actual_wic_center_id!==null&&a.actual_wic_center_id!==undefined)
-      return' <span title="'+t('wa_elsewhere')+'" style="color:#FFD600;font-size:.75rem">&#9679;</span>';
+      return' <span title="'+t('wa_elsewhere')+'" style="color:rgb(var(--st-warn-fg));font-size:.75rem">&#9679;</span>';
     if(a.actual_work_location==='HOME_OFFICE')
-      return' <span title="'+t('wa_home_office_loc')+'" style="color:#2196F3;font-size:.75rem">&#9679;</span>';
+      return' <span title="'+t('wa_home_office_loc')+'" style="color:rgb(var(--st-info-solid));font-size:.75rem">&#9679;</span>';
     return'';
   };
   const pauseTag=(a,isPresent)=>{
     if(!a.pause_minutes||a.pause_minutes<=0)return'';
     const h=Math.floor(a.pause_minutes/60),m=a.pause_minutes%60;
-    const col=isPresent?'rgba(0,0,0,.55)':'#FF8C00';
+    const col=isPresent?'rgba(0,0,0,.55)':'rgb(var(--st-neutral-fg))';
     return' <small style="color:'+col+'">('+t('wa_pause_lbl')+':'+(h?h+'h':'')+m+'m)</small>';
   };
   const chipLabel=(a,centerId)=>{
@@ -2493,11 +2857,11 @@ function renderWicAgents(centers){
   };
   const chips=(arr,centerId)=>arr.length
     ?arr.map(a=>`<span class="wa-chip ${chipCls(a,centerId)}" onclick="showWaPopup(event,${JSON.stringify(a).replace(/"/g,'&quot;')})" title="${t('chip_tooltip')}">${chipLabel(a,centerId)}</span>`).join('')
-    :'<span style="color:#444;font-size:.78rem">—</span>';
+    :'<span style="color:rgb(var(--text-secondary));font-size:.78rem">—</span>';
   centers.forEach(c=>{
     const tr=document.createElement('tr');
     tr.innerHTML=
-      '<td><b>'+c.city+'</b>'+(c.location?'<br><span style="color:#555;font-size:.73rem">'+c.location+'</span>':'')+'</td>'+
+      '<td><b>'+c.city+'</b>'+(c.location?'<br><span style="color:rgb(var(--text-secondary));font-size:.73rem">'+c.location+'</span>':'')+'</td>'+
       '<td><span class="wa-days">'+(c.hours&&c.hours.length?c.hours.join('<br>'):(c.opening_day||'—'))+'</span></td>'+
       '<td>'+chips(c.main,c.id)+'</td>'+
       '<td>'+chips(c.backup,c.id)+'</td>'+
@@ -2547,7 +2911,7 @@ async function loadWicReport(){
     const r=await fetch(url,{headers:{'X-API-Key':SESSION_TOKEN}});
     if(!r.ok){showError(t('err_generic')+await r.text());return;}
     wicRptData=await r.json();
-    document.getElementById('wicRptInfo').textContent=wicRptData.length+' '+t('wicr_rows');
+    document.getElementById('wicRptInfo').textContent=t('wicr_rows').replace('{{n}}',wicRptData.length);
     renderWicRpt(wicRptData);
   }catch(e){showError(t('err_generic')+e);}
 }
@@ -2567,16 +2931,16 @@ function renderWicRpt(rows){
   body.innerHTML='';
   if(!rows||!rows.length){
     head.innerHTML='';
-    body.innerHTML='<tr><td colspan="8" style="text-align:center;color:#555;padding:20px">'+t('wicr_no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="8" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('wicr_no_data')+'</td></tr>';
     return;
   }
-  const depCell=r=>r.departure_ts?_fmtTS(r.departure_ts):'<em style="color:#8B949E">'+t('wicr_ongoing')+'</em>';
+  const depCell=r=>r.departure_ts?_fmtTS(r.departure_ts):'<em style="color:rgb(var(--text-secondary))">'+t('wicr_ongoing')+'</em>';
   if(wicRptView==='agent'){
     head.innerHTML='<th>'+t('lbl_date')+'</th><th>'+t('th_full_name')+'</th><th>'+t('th_tl')+'</th><th>'+t('th_wic_center_col')+'</th><th>'+t('th_arrival')+'</th><th>'+t('th_departure')+'</th><th>'+t('th_worked_hours')+'</th><th>'+t('th_pause')+'</th>';
     [...rows].sort((a,b)=>{const n=a.full_name.localeCompare(b.full_name);return n!==0?n:b.event_date.localeCompare(a.event_date);})
     .forEach(r=>{
       const tr=document.createElement('tr');
-      tr.innerHTML='<td>'+r.event_date+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+r.center_name+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
+      tr.innerHTML='<td>'+fmtDate(r.event_date)+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+r.center_name+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
       body.appendChild(tr);
     });
   }else{
@@ -2586,12 +2950,12 @@ function renderWicRpt(rows){
     Object.keys(grp).sort().forEach(cname=>{
       const agents=grp[cname].sort((a,b)=>{const dc=b.event_date.localeCompare(a.event_date);return dc!==0?dc:a.full_name.localeCompare(b.full_name);});
       const hr=document.createElement('tr');
-      hr.style.cssText='background:#0d1117;font-weight:700;color:#58a6ff;border-top:2px solid #30363D';
-      hr.innerHTML='<td colspan="8" style="padding:8px 10px">🏪 '+cname+' <small style="font-weight:400;color:#8B949E">('+agents.length+')</small></td>';
+      hr.style.cssText='background:rgb(var(--surface-page));font-weight:700;color:rgb(var(--text-primary));border-top:2px solid rgb(var(--border-strong))';
+      hr.innerHTML='<td colspan="8" style="padding:8px 10px">'+cname+' <small style="font-weight:400;color:rgb(var(--text-secondary))">('+agents.length+')</small></td>';
       body.appendChild(hr);
       agents.forEach(r=>{
         const tr=document.createElement('tr');
-        tr.innerHTML='<td></td><td>'+r.event_date+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
+        tr.innerHTML='<td></td><td>'+fmtDate(r.event_date)+'</td><td><b>'+r.full_name+'</b></td><td>'+(r.team_leader||'—')+'</td><td>'+_fmtTS(r.arrival_ts)+'</td><td>'+depCell(r)+'</td><td>'+_fmtMin(r.worked_minutes)+'</td><td>'+_fmtMin(r.pause_minutes)+'</td>';
         body.appendChild(tr);
       });
     });
@@ -2639,7 +3003,7 @@ function renderWicCenters(){
       '<td>'+(hours.length>25?hours.slice(0,25)+'…':hours)+'</td>'+
       '<td>'+
         '<button class="action-btn btn-logout" onclick="editWicCenter('+w.id+')">'+t('btn_edit')+'</button>'+
-        '<button class="action-btn" style="background:#FF1744;color:#fff" onclick="deleteWicCenter('+w.id+')">'+t('btn_delete')+'</button>'+
+        '<button class="action-btn" style="background:rgb(var(--st-crit-solid));color:rgb(var(--text-inverse))" onclick="deleteWicCenter('+w.id+')">'+t('btn_delete')+'</button>'+
       '</td>';
     body.appendChild(tr);
   });
@@ -2737,16 +3101,15 @@ function renderWicCoverage(data){
   const body=document.getElementById('wicCoverageBody');body.innerHTML='';
   data.agents.forEach(a=>{
     const tr=document.createElement('tr');
-    if(a.covered)tr.style.background='#00C85110';
-    else if(a.checkin_time)tr.style.background='#FF174410';
+    if(a.covered)tr.style.background='rgb(var(--st-good-bg))';
+    // option B: routine departure is visually silent — no red background, no pill
     const cin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
     const cout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
     tr.innerHTML='<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
       '<td>'+cin+'</td><td>'+cout+'</td>'+
       '<td>'+a.wic_open+'</td><td>'+a.wic_close+'</td>'+
-      '<td><span class="pill '+(a.covered?'ACTIVE':'EMERGENCY')+'">'+
-        (a.covered?t('covered_yes'):t('covered_no'))+'</span></td>';
+      '<td>'+(a.covered?'<span class="pill ACTIVE">'+t('covered_yes')+'</span>':'<span class="pill DONE">'+t('covered_no')+'</span>')+'</td>';
     body.appendChild(tr);
   });
 }
@@ -2761,17 +3124,14 @@ function exportWicXlsx(){
 function applyI18n(){
   document.querySelectorAll('[data-i18n]').forEach(el=>{el.textContent=t(el.dataset.i18n);});
   document.querySelectorAll('[data-i18n-ph]').forEach(el=>{el.placeholder=t(el.dataset.i18nPh);});
-  // banners
+  // banners — strip emoji from text
   document.getElementById('emerg-banner').textContent=t('banner_emergency');
   document.getElementById('reconnect-banner').textContent=t('banner_reconnect');
-  // header buttons
-  document.getElementById('muteBtn').textContent=muted?t('btn_unmute'):t('btn_mute');
-  const isLight=document.body.classList.contains('light');
-  document.getElementById('themeBtn').textContent=isLight?t('btn_go_dark'):t('btn_go_light');
-  document.getElementById('refreshBtn').textContent=t('btn_refresh_hdr');
-  // lang toggle highlight
-  document.getElementById('btnDE').style.opacity=LANG==='de'?'1':'0.5';
-  document.getElementById('btnEN').style.opacity=LANG==='en'?'1':'0.5';
+  // mute button label
+  document.getElementById('muteBtnText').textContent=muted?t('btn_unmute'):t('btn_mute');
+  // lang seg-ctrl active state
+  document.getElementById('btnDE').classList.toggle('active',LANG==='de');
+  document.getElementById('btnEN').classList.toggle('active',LANG==='en');
   // page title
   document.title=t('page_title');
   // re-render dynamic content
@@ -2792,9 +3152,15 @@ async function initDashboard(){
   setThisWeek();
   setWorkedThisWeek();
   document.getElementById('wicDate').value=new Date().toISOString().split('T')[0];
-  const _savedTheme=localStorage.getItem('kiosk_theme');
-  if(_savedTheme==='light'){document.body.classList.add('light');}
+  const _urlTheme=new URLSearchParams(location.search).get('theme');
+  const _savedTheme=_urlTheme||localStorage.getItem('kiosk_theme');
+  if(_savedTheme==='light'){setThemeMode('light');}
+  else{setThemeMode('dark');}
   applyI18n();
+  const _urlTab=new URLSearchParams(location.search).get('tab');
+  if(_urlTab) setTimeout(()=>switchTab(_urlTab), 300);
+  const _urlFilter=new URLSearchParams(location.search).get('filter');
+  if(_urlFilter) setTimeout(()=>setLaType(_urlFilter), 1200);
 }
 initDashboard();
 // Periodic token refresh — renew SESSION_TOKEN every 7 h so it never goes stale
@@ -2808,11 +3174,11 @@ setInterval(async()=>{
 },25200000);
 </script>
 <div id="err-toast" style="display:none;position:fixed;bottom:22px;right:22px;z-index:9999;
-  background:#1e1e2e;border:1px solid #FF1744;border-radius:8px;padding:12px 16px;
-  max-width:420px;box-shadow:0 4px 16px #0008;display:flex;align-items:flex-start;gap:10px">
-  <span id="err-toast-msg" style="flex:1;font-size:.83rem;color:#ff6b81;word-break:break-word"></span>
+  background:rgb(var(--surface-overlay));border:1px solid rgb(var(--st-crit-bd));border-radius:8px;padding:12px 16px;
+  max-width:420px;box-shadow:var(--shadow-lg);display:flex;align-items:flex-start;gap:10px">
+  <span id="err-toast-msg" style="flex:1;font-size:.83rem;color:rgb(var(--st-crit-fg));word-break:break-word"></span>
   <button onclick="document.getElementById('err-toast').style.display='none'"
-    style="background:none;border:none;color:#aaa;cursor:pointer;font-size:1rem;padding:0;line-height:1">✕</button>
+    style="background:none;border:none;color:rgb(var(--text-disabled));cursor:pointer;font-size:1rem;padding:0;line-height:1">&times;</button>
 </div>
 </body>
 </html>"""

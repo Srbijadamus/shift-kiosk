@@ -16,12 +16,14 @@ ShiftKiosk is a two-part workforce attendance system for the **Infosys E.ON** GS
 | HTTP client (notifications) | httpx | optional |
 | Kiosk GUI | Python tkinter | stdlib |
 | Kiosk HTTP | requests | 2.x |
-| Python | CPython | 3.12 |
+| Server Python | CPython 3.12, **32-bit** (`Python312-32`) | 32-bit ODBC driver requires 32-bit Python; path: `C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe` |
+| Kiosk Python  | CPython 3.12, 64-bit | System-wide install at `C:\Program Files\Python312` |
 
-Exact package versions are not pinned in a `requirements.txt`. Install with:
+**Server-side packages** (pinned in `requirements.txt`):
 ```
-pip install fastapi uvicorn pyodbc openpyxl httpx requests
+pip install fastapi uvicorn pyodbc openpyxl httpx
 ```
+**Kiosk-side packages**: `requests` (2.34.2) only — installed **offline** from `deploy/Files/wheels` using `--no-index --find-links`. No server packages are needed on agent laptops.
 
 ---
 
@@ -39,23 +41,29 @@ The schema SQL is not included in this repository — contact the project owner.
 
 ### 2. Server
 
+**Do not start `server.py` manually.** The server runs exclusively through the scheduled task `ShiftKioskServer`, which invokes `C:\HealthCheck\watchdog_shiftkiosk_server.ps1`. The watchdog starts 32-bit Python and restarts the server on exit. Starting manually leaves an orphan process holding port 8000 (three such orphans — PID 30420, 20888, 30524, all `C:\Python39\python.exe` — required manual termination on 2026-08-03).
+
+To restart after changes to `server.py` or `server_config.ini`:
 ```powershell
-cd C:\ShiftKiosk\server
-python server.py
+schtasks /End /TN ShiftKioskServer
+schtasks /Run /TN ShiftKioskServer
+Start-Sleep -Seconds 40        # 30s watchdog startup delay + ~10s server boot
+curl http://localhost:8000/health
 ```
 
-Server starts on `0.0.0.0:8000` by default (configurable). Dashboard available at:
+Server starts on `0.0.0.0:8000`. Dashboard available at:
 - Local: http://localhost:8000/dashboard
 - Tunnel: https://ssr7tm2l-8000.euw.devtunnels.ms/dashboard
 
 ### 3. Kiosk Client
 
+The kiosk runs on the agent's workstation and is started automatically by the `ShiftKiosk` scheduled task (AtLogon, PT1M delay, BUILTIN\Users principal). It reads `config.ini` to find the server URL and API key.
+
+For local testing only (not on agent machines):
 ```powershell
 cd C:\ShiftKiosk\kiosk
 python main_kiosk.py
 ```
-
-The kiosk runs on the agent's workstation. It reads `config.ini` to find the server URL.
 
 ### 4. Deploy
 
@@ -178,6 +186,8 @@ The dashboard supports **dark mode** (default) and **light mode**. Click the **�
 The dashboard obtains a short-lived session token on page load from `GET /api/session`. All subsequent API calls use this token — the master API key is never sent to the browser. Tokens are HMAC-SHA256-signed with the master key and expire after 8 hours. Kiosk clients continue to authenticate with the master key via the `X-API-Key` header.
 
 The server is intended for internal network / dev-tunnel use. Do not expose it publicly without adding a login layer in front of `/api/session`.
+
+**Note:** The `api_key` value was committed to the repository in three early commits (`0717d87`, `560ba47`, `77304d3`) and remains in git history; the repository must stay **private**.
 
 ---
 
