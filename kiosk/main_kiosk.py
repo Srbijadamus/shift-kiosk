@@ -17,14 +17,43 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+# Early breadcrumb + stdout/stderr redirect — stdlib only.
+# Must precede every third-party import so an ImportError leaves evidence in the log.
+_LOG_FILE_EARLY = Path(__file__).resolve().parent / "kiosk.log"
+try:
+    _LOG_FILE_EARLY.parent.mkdir(parents=True, exist_ok=True)
+    with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
+        _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " [BOOT] main_kiosk.py loading\n")
+except Exception:
+    pass
+if sys.stdout is None:
+    try:
+        sys.stdout = open(_LOG_FILE_EARLY, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = sys.stdout
+
+# Vendor directory populated by the installer — machine-wide, readable by all users.
+# Resolved relative to this file so it works on any machine without hardcoded paths.
+# Must be inserted before any third-party import.
+_VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor"
+if _VENDOR_DIR.exists():
+    sys.path.insert(0, str(_VENDOR_DIR))
+else:
+    try:
+        with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
+            _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") +
+                     f" [BOOT] WARNING: vendor dir missing at {_VENDOR_DIR}\n")
+    except Exception:
+        pass
+
 import tkinter as tk
 from tkinter import messagebox, simpledialog, font as tkfont
 
-try:
-    import requests
-except ImportError:
-    subprocess.call([sys.executable, "-m", "pip", "install", "requests", "--quiet"])
-    import requests
+import requests
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 BASE_DIR    = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.ini"
@@ -231,15 +260,29 @@ _CONFIRM_MAP = {
 def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{ts} {msg}"
-    try:
-        print(line)
-    except UnicodeEncodeError:
-        print(line.encode("ascii", "replace").decode("ascii"))
+    if sys.stdout is not None:
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "replace").decode("ascii"))
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    import traceback
+    log("UNHANDLED EXCEPTION: " + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip())
+
+
+sys.excepthook = _excepthook
+
+
+def _tk_report_error(exc_type, exc_value, exc_tb):
+    import traceback
+    log("TK CALLBACK ERROR: " + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip())
 
 cfg = configparser.ConfigParser()
 cfg.read(CONFIG_FILE, encoding="utf-8")
@@ -272,6 +315,22 @@ BTN_PAUSE     = tok("st-neutral-solid")
 TEXT_COLOR    = tok("text-primary")
 SUBTEXT_COLOR = tok("text-secondary")
 BTN_FG_INV    = tok("text-inverse")
+
+def _pulse_button(parent, text, command, style="default", wraplength=190):
+    colors = {
+        "default": ("surface-raised", "text-primary", "border-default", "surface-hover"),
+        "primary": ("action-solid", "action-fg", "action-solid", "action-solid-hover"),
+        "warning": ("st-warn-bg", "st-warn-fg", "st-warn-bd", "st-warn-bg"),
+        "danger": ("st-crit-bg", "st-crit-fg", "st-crit-bd", "st-crit-bg"),
+    }
+    bg, fg, border, hover = colors[style]
+    return tk.Button(
+        parent, text=text, command=command, font=(UI_FONT, -12),
+        bg=tok(bg), fg=tok(fg), activebackground=tok(hover), activeforeground=tok(fg),
+        relief="flat", bd=0, highlightthickness=1, highlightbackground=tok(border),
+        highlightcolor=tok("focus-ring"), cursor="hand2", padx=12, pady=6,
+        wraplength=wraplength,
+    )
 
 _queue_lock = threading.Lock()
 
@@ -682,6 +741,7 @@ def _install_key_hook():
             return ctypes.windll.user32.CallNextHookEx(_hook_handle, nCode, wParam, lParam)
         _hook_proc_ref = HOOKPROC(_hook)
         _hook_handle = ctypes.windll.user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, None, 0)
+        log("[hook] Key hook installed — Win/Alt+F4/Alt+Tab blocked (Phase1 active)")
         msg = ctypes.wintypes.MSG()
         while ctypes.windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0):
             ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
@@ -702,6 +762,7 @@ def logoff_windows():
 def _unhook():
     global _blocking_keys
     _blocking_keys = False
+    log("[hook] Key hook released — Win key restored")
     try:
         if _hook_handle:
             ctypes.windll.user32.UnhookWindowsHookEx(_hook_handle)
@@ -762,6 +823,9 @@ class Phase1Kiosk:
     def __init__(self, on_shift_callback):
         self.root = tk.Tk()
         self.on_shift_callback = on_shift_callback
+        self._clock_after    = None
+        self._feedback_after = None
+        self._action_after   = None
         self._shift_start_now = None
         self._setup_window()
         self._build_ui()
@@ -772,7 +836,7 @@ class Phase1Kiosk:
             self.holiday_lbl.config(
                 text=f"  {t('holiday_banner').format(name=hol_name)}  ",
                 pady=8,
-                bg=tok("st-warn-solid")
+                bg=tok("st-warn-bg")
             )
             log(f"Holiday banner shown: {hol_name}")
         threading.Thread(target=_startup_identity_thread, daemon=True).start()
@@ -783,66 +847,120 @@ class Phase1Kiosk:
         r.attributes("-fullscreen", True); r.attributes("-topmost", True)
         r.overrideredirect(True); r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.focus_force()
+        r.report_callback_exception = _tk_report_error
 
     def _build_ui(self):
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
-        hdr = tk.Frame(r, bg=BG_COLOR)
-        hdr.place(x=0, y=0, width=sw)
-        tk.Label(hdr, text=t("credit_line"), bg=BG_COLOR, fg=SUBTEXT_COLOR,
-                 font=(UI_FONT, 8)).pack(pady=(6, 0))
-        tk.Label(hdr, text=COMPANY_NAME, font=(UI_FONT, 28, "bold"), bg=BG_COLOR, fg=TEXT_COLOR).pack(pady=(14,4))
-        tk.Label(hdr, text=f"{USERNAME}  |  {HOSTNAME}", font=(UI_FONT, 15), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=2)
-        self.date_lbl = tk.Label(hdr, text="", font=(UI_FONT, 13), bg=BG_COLOR, fg=SUBTEXT_COLOR)
-        self.date_lbl.pack(pady=2)
-        self.clock_lbl = tk.Label(hdr, text="", font=(MONO_FONT, 46, "bold"), bg=BG_COLOR, fg=TEXT_COLOR)
-        self.clock_lbl.pack(pady=6)
-        tk.Label(hdr, text=t("subtitle"),
-                 font=(UI_FONT, 14), bg=BG_COLOR, fg=SUBTEXT_COLOR).pack(pady=(8,0))
-        self.holiday_lbl = tk.Label(hdr, text="", font=(UI_FONT, 13, "bold"),
-                                    bg=BG_COLOR, fg=tok("text-inverse"), padx=24, pady=0)
-        self.holiday_lbl.pack(pady=0)
+        rail_width = 248
+        rail = tk.Frame(r, bg=tok("nav-surface"), width=rail_width)
+        rail.pack(side="left", fill="y")
+        rail.pack_propagate(False)
+        brand = tk.Frame(rail, bg=tok("nav-surface"), height=56)
+        brand.pack(fill="x")
+        brand.pack_propagate(False)
+        tk.Label(brand, text=COMPANY_NAME, font=(UI_FONT, -13, "bold"),
+                 bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w"
+                 ).pack(fill="both", expand=True, padx=20)
+        tk.Frame(rail, bg=tok("nav-border"), height=1).pack(fill="x")
+        identity = tk.Frame(rail, bg=tok("nav-surface"))
+        identity.pack(fill="x", padx=20, pady=24)
+        tk.Label(identity, text=USERNAME, font=(MONO_FONT, -14),
+                 bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w",
+                 wraplength=208).pack(fill="x")
+        tk.Label(identity, text=HOSTNAME, font=(MONO_FONT, -12),
+                 bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="w",
+                 wraplength=208).pack(fill="x", pady=(6, 0))
+        clock_panel = tk.Frame(rail, bg=tok("nav-surface"))
+        clock_panel.pack(side="bottom", fill="x", padx=20, pady=24)
+        self.clock_lbl = tk.Label(clock_panel, text="", font=(MONO_FONT, -30, "bold"),
+                                  bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w")
+        self.clock_lbl.pack(fill="x")
+        self.date_lbl = tk.Label(clock_panel, text="", font=(UI_FONT, -12),
+                                 bg=tok("nav-surface"), fg=tok("nav-muted"),
+                                 anchor="w", justify="left", wraplength=208)
+        self.date_lbl.pack(fill="x", pady=(8, 0))
+
+        column = tk.Frame(r, bg=BG_COLOR)
+        column.pack(side="left", fill="both", expand=True)
+        topbar = tk.Frame(column, bg=tok("surface-raised"), height=56)
+        topbar.pack(fill="x")
+        topbar.pack_propagate(False)
+        tk.Label(topbar, text=t("window_title"), font=(UI_FONT, -16, "bold"),
+                 bg=tok("surface-raised"), fg=TEXT_COLOR, anchor="w"
+                 ).pack(fill="both", expand=True, padx=24)
+        tk.Frame(column, bg=tok("border-subtle"), height=1).pack(fill="x")
+        tk.Label(column, text=t("credit_line"), font=(UI_FONT, -11),
+                 bg=tok("surface-sunken"), fg=tok("text-tertiary"), anchor="w",
+                 justify="left", wraplength=max(240, sw-rail_width-48), padx=24, pady=4
+                 ).pack(fill="x")
+        page = tk.Frame(column, bg=BG_COLOR, padx=24, pady=24)
+        page.pack(fill="both", expand=True)
+        hdr = tk.Frame(page, bg=BG_COLOR)
+        hdr.pack(fill="x")
+        tk.Label(hdr, text=t("subtitle"), font=(UI_FONT, -24, "bold"),
+                 bg=BG_COLOR, fg=TEXT_COLOR, anchor="w",
+                 wraplength=max(240, sw-rail_width-48), justify="left").pack(fill="x")
+        self.holiday_lbl = tk.Label(hdr, text="", font=(UI_FONT, -13),
+                                    bg=BG_COLOR, fg=tok("st-warn-fg"), padx=16, pady=0,
+                                    anchor="w", wraplength=max(208, sw-rail_width-80))
+        self.holiday_lbl.pack(fill="x", pady=(12, 0))
         hdr.update_idletasks()
         hdr_h = hdr.winfo_reqheight()
-        bw, bh = 200, 120
-        bx_start = (sw - (4*bw + 3*20)) // 2
+        columns = 4 if sw-rail_width >= 960 else 2
+        bw, bh = (sw-rail_width-48-(columns-1)*12)//columns, 104
         by = hdr_h + 40
         if by + bh + 60 > sh:
             log(f"LAYOUT: hdr={hdr_h} by={by} bh={bh} sh={sh} — ne staje")
-        for i, (label_key, color, fg_color, status) in enumerate([
-            ("btn_on_shift",   BTN_ON,    BTN_FG_INV,  "ON_SHIFT"),
-            ("btn_sick_leave", BTN_SICK,  BTN_FG_INV,  "SICK_LEAVE"),
-            ("btn_pause",      BTN_PAUSE, TEXT_COLOR,   "PAUSE"),
-            ("btn_emergency",  BTN_EMERG, BTN_FG_INV,  "EMERGENCY"),
+        actions = tk.Frame(page, bg=BG_COLOR)
+        actions.pack(fill="x", pady=(20, 0))
+        for i, (label_key, color, style, status) in enumerate([
+            ("btn_on_shift",   BTN_ON,    "primary", "ON_SHIFT"),
+            ("btn_sick_leave", BTN_SICK,  "default", "SICK_LEAVE"),
+            ("btn_pause",      BTN_PAUSE, "default", "PAUSE"),
+            ("btn_emergency",  BTN_EMERG, "danger",  "EMERGENCY"),
         ]):
-            tk.Button(r, text=t(label_key), font=(UI_FONT, 14, "bold"), bg=color, fg=fg_color,
-                      activebackground=color, activeforeground=fg_color, relief="flat", bd=0,
-                      cursor="hand2", wraplength=190, command=lambda s=status: self._on_button(s)
-                      ).place(x=bx_start + i*(bw+20), y=by, width=bw, height=bh)
-        self.feedback_lbl = tk.Label(r, text="", font=(UI_FONT, 15, "bold"), bg=BG_COLOR,
+            card = tk.Frame(actions, bg=tok("surface-raised"), height=bh,
+                            highlightthickness=1, highlightbackground=tok("border-subtle"))
+            card.grid(row=i//columns, column=i%columns, sticky="nsew",
+                      padx=(0, 12 if i%columns < columns-1 else 0), pady=(0, 12))
+            card.grid_propagate(False)
+            card.pack_propagate(False)
+            actions.grid_columnconfigure(i%columns, weight=1, uniform="actions")
+            tk.Frame(card, bg=color, height=3).pack(fill="x")
+            _pulse_button(card, t(label_key), lambda s=status: self._on_button(s),
+                          style=style, wraplength=max(80, bw-56)
+                          ).pack(fill="both", expand=True, padx=16, pady=16)
+        self.feedback_lbl = tk.Label(page, text="", font=(UI_FONT, -14), bg=BG_COLOR,
                                      fg=tok("st-good-solid"))
-        self.feedback_lbl.place(x=sw//2-320, y=by+bh+20, width=640, height=40)
-        self.queue_lbl = tk.Label(r, text="", font=(UI_FONT, 11), bg=BG_COLOR,
-                                  fg=tok("st-warn-solid"))
-        self.queue_lbl.place(x=0, y=sh-36, width=sw, height=30)
-        self.overlay = tk.Frame(r, bg=tok("st-warn-solid"))
+        self.feedback_lbl.pack(fill="x", pady=(8, 0))
+        self.queue_lbl = tk.Label(page, text="", font=(UI_FONT, -12), bg=BG_COLOR,
+                                  fg=tok("st-warn-fg"), anchor="w",
+                                  wraplength=max(240, sw-rail_width-48))
+        self.queue_lbl.pack(side="bottom", fill="x", pady=(16, 0))
+        self.overlay = tk.Frame(r, bg=tok("surface-page"))
         self.overlay.place(x=0, y=0, width=sw, height=sh)
         self.overlay.place_forget()
         tk.Label(self.overlay, text=t("autologout_body"),
-                 font=(UI_FONT, 26, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"), justify="center"
+                 font=(UI_FONT, -24, "bold"), bg=tok("surface-page"), fg=tok("st-warn-fg"),
+                 wraplength=sw-48, justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
         self.countdown_lbl = tk.Label(self.overlay, text="",
-                                      font=(UI_FONT, 64, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"))
+                                      font=(MONO_FONT, -64, "bold"),
+                                      bg=tok("surface-page"), fg=tok("st-warn-solid"))
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
 
     def _start_clock(self):
         def tick():
+            if not self.root.winfo_exists():
+                self._clock_after = None
+                return
             now = datetime.now()
             self.clock_lbl.config(text=now.strftime("%H:%M:%S"))
             self.date_lbl.config(text=now.strftime("%A, %d. %B %Y"))
             n = len(queue_load())
             self.queue_lbl.config(text=t("queue_pending").format(n=n) if n else "")
-            self.root.after(1000, tick)
+            self._clock_after = self.root.after(1000, tick)
         tick()
 
     def _on_button(self, status):
@@ -865,15 +983,25 @@ class Phase1Kiosk:
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             tok("st-good-solid") if ok else tok("st-warn-solid"))
-        self.root.after(2000, lambda: self._post_action(status))
+        if self._action_after:
+            self.root.after_cancel(self._action_after)
+        self._action_after = self.root.after(2000, lambda: self._post_action(status))
 
     def _show_feedback(self, msg, color):
         self.feedback_lbl.config(text=msg, fg=color)
-        self.root.after(3000, lambda: self.feedback_lbl.config(text=""))
+        if self._feedback_after:
+            self.root.after_cancel(self._feedback_after)
+        def _clear():
+            self._feedback_after = None
+            if self.root.winfo_exists():
+                self.feedback_lbl.config(text="")
+        self._feedback_after = self.root.after(3000, _clear)
 
     def _post_action(self, status):
         if status == "ON_SHIFT":
             log("Phase1 ON_SHIFT: closing fullscreen")
+            _unhook()
+            self._cancel_all_afters()
             try: self.root.destroy()
             except Exception: pass
             self.on_shift_callback(self._shift_start_now)
@@ -899,6 +1027,14 @@ class Phase1Kiosk:
         send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
+    def _cancel_all_afters(self):
+        for attr in ("_clock_after", "_feedback_after", "_action_after"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try: self.root.after_cancel(after_id)
+                except Exception: pass
+            setattr(self, attr, None)
+
     def _bind_exit(self):
         self.root.bind("<Control-Shift-Alt-a>", lambda e: self._supervisor_exit())
         self.root.bind("<Control-Shift-Alt-A>", lambda e: self._supervisor_exit())
@@ -908,6 +1044,7 @@ class Phase1Kiosk:
 
     def _exit(self):
         _unhook()
+        self._cancel_all_afters()
         try: self.root.destroy()
         except Exception: pass
         sys.exit(0)
@@ -926,6 +1063,9 @@ class Phase2Widget:
         self._drag_moved = False
         self._paused = False
         self.pause_btn = None
+        self._clock_after        = None
+        self._keep_on_top_after  = None
+        self._action_after       = None
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -934,57 +1074,63 @@ class Phase2Widget:
     def _setup_window(self):
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
-        W, H = 640, 98
+        W, H = 760, 128
         r.title(t("window_title")); r.configure(bg=tok("surface-raised"))
         r.overrideredirect(True); r.attributes("-topmost", True)
         r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.geometry(f"{W}x{H}+{(sw-W)//2}+{sh-H-40}")
         r.resizable(False, False)
+        r.report_callback_exception = _tk_report_error
         def keep_on_top():
-            try: r.attributes("-topmost", True); r.lift(); r.after(3000, keep_on_top)
-            except Exception: pass
+            try:
+                r.attributes("-topmost", True)
+                r.lift()
+                self._keep_on_top_after = r.after(3000, keep_on_top)
+            except Exception:
+                self._keep_on_top_after = None
         keep_on_top()
         self.warn_win = None
 
     def _build_ui(self):
         r = self.root
-        main_frame = tk.Frame(r, bg=tok("surface-raised"))
-        main_frame.pack(fill="both", expand=True, padx=4, pady=3)
-        credit_lbl = tk.Label(main_frame, text=t("credit_line"), bg=tok("surface-raised"),
-                              fg=SUBTEXT_COLOR, font=(UI_FONT, 7))
+        main_frame = tk.Frame(r, bg=tok("surface-raised"),
+                              highlightthickness=1, highlightbackground=tok("border-default"))
+        main_frame.pack(fill="both", expand=True)
+        credit_lbl = tk.Label(main_frame, text=t("credit_line"), bg=tok("surface-sunken"),
+                              fg=tok("text-tertiary"), font=(UI_FONT, -11), anchor="w",
+                              padx=12, pady=4)
         credit_lbl.grid(row=0, column=0, columnspan=3, sticky="ew")
-        main_frame.grid_columnconfigure(0, minsize=160)
+        main_frame.grid_columnconfigure(0, minsize=176)
         main_frame.grid_columnconfigure(2, weight=1)
         main_frame.grid_rowconfigure(1, weight=1)
-        clock_frame = tk.Frame(main_frame, bg=tok("surface-raised"))
-        clock_frame.grid(row=1, column=0, sticky="ns", padx=(2,0))
+        clock_frame = tk.Frame(main_frame, bg=tok("nav-surface"))
+        clock_frame.grid(row=1, column=0, sticky="nsew")
         self.clock_time_lbl = tk.Label(clock_frame, text="--:--:--",
-            font=(MONO_FONT, 20, "bold"), bg=tok("surface-raised"), fg=TEXT_COLOR, anchor="center", cursor="fleur")
-        self.clock_time_lbl.pack(side="top", fill="x", pady=(4,0))
+            font=(MONO_FONT, -30, "bold"), bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="center", cursor="fleur")
+        self.clock_time_lbl.pack(side="top", fill="x", pady=(16,0))
         self.clock_date_lbl = tk.Label(clock_frame, text="",
-            font=(UI_FONT, 11), bg=tok("surface-raised"), fg=SUBTEXT_COLOR, anchor="center", cursor="fleur")
-        self.clock_date_lbl.pack(side="top", fill="x", pady=(0,4))
+            font=(UI_FONT, -12), bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="center", cursor="fleur")
+        self.clock_date_lbl.pack(side="top", fill="x", pady=(4,12))
         self.update_clock()
         for w in (self.clock_time_lbl, self.clock_date_lbl, clock_frame):
             w.bind("<ButtonPress-1>",   self._drag_start)
             w.bind("<B1-Motion>",       self._drag_motion)
             w.bind("<ButtonRelease-1>", self._drag_release)
-        self.separator = tk.Frame(main_frame, bg=tok("border-default"), width=1)
-        self.separator.grid(row=1, column=1, sticky="ns", padx=4)
+        self.separator = tk.Frame(main_frame, bg=tok("nav-border"), width=1)
+        self.separator.grid(row=1, column=1, sticky="ns")
         self.btn_frame = tk.Frame(main_frame, bg=tok("surface-raised"))
-        self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=(0,2))
-        for i, (label_key, color, fg_color, status) in enumerate([
-            ("btn_sick_leave_widget", BTN_SICK,  BTN_FG_INV,  "SICK_LEAVE"),
-            ("btn_emergency_widget",  BTN_EMERG, BTN_FG_INV,  "EMERGENCY"),
-            ("btn_pause",             BTN_PAUSE, TEXT_COLOR,   "PAUSE"),
-            ("btn_off_widget",        BTN_OFF,   BTN_FG_INV,  "OFF"),
+        self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=12, pady=16)
+        for i, (label_key, style, status) in enumerate([
+            ("btn_sick_leave_widget", "warning", "SICK_LEAVE"),
+            ("btn_emergency_widget",  "danger",  "EMERGENCY"),
+            ("btn_pause",             "default", "PAUSE"),
+            ("btn_off_widget",        "primary", "OFF"),
         ]):
-            btn = tk.Button(self.btn_frame, text=t(label_key), font=(UI_FONT, 9, "bold"),
-                            bg=color, fg=fg_color, activebackground=color, activeforeground=fg_color,
-                            relief="flat", bd=0, cursor="hand2", wraplength=110,
-                            command=lambda s=status: self._on_button(s))
-            btn.grid(row=0, column=i, padx=3, pady=2, sticky="nsew", ipady=4)
-            self.btn_frame.grid_columnconfigure(i, weight=1)
+            btn = _pulse_button(self.btn_frame, t(label_key), lambda s=status: self._on_button(s),
+                                style=style, wraplength=104)
+            btn.grid(row=0, column=i, padx=(0, 8 if i < 3 else 0), sticky="nsew")
+            self.btn_frame.grid_columnconfigure(i, weight=1, uniform="actions")
+            self.btn_frame.grid_rowconfigure(0, weight=1)
             if status == "PAUSE":
                 self.pause_btn = btn
 
@@ -1008,29 +1154,35 @@ class Phase2Widget:
             try:
                 self.btn_frame.grid_remove()
                 self.separator.grid_remove()
-                self.root.geometry("165x98")
+                self.root.geometry("178x128")
             except Exception as e:
                 log(f"TOGGLE ERROR: {e}")
         else:
             try:
-                self.separator.grid(row=1, column=1, sticky="ns", padx=4)
-                self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=(0, 2))
-                self.root.geometry("640x98")
+                self.separator.grid(row=1, column=1, sticky="ns")
+                self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=12, pady=16)
+                self.root.geometry("760x128")
             except Exception as e:
                 log(f"TOGGLE ERROR: {e}")
         self.buttons_visible = not self.buttons_visible
 
     def update_clock(self):
+        if not self.root.winfo_exists():
+            self._clock_after = None
+            return
         try:
             now = datetime.now()
             self.clock_time_lbl.config(text=now.strftime("%H:%M:%S"))
             self.clock_date_lbl.config(text=now.strftime("%d.%m.%Y"))
-            self.root.after(1000, self.update_clock)
+            self._clock_after = self.root.after(1000, self.update_clock)
         except Exception:
-            pass
+            self._clock_after = None
 
     def _start_auto_timer(self):
-        _start_auto_timer(lambda: self.root.after(0, self.trigger_auto_logout), shift_start=self.shift_start)
+        def _trigger():
+            if self.root.winfo_exists():
+                self.root.after(0, self.trigger_auto_logout)
+        _start_auto_timer(_trigger, shift_start=self.shift_start)
 
     def _on_button(self, status):
         if status == "PAUSE":
@@ -1062,7 +1214,9 @@ class Phase2Widget:
         _cancel_auto_timer()
         ok = send_status(status, note)
         log(f"Phase2 status sent: {status} online={ok}")
-        self.root.after(1500, lambda: self._post_action(status))
+        if self._action_after:
+            self.root.after_cancel(self._action_after)
+        self._action_after = self.root.after(1500, lambda: self._post_action(status))
 
     def _post_action(self, status):
         if status == "OFF":
@@ -1076,12 +1230,13 @@ class Phase2Widget:
         sw = self.root.winfo_screenwidth(); sh = self.root.winfo_screenheight()
         self.warn_win = tk.Toplevel(self.root)
         self.warn_win.overrideredirect(True); self.warn_win.attributes("-topmost", True)
-        self.warn_win.configure(bg=tok("st-warn-solid")); self.warn_win.geometry(f"{sw}x{sh}+0+0")
+        self.warn_win.configure(bg=tok("surface-page")); self.warn_win.geometry(f"{sw}x{sh}+0+0")
         tk.Label(self.warn_win, text=t("autologout_body"),
-                 font=(UI_FONT, 26, "bold"), bg=tok("st-warn-solid"), fg=tok("text-inverse"), justify="center"
+                 font=(UI_FONT, -24, "bold"), bg=tok("surface-page"), fg=tok("st-warn-fg"),
+                 wraplength=sw-48, justify="center"
         ).place(relx=0.5, rely=0.38, anchor="center")
-        self.countdown_lbl = tk.Label(self.warn_win, text="", font=(UI_FONT, 64, "bold"),
-                                      bg=tok("st-warn-solid"), fg=tok("text-inverse"))
+        self.countdown_lbl = tk.Label(self.warn_win, text="", font=(MONO_FONT, -64, "bold"),
+                                      bg=tok("surface-page"), fg=tok("st-warn-solid"))
         self.countdown_lbl.place(relx=0.5, rely=0.65, anchor="center")
         remaining = [WARNING_SECONDS]
         def countdown():
@@ -1094,6 +1249,14 @@ class Phase2Widget:
         send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
+    def _cancel_all_afters(self):
+        for attr in ("_clock_after", "_keep_on_top_after", "_action_after"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try: self.root.after_cancel(after_id)
+                except Exception: pass
+            setattr(self, attr, None)
+
     def _bind_exit(self):
         self.root.bind("<Control-Shift-Alt-a>", lambda e: self._supervisor_exit())
         self.root.bind("<Control-Shift-Alt-A>", lambda e: self._supervisor_exit())
@@ -1103,6 +1266,7 @@ class Phase2Widget:
 
     def _exit(self):
         _unhook()
+        self._cancel_all_afters()
         try: self.root.destroy()
         except Exception: pass
         sys.exit(0)
