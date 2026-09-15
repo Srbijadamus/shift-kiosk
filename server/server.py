@@ -8,7 +8,7 @@ import pyodbc, uvicorn
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
-from pydantic import BaseModel
+from pydantic import BaseModel, field_validator
 
 # ---------------------------------------------------------------------------
 # Logging
@@ -145,9 +145,12 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) ->
                COALESCE(ar.full_name, s.agent_username) AS full_name,
                COALESCE(ar.team_leader, '') AS team_leader,
                s.work_date, s.shift_start, s.shift_end,
-               CASE WHEN s.shift_end IS NULL AND s.shift_start IS NOT NULL
-                    THEN DATEDIFF(MINUTE, s.shift_start, GETDATE())
-                    ELSE s.duration_minutes END AS duration_minutes,
+               -- GRC fix (2026-09-15): vw_shift_summary.duration_minutes already correctly
+               -- extends an ongoing (not-yet-closed) shift to GETDATE() for its last
+               -- segment only. The previous override below recomputed
+               -- DATEDIFF(shift_start, GETDATE()) from the day's FIRST ON_SHIFT, which
+               -- reintroduced the same duplicate-ON_SHIFT merge bug for open shifts.
+               s.duration_minutes AS duration_minutes,
                s.was_auto_logout,
                CASE WHEN s.shift_end IS NULL AND s.shift_start IS NOT NULL
                     THEN 1 ELSE 0 END AS is_ongoing
@@ -381,10 +384,11 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
 def db_get_attendance(filter_date=None, filter_tl=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     # d is the SQL date expression; when a specific date is given, use a ? parameter
-    # (appears 5 times in subqueries so dp has 5 copies of filter_date)
+    # (appears 6 times in subqueries so dp has 6 copies of filter_date -- the 6th is
+    # the vw_shift_summary join added for the GRC fix below)
     if filter_date:
         d = "CAST(? AS DATE)"
-        dp = [filter_date] * 5
+        dp = [filter_date] * 6
     else:
         d = "CAST(GETDATE() AS DATE)"
         dp = []
@@ -402,8 +406,11 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              WHEN sl.status='ON_SHIFT' THEN 'ACTIVE'
              ELSE 'NOT_CHECKED_IN'
            END AS attendance_status,
-           DATEDIFF(MINUTE, first_on.agent_timestamp,
-             ISNULL(last_off.agent_timestamp, GETDATE())) AS minutes_on_shift,
+           -- GRC fix (2026-09-15): use vw_shift_summary's duration_minutes (which excludes
+           -- duplicate ON_SHIFT->ON_SHIFT gaps after e.g. a Windows Update restart) instead
+           -- of DATEDIFF(first ON_SHIFT, last close), which merged the gap into the total.
+           -- Both this endpoint and vw_shift_summary now use the same duration logic.
+           vws.duration_minutes AS minutes_on_shift,
            sl.note AS status_note,
            ISNULL(sl.emergency_acked, 0) AS emergency_acked,
            sl.emergency_acked_by, sl.id AS status_log_id,
@@ -434,11 +441,37 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              AND CAST(agent_timestamp AS DATE)={d}
              GROUP BY agent_username, agent_id
            ) last_on ON (a.windows_username=last_on.agent_username OR a.id=last_on.agent_id)
+           LEFT JOIN vw_shift_summary vws
+             ON vws.agent_username = a.windows_username AND vws.work_date = {d}
            WHERE a.active=1""".format(d=d)
     p = dp[:]
     if filter_tl: q += " AND a.team_leader=?"; p.append(filter_tl)
     q += " ORDER BY CASE WHEN first_on.agent_timestamp IS NULL THEN 0 ELSE 1 END, a.full_name"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+
+def db_get_shift_status(username: str) -> dict:
+    """GRC fix (kiosk startup resume, Fix 1/5): report whether this agent already has an
+    open shift today (latest status not OFF/AUTO_LOGOUT) and, if so, when it started
+    (first ON_SHIFT of today), so the kiosk can resume Phase2 instead of writing a
+    duplicate ON_SHIFT, and can base the 9h AUTO_LOGOUT timer on the real shift start."""
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute(
+        """SELECT TOP 1 status, agent_timestamp
+           FROM status_log
+           WHERE agent_username=? AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+           ORDER BY agent_timestamp DESC, id DESC""", username)
+    last = cur.fetchone()
+    is_open = bool(last) and last[0] not in ("OFF", "AUTO_LOGOUT")
+    shift_start = None
+    if is_open:
+        cur.execute(
+            """SELECT MIN(agent_timestamp) FROM status_log
+               WHERE agent_username=? AND status='ON_SHIFT'
+               AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)""", username)
+        row = cur.fetchone()
+        shift_start = str(row[0]) if row and row[0] else None
+    conn.close()
+    return {"open": is_open, "status": last[0] if last else None, "shift_start": shift_start}
 
 def db_get_teams() -> list:
     conn = get_conn(); cur = conn.cursor()
@@ -938,8 +971,27 @@ class ManualActionPayload(BaseModel):
     agent_id: int; performed_by: str; note: str = ""; work_location: str = ""
     wic_center_id: Optional[int] = None
 
+    # GRC fix (2026-09-15): manual actions must not be recorded under the dashboard's
+    # default placeholder "Supervisor" -- a real name is required so manual actions
+    # are attributable in the audit log.
+    @field_validator("performed_by")
+    @classmethod
+    def _require_real_name(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v or v.lower() == "supervisor":
+            raise ValueError('performed_by must be a real name, not empty or the default "Supervisor"')
+        return v
+
 class AckPayload(BaseModel):
     acked_by: str
+
+    @field_validator("acked_by")
+    @classmethod
+    def _require_real_name(cls, v: str) -> str:
+        v = (v or "").strip()
+        if not v or v.lower() == "supervisor":
+            raise ValueError('acked_by must be a real name, not empty or the default "Supervisor"')
+        return v
 
 class WicCenterPayload(BaseModel):
     city: str
@@ -1239,6 +1291,14 @@ async def agent_lookup(username: str = Query(...)):
     if not row:
         raise HTTPException(404, f"No active agent found for username: {username}")
     return {"agent_id": row[0]}
+
+@app.get("/api/shift-status", dependencies=[Depends(verify_api_key)])
+async def get_shift_status(username: str = Query(...)):
+    """GRC fix: called by the kiosk at process start. Tells it whether an open shift
+    already exists for today for this username (so it can resume Phase2 instead of
+    showing Phase1 again after a Windows Update restart) and the real shift start time
+    (so the 9h AUTO_LOGOUT timer can be based on it instead of process start)."""
+    return db_get_shift_status(username)
 
 @app.get("/api/agent-location-options", dependencies=[Depends(verify_api_key)])
 async def get_agent_location_options(agent_id: int = Query(...)):
@@ -1835,7 +1895,7 @@ body.light .btn-toggle.active{background:rgb(var(--st-info-bg))!important;border
     </select></label>
     <label><span data-i18n="lbl_agent">Agent</span>: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" data-i18n-ph="ph_search_name" placeholder="Name suchen" style="width:160px"></label>
     <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
-      <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="Supervisor">
+      <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="">
     </label>
     <button onclick="exportAttendanceCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
     <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Arbeits-Bericht</span></button>
@@ -2124,6 +2184,7 @@ de:{
   err_city_required:'Stadt ist erforderlich',
   err_delete_wic:'WIC-Zentrum l\xF6schen?',
   err_coverage_load:'Fehler beim Laden',err_generic:'Fehler: ',
+  err_performed_by_required:'Bitte geben Sie Ihren echten Namen unter "Durchgef\xFChrt von" ein (nicht leer, nicht "Supervisor").',
   btn_edit:'Bearbeiten',btn_delete:'L\xF6schen',
   chip_tooltip:'Details anzeigen',
   popup_lbl_tl:'TL',popup_lbl_checkin:'Eingestempelt',popup_lbl_checkout:'Ausgestempelt',
@@ -2224,6 +2285,7 @@ en:{
   err_city_required:'City is required',
   err_delete_wic:'Delete this WIC center?',
   err_coverage_load:'Error loading coverage',err_generic:'Error: ',
+  err_performed_by_required:'Please enter your real name under "Performed by" (not empty, not "Supervisor").',
   btn_edit:'Edit',btn_delete:'Delete',
   chip_tooltip:'Show details',
   popup_lbl_tl:'TL',popup_lbl_checkin:'Check-in',popup_lbl_checkout:'Check-out',
@@ -2360,7 +2422,6 @@ function renderLive(agents){
 
     // Action buttons
     let actions='';
-    const pb=document.getElementById('performedBy').value||'Supervisor';
     if(a.attendance_status==='NOT_CHECKED_IN'){
       actions=`<button class="action-btn btn-checkin" onclick="manualCheckin(${a.agent_id})">${t('btn_checkin')}</button>`;
     }else if(a.attendance_status==='ACTIVE'||a.attendance_status==='SICK'){
@@ -2463,7 +2524,9 @@ async function manualCheckin(agentId){
   await ensureToken();
   const loc=await showLocationModal(agentId);
   if(loc===null)return;
-  const pb=document.getElementById('performedBy').value||'Supervisor';
+  const pb=document.getElementById('performedBy').value.trim();
+  // GRC fix (2026-09-15): a real name is required; the input no longer defaults to "Supervisor".
+  if(!pb||pb.toLowerCase()==='supervisor'){showError(t('err_performed_by_required'));return;}
   if(!confirm(t('confirm_checkin')+pb))return;
   const r=await fetch('/api/manual-checkin',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb,work_location:loc.work_location,wic_center_id:loc.wic_center_id})});
   if(!r.ok)showError(t('err_generic')+await r.text());
@@ -2471,7 +2534,8 @@ async function manualCheckin(agentId){
 }
 
 async function manualLogout(agentId){
-  const pb=document.getElementById('performedBy').value||'Supervisor';
+  const pb=document.getElementById('performedBy').value.trim();
+  if(!pb||pb.toLowerCase()==='supervisor'){showError(t('err_performed_by_required'));return;}
   if(!confirm(t('confirm_logoff')+pb))return;
   await ensureToken();
   const r=await fetch('/api/manual-logout',{method:'POST',headers:HEADERS,body:JSON.stringify({agent_id:agentId,performed_by:pb})});
@@ -2480,7 +2544,8 @@ async function manualLogout(agentId){
 }
 
 async function ackEmergency(statusLogId){
-  const pb=document.getElementById('performedBy').value||'Supervisor';
+  const pb=document.getElementById('performedBy').value.trim();
+  if(!pb||pb.toLowerCase()==='supervisor'){showError(t('err_performed_by_required'));return;}
   if(!confirm(t('confirm_ack')+pb))return;
   await ensureToken();
   const r=await fetch('/api/emergency/ack/'+statusLogId,{method:'POST',headers:HEADERS,body:JSON.stringify({acked_by:pb})});

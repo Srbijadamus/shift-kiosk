@@ -719,18 +719,50 @@ def _cancel_auto_timer():
         log("Auto-logout timer cancelled")
     _auto_timer = None
 
-def _start_auto_timer(callback):
+def _start_auto_timer(callback, shift_start=None):
+    """GRC fix (2026-09-15): base the 9h AUTO_LOGOUT timer on the real shift start
+    (from the server, when known) instead of always starting a fresh 9h countdown
+    from process start -- otherwise a Windows Update restart resets the timer and
+    silently extends the effective auto-logout point by the restart's downtime."""
     global _auto_timer
     _cancel_auto_timer()
-    _auto_timer = threading.Timer(AUTO_LOGOUT_SECONDS, callback)
+    if shift_start is not None:
+        elapsed = (datetime.now() - shift_start).total_seconds()
+        remaining = max(0, AUTO_LOGOUT_SECONDS - elapsed)
+    else:
+        remaining = AUTO_LOGOUT_SECONDS
+    _auto_timer = threading.Timer(remaining, callback)
     _auto_timer.daemon = True
     _auto_timer.start()
-    log("Auto-logout timer started (9h)")
+    log(f"Auto-logout timer started (remaining={remaining:.0f}s, shift_start={shift_start})")
+
+def get_shift_status():
+    """GRC fix (2026-09-15): ask the server whether this username already has an open
+    shift today (used at startup to resume Phase2 instead of showing Phase1 again,
+    and to base the AUTO_LOGOUT timer on the real shift start). Returns a dict with
+    keys open/status/shift_start, or None if the server could not be reached."""
+    try:
+        r = requests.get(
+            f"{SERVER_URL}/api/shift-status",
+            params={"username": USERNAME},
+            headers={"X-API-Key": API_KEY},
+            timeout=5, verify=False
+        )
+        if r.status_code == 200:
+            d = r.json()
+            if d.get("shift_start"):
+                d["shift_start"] = datetime.fromisoformat(d["shift_start"])
+            return d
+        log(f"shift-status: HTTP {r.status_code} for username={USERNAME}")
+    except Exception as e:
+        log(f"shift-status error: {e}")
+    return None
 
 class Phase1Kiosk:
     def __init__(self, on_shift_callback):
         self.root = tk.Tk()
         self.on_shift_callback = on_shift_callback
+        self._shift_start_now = None
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -827,6 +859,9 @@ class Phase1Kiosk:
         note = ""
         if status == "EMERGENCY":
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
+        # GRC fix (2026-09-15): capture the ON_SHIFT timestamp so Phase2 can base the
+        # AUTO_LOGOUT timer on the real shift start instead of Phase2's own construction time.
+        self._shift_start_now = datetime.now() if status == "ON_SHIFT" else None
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             tok("st-good-solid") if ok else tok("st-warn-solid"))
@@ -841,7 +876,7 @@ class Phase1Kiosk:
             log("Phase1 ON_SHIFT: closing fullscreen")
             try: self.root.destroy()
             except Exception: pass
-            self.on_shift_callback()
+            self.on_shift_callback(self._shift_start_now)
         elif status == "SICK_LEAVE":
             _cancel_auto_timer(); log("Phase1 SICK_LEAVE: locking")
             self._exit(); time.sleep(0.5); lock_workstation()
@@ -882,8 +917,9 @@ class Phase1Kiosk:
         self.root.mainloop()
 
 class Phase2Widget:
-    def __init__(self):
+    def __init__(self, shift_start=None):
         self.root = tk.Tk()
+        self.shift_start = shift_start
         self.buttons_visible = True
         self._drag_x = 0
         self._drag_y = 0
@@ -994,7 +1030,7 @@ class Phase2Widget:
             pass
 
     def _start_auto_timer(self):
-        _start_auto_timer(lambda: self.root.after(0, self.trigger_auto_logout))
+        _start_auto_timer(lambda: self.root.after(0, self.trigger_auto_logout), shift_start=self.shift_start)
 
     def _on_button(self, status):
         if status == "PAUSE":
@@ -1075,12 +1111,22 @@ class Phase2Widget:
         log(f"Phase2 widget started: {USERNAME} @ {HOSTNAME}")
         self.root.mainloop()
 
-def start_phase2():
-    Phase2Widget().run()
+def start_phase2(shift_start=None):
+    Phase2Widget(shift_start=shift_start).run()
 
 if __name__ == "__main__":
     mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "ShiftKioskMutex_v21")
     if ctypes.windll.kernel32.GetLastError() == 183:
         log("Already running"); sys.exit(0)
     log(f"Kiosk v2.1.1 started: {USERNAME} @ {HOSTNAME}")
-    Phase1Kiosk(on_shift_callback=start_phase2).run()
+    # GRC fix (2026-09-15): check the server for an already-open shift for this agent
+    # today before showing Phase1. This is what makes the kiosk resume Phase2 (instead
+    # of showing the ON_SHIFT/etc. buttons again and writing a duplicate ON_SHIFT) after
+    # a Windows Update restart where an open shift already exists server-side.
+    status = get_shift_status()
+    if status and status.get("open"):
+        log(f"Startup: open shift found server-side (status={status.get('status')}, "
+            f"shift_start={status.get('shift_start')}); resuming Phase2 without new ON_SHIFT")
+        start_phase2(shift_start=status.get("shift_start"))
+    else:
+        Phase1Kiosk(on_shift_callback=start_phase2).run()
