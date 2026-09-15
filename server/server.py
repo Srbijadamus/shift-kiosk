@@ -2346,7 +2346,7 @@ function renderLive(agents){
     else if(a.attendance_status==='PAUSE')tr.className='pause-row';
     else if(a.attendance_status==='NOT_CHECKED_IN')tr.className='not-checked-row';
 
-    const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):'--';
+    const checkin=a.checkin_time?new Date(a.checkin_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit',second:'2-digit'}):'--';
     const checkout=a.checkout_time?new Date(a.checkout_time).toLocaleTimeString(locale(),{hour:'2-digit',minute:'2-digit'}):
       (a.attendance_status==='ACTIVE'?'<em style="color:rgb(var(--text-secondary))">'+t('s_active')+'</em>':'--');
 
