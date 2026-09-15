@@ -127,7 +127,7 @@ Server-side status codes (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LO
 
 ### `/dashboard` — Live Dashboard
 
-The main supervisor view. Contains four tabs:
+The supervisor view uses the **WorkForce Pulse** web design system: a 248 px collapsible dark sidebar, compact page-aware topbar, attribution strip, and a scrollable content area with page headings, filter panels and dense tables. On smaller screens the sidebar becomes an accessible menu drawer. All eight existing views remain available, grouped into Operations, WIC Management and Administration:
 
 #### Live / Anwesenheit (Live Attendance)
 Real-time attendance table for all active agents, updated via WebSocket with a 60-second polling fallback. Shows each agent's check-in time, time on shift, check-out time, current status, and notes. Supports:
@@ -146,6 +146,20 @@ Upload a WIC Shift Plan Excel file (`.xlsx`) to bulk-import or update agent reco
 
 #### Audit / Protokoll (Audit Log)
 Read-only log of all manual actions (supervisor check-ins, logouts, emergency acknowledgements) with timestamp, agent name, action type, and who performed it.
+
+#### WIC Coverage
+Date and WIC-center selection, per-agent check-in/check-out and coverage, with Excel export.
+
+#### WIC Agents
+Searchable MAIN, BACKUP and REGIONAL assignments, opening hours, presence indicators and keyboard-accessible agent-detail popovers.
+
+#### WIC Attendance
+Date-range and center filters, agent/center grouping, worked and pause durations, CSV and XLSX exports.
+
+#### Hours Report
+Date-range and TL filters, days worked, total/average hours and auto-logouts. The separate Logout Audit section retains SELF/MANUAL/AUTO/OPEN filters, clickable KPIs, threshold/invalid markers and CSV/XLSX exports.
+
+Manual check-in location selection, check-in/logout/emergency confirmations and WIC-center editing use themed dialogs with keyboard focus management and Escape/cancel support. Import/Admin includes `.xlsx` upload, the existing template download and per-import results; import and all administrative actions still use the existing authenticated endpoints.
 
 ---
 
@@ -177,7 +191,27 @@ All three filters stack (AND logic). Clear the field to remove a filter.
 
 ## Theme
 
-The dashboard supports **dark mode** (default) and **light mode**. Click the **☀️ Hell / 🌙 Dunkel** button in the top navigation bar to toggle. The choice is saved in `localStorage` under the key `kiosk_theme`.
+The dashboard supports **dark mode** (default) and **light mode** through the Hell/Light and Dunkel/Dark segmented controls in the topbar. The choice is saved as `kiosk_theme`; DE/EN is saved as `dash_lang`, and desktop sidebar collapse as `kiosk_sidebar_collapsed`.
+
+The sidebar uses independent dark `--nav-*` tokens in both content themes. Space-separated RGB tokens, Segoe UI Variable Text/Segoe UI, Cascadia Mono, neutral primary actions, 12 px table data and large KPI values follow the current WorkForce Pulse system. The bright `--signal-live` heartbeat remains separate from semantic good/covered colors. Live status cards appear on Live; logout-audit cards appear in Hours Report. Emergency/reconnect banners remain visible across views. Reduced-motion preferences are respected.
+
+Everything remains embedded in `DASHBOARD_HTML` in `server/server.py`: no React build, external assets, or runtime dependency on the reference `C:\GSDDashboard` checkout. The web redesign does not change the desktop kiosk, database/API, installers or deployment configuration.
+
+### Offline dashboard checks
+
+`python scripts\validate_dashboard.py` parses Python without importing the server (and therefore without `db_init()`), checks unique dashboard IDs and uses `node --check` on the **evaluated** embedded JavaScript.
+
+For browser regression, use an installed Playwright package and Microsoft Edge:
+
+```powershell
+python scripts\validate_dashboard.py --output "$env:TEMP\shiftkiosk-ui-check"
+# If Playwright is installed outside this checkout, set NODE_PATH to that installation's node_modules.
+node scripts\test_dashboard.cjs "$env:TEMP\shiftkiosk-ui-check"
+```
+
+The browser script intercepts every HTTP request and replaces WebSocket traffic with local fixtures. It checks all eight views in DE/EN, both themes, desktop/mobile, keyboard navigation, dialogs, manual/admin/import actions, exports and reconnect behavior. Screenshots are written only to the supplied output directory. It never starts `server.py`, connects to SQL or changes real attendance data.
+
+Source changes become live only after the authorized `ShiftKioskServer` scheduled-task restart described above; an offline preview is not a deployment.
 
 ---
 

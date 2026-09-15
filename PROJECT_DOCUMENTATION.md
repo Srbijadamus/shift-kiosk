@@ -244,26 +244,37 @@ Lokacija: server.py linija 862–878.
 
 ### 4.6 Dashboard — tabovi i funkcionalnost
 
-Dashboard HTML/CSS/JS je ugrađen u `server.py` kao Python string `DASHBOARD_HTML` koji počinje na **liniji 884** i završava na **liniji 1571**.
+Dashboard HTML/CSS/JS je ugrađen u `server/server.py` kao Python string `DASHBOARD_HTML`, koji ruta `/dashboard` vraća bez posebnog frontend builda. **Web prikaz ažuriran 2026-09-15:** prenet je aktuelni WorkForce Pulse vizuelni sistem iz `C:\GSDDashboard\documentation\BLUEPRINT_DESIGN.md`, `Frontend\src\styles\tokens.css` i aktuelnih shell/sidebar/topbar/KPI/table komponenti. Referentni projekat je samo čitan; nije runtime zavisnost. Stare linijske reference za ovaj UI više nisu važeće.
 
 | Tab | ID | Sadržaj |
 |---|---|---|
-| **Live / Anwesenheit** | `#live` | Tabela svih aktivnih agenata, real-time via WebSocket; filter TL, status, agent ime; ručni check-in/logout; emergency acknowledge |
-| **Schicht / Uebersicht** | `#summary` | Dnevni summary po agentu: start, end, trajanje, auto-logout flag; CSV export |
-| **Import / Admin** | `#import` | Upload `.xlsx` za bulk import agenata; lista agenata sa edit; CRUD za WIC centre |
-| **Audit / Protokoll** | `#audit` | Read-only log `manual_actions` |
-| **WIC Coverage / WIC-Bericht** | `#wic` | Date picker + WIC centar dropdown; tabela coverage; Excel export (zelena/crvena) |
+| **Live / Anwesenheit** | `#tab-live` | Šest status KPI kartica, tabela agenata, WebSocket/polling; TL/status/ime filteri; ručni check-in/logout i emergency acknowledge |
+| **Shift Summary** | `#tab-summary` | Period/TL filteri, dnevni start/end/trajanje/auto-logout i CSV export |
+| **Import / Admin** | `#tab-import` | `.xlsx` upload, template download i rezultat importa; lista agenata sa TL/inactive filterima; CRUD WIC centara |
+| **Audit Log** | `#tab-audit` | Read-only log `manual_actions` |
+| **WIC Coverage** | `#tab-wic` | Datum + WIC centar, coverage tabela i Excel export |
+| **WIC Agents** | `#tab-wicagents` | Pretraga grada/agenta, MAIN/BACKUP/REGIONAL, radno vreme i detalji prisustva |
+| **WIC Attendance** | `#tab-wicreport` | Period/centar, prikaz po agentu ili centru, trajanje/pauza, CSV/XLSX |
+| **Hours Report** | `#tab-worked` | Period/TL, radni dani i sati; Logout Audit KPI/filteri SELF/MANUAL/AUTO/OPEN, invalid/threshold oznake, CSV/XLSX |
 
 **Live tab filteri** (stackuju se AND logikom):
 - TL Filter — `select#tlFilter`, exact match `team_leader`
 - Status — `select#statusFilter`, exact match `attendance_status`
 - Agent — `input#agentFilter`, case-insensitive substring match `full_name`
 
-**Counter tiles** (gornji red): klik = brzi status filter.
+**Raspored:** sidebar od 248 px (sklopljen 64 px) sa Operations/WIC/Administration grupama, topbar od 56 px sa nazivom aktivnog prikaza, satom, DE/EN, light/dark, mute i refresh kontrolama; sačuvana autorska linija; sadržaj sa naslovom, opisom, filter panelima i tabelama. Na mobilnom sidebar postaje drawer. Navigacija koristi postojeće `tab-btn-*` ID-jeve, a ne indeks u DOM redosledu.
 
-**Dark/Light mode**: toggle dugme `#themeBtn`, čuva se u `localStorage['kiosk_theme']`.
+**Counter tiles:** na Live prikazu, klik = brzi status filter. Hours Report ima zasebne Logout Audit KPI kartice. Emergency/reconnect upozorenja ostaju vidljiva nezavisno od aktivnog taba; emergency signal se ne skriva TL/status/ime filterom.
 
-**JS fetch zaštita** (linija ~1557 i ~1386):
+**Tema i tipografija:** space-separated RGB tokeni; neutralne primary akcije; Segoe UI Variable Text/Segoe UI i Cascadia Mono; body 14/22 px, tabela 12 px, veliki KPI brojevi; radius 4/6/8/12/16/20. Tamni `--nav-*` ostaje nezavisan od content teme. `--signal-live` nije status good boja.
+
+**Preference:** `#btnLight` / `#btnDark` čuvaju `localStorage['kiosk_theme']` (dark podrazumevano); `#btnDE` / `#btnEN` čuvaju `dash_lang`; collapse čuva `kiosk_sidebar_collapsed`. Postojeći `?theme=`, `?tab=` i `?filter=` linkovi ostaju podržani.
+
+**Dijalozi:** tematski native `dialog` za lokaciju, potvrdu ručnih akcija i WIC edit; Escape/cancel i upravljanje fokusom. Popover detalja agenta radi tastaturom i ostaje unutar viewporta. Import forma koristi postojeći multipart endpoint i prikazuje brojeve i greške iz API odgovora.
+
+**Bezbedna provera UI:** `scripts\validate_dashboard.py` parsira AST i izdvaja evaluirani HTML/JS bez importa servera ili `db_init()`. `scripts\test_dashboard.cjs` koristi lokalne HTTP/WebSocket fixtures u Playwright/Edge za svih osam prikaza, DE/EN, obe teme, desktop/mobile i akcije; ne šalje stvarne attendance/admin izmene. Komande su u README. Promena izvornog stringa postaje vidljiva na serviranom `/dashboard` tek nakon odobrenog restarta postojećeg scheduled taska; offline provera nije deployment.
+
+**JS fetch zaštita**:
 ```javascript
 fetch('/api/attendance',...).then(r=>r.json())
   .then(d=>{if(Array.isArray(d)){allAgents=d;renderLive(d);updateCounters(d);}})

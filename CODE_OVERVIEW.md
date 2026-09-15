@@ -33,7 +33,7 @@
 | `db_get_wic_coverage(date, wic_id)` | function | Returns all agents with checkin/checkout for `date` and per-agent `covered` bool; returns `None` if WIC center not found |
 | `manager` | instance | Singleton `ConnectionManager` used by all endpoints |
 | `app` | FastAPI instance | The main application object with CORS middleware and all routes |
-| `DASHBOARD_HTML` | string | ~500-line self-contained HTML/CSS/JS dashboard served at `/dashboard` |
+| `DASHBOARD_HTML` | string | Self-contained WorkForce Pulse-style HTML/CSS/JS supervisor dashboard served at `/dashboard`; eight views, no frontend build or reference-checkout runtime dependency |
 
 **API routes registered:**
 
@@ -66,6 +66,16 @@
 | GET | `/api/agents-template` | None | Download blank agent import template |
 | WS | `/ws` | None | WebSocket for live dashboard push |
 | GET | `/dashboard` | None | Serve the supervisor HTML dashboard |
+
+---
+
+### Dashboard presentation and verification
+
+The embedded UI uses the current Pulse RGB tokens, an independent dark navigation sidebar (248/64 px), a 56 px topbar, attribution strip and responsive scrollable page shell. `initShell()` mounts existing navigation controls into Operations/WIC/Administration groups without changing their IDs; `switchTab()` selects by ID rather than DOM order. Live counters, Hours Report logout KPIs, filter panels, tables, badges and dialogs share the token system.
+
+`setMobileNav()` handles the small-screen drawer and background focus isolation. `confirmAction()` and `showLocationModal()` use native themed dialogs; WIC-center editing uses `dialog#wicForm`. `importAgents()` posts multipart `.xlsx` data to the existing import route. Language/theme storage, WebSocket/polling, token refresh and existing report/export/action endpoints are retained.
+
+`scripts/validate_dashboard.py` extracts the evaluated string using Python AST (never imports the server) and checks JavaScript syntax and HTML IDs. `scripts/test_dashboard.cjs` runs an offline Playwright/Edge regression with intercepted HTTP/WebSocket fixtures and screenshot output; see README for invocation. No production server restart is part of either check.
 
 ---
 
