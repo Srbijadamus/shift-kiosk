@@ -112,7 +112,7 @@ STRINGS = {
         "feedback_ok":               "Gesendet",
         "feedback_offline":          "Offline — lokal gespeichert",
         # Auto-logout overlay body text
-        "autologout_body":           "Sie arbeiten seit 9 Stunden.\nIhre Sitzung wird automatisch beendet.",
+        "autologout_body":           "Sie arbeiten seit 11 Stunden.\nIhre Sitzung wird automatisch beendet.",
         # Queue indicator
         "queue_pending":             "  {n} ausstehend – erneuter Versuch läuft",
         # Pause button — Phase1 grid and Phase2 widget
@@ -192,7 +192,7 @@ STRINGS = {
         "feedback_ok":               "Submitted",
         "feedback_offline":          "Offline — saved locally",
         # Auto-logout overlay body text
-        "autologout_body":           "You have been working for 9 hours.\nYour session will end automatically.",
+        "autologout_body":           "You have been working for 11 hours.\nYour session will end automatically.",
         # Queue indicator
         "queue_pending":             "  {n} pending — retrying...",
         # Pause button — Phase1 grid and Phase2 widget
@@ -771,7 +771,7 @@ def _unhook():
     except Exception:
         pass
 
-AUTO_LOGOUT_SECONDS = 9 * 3600
+AUTO_LOGOUT_SECONDS = 11 * 3600
 WARNING_SECONDS     = 30
 _auto_timer = None
 
@@ -783,8 +783,8 @@ def _cancel_auto_timer():
     _auto_timer = None
 
 def _start_auto_timer(callback, shift_start=None):
-    """GRC fix (2026-09-15): base the 9h AUTO_LOGOUT timer on the real shift start
-    (from the server, when known) instead of always starting a fresh 9h countdown
+    """GRC fix (2026-09-15): base the 11h AUTO_LOGOUT timer on the real shift start
+    (from the server, when known) instead of always starting a fresh 11h countdown
     from process start -- otherwise a Windows Update restart resets the timer and
     silently extends the effective auto-logout point by the restart's downtime."""
     global _auto_timer
@@ -890,9 +890,6 @@ class Phase1Kiosk:
         host_lbl.pack(fill="x", pady=(6, 0))
         clock_panel = tk.Frame(rail, bg=tok("nav-surface"))
         clock_panel.pack(side="bottom", fill="x", padx=20, pady=24)
-        self.clock_lbl = tk.Label(clock_panel, text="", font=(MONO_FONT, -30, "bold"),
-                                  bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w")
-        self.clock_lbl.pack(fill="x")
         self.date_lbl = tk.Label(clock_panel, text="", font=(UI_FONT, -12),
                                  bg=tok("nav-surface"), fg=tok("nav-muted"),
                                  anchor="w", justify="left", wraplength=208)
@@ -1013,7 +1010,6 @@ class Phase1Kiosk:
                 self._clock_after = None
                 return
             now = datetime.now()
-            self.clock_lbl.config(text=now.strftime("%H:%M:%S"))
             self.date_lbl.config(text=now.strftime("%A, %d. %B %Y"))
             n = len(queue_load())
             self.queue_lbl.config(text=t("queue_pending").format(n=n) if n else "")
@@ -1114,6 +1110,7 @@ class Phase2Widget:
     def __init__(self, shift_start=None):
         self.root = tk.Tk()
         self.shift_start = shift_start
+        self._shift_start_effective = shift_start or datetime.now()
         self.buttons_visible = True
         self._drag_x = 0
         self._drag_y = 0
@@ -1162,7 +1159,7 @@ class Phase2Widget:
         main_frame.grid_rowconfigure(1, weight=1)
         clock_frame = tk.Frame(main_frame, bg=tok("nav-surface"))
         clock_frame.grid(row=1, column=0, sticky="nsew")
-        self.clock_time_lbl = tk.Label(clock_frame, text="--:--:--",
+        self.clock_time_lbl = tk.Label(clock_frame, text="0h 00m",
             font=(MONO_FONT, -30, "bold"), bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="center", cursor="fleur")
         self.clock_time_lbl.pack(side="top", fill="x", pady=(16,0))
         self.clock_date_lbl = tk.Label(clock_frame, text="",
@@ -1229,9 +1226,11 @@ class Phase2Widget:
             return
         try:
             now = datetime.now()
-            self.clock_time_lbl.config(text=now.strftime("%H:%M:%S"))
+            elapsed_min = int((now - self._shift_start_effective).total_seconds() // 60)
+            elapsed_min = max(0, elapsed_min)
+            self.clock_time_lbl.config(text=f"{elapsed_min // 60}h {elapsed_min % 60:02d}m")
             self.clock_date_lbl.config(text=now.strftime("%d.%m.%Y"))
-            self._clock_after = self.root.after(1000, self.update_clock)
+            self._clock_after = self.root.after(60000, self.update_clock)
         except Exception:
             self._clock_after = None
 
