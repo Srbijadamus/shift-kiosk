@@ -113,6 +113,11 @@ STRINGS = {
         "feedback_offline":          "Offline — lokal gespeichert",
         # Auto-logout overlay body text
         "autologout_body":           "Sie arbeiten seit 11 Stunden.\nIhre Sitzung wird automatisch beendet.",
+        # Shift-duration reminder popups
+        "reminder_3h":               "Du arbeitest seit 3 Stunden. Denk an eine kurze Pause.",
+        "reminder_6h":               "Du arbeitest seit 6 Stunden. Bitte mache jetzt deine Pause (mind. 30 Min.).",
+        "reminder_8h":               "Du arbeitest seit 8 Stunden. Bitte plane dein Schichtende.",
+        "reminder_ok":                "OK",
         # Queue indicator
         "queue_pending":             "  {n} ausstehend – erneuter Versuch läuft",
         # Pause button — Phase1 grid and Phase2 widget
@@ -193,6 +198,11 @@ STRINGS = {
         "feedback_offline":          "Offline — saved locally",
         # Auto-logout overlay body text
         "autologout_body":           "You have been working for 11 hours.\nYour session will end automatically.",
+        # Shift-duration reminder popups
+        "reminder_3h":               "You have been working for 3 hours. Remember to take a short break.",
+        "reminder_6h":               "You have been working for 6 hours. Please take your break now (min. 30 min).",
+        "reminder_8h":               "You have been working for 8 hours. Please plan the end of your shift.",
+        "reminder_ok":                "OK",
         # Queue indicator
         "queue_pending":             "  {n} pending — retrying...",
         # Pause button — Phase1 grid and Phase2 widget
@@ -1118,31 +1128,29 @@ class Phase2Widget:
         self._paused = False
         self.pause_btn = None
         self._clock_after        = None
-        self._keep_on_top_after  = None
         self._action_after       = None
+        self._reminder_timers    = []
         self._setup_window()
         self._build_ui()
         self._bind_exit()
         self._start_auto_timer()
+        self._start_reminder_timers()
+
+    # Compact Phase2 window dimensions (expanded / collapsed / height).
+    _W_EXP = 560
+    _W_COL = 140
+    _H     = 92
 
     def _setup_window(self):
         r = self.root
         sw = r.winfo_screenwidth(); sh = r.winfo_screenheight()
-        W, H = 760, 128
+        W, H = self._W_EXP, self._H
         r.title(t("window_title")); r.configure(bg=tok("surface-raised"))
-        r.overrideredirect(True); r.attributes("-topmost", True)
+        # Normal top-level window: taskbar entry + minimize button, no "always on top".
         r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.geometry(f"{W}x{H}+{(sw-W)//2}+{sh-H-40}")
         r.resizable(False, False)
         r.report_callback_exception = _tk_report_error
-        def keep_on_top():
-            try:
-                r.attributes("-topmost", True)
-                r.lift()
-                self._keep_on_top_after = r.after(3000, keep_on_top)
-            except Exception:
-                self._keep_on_top_after = None
-        keep_on_top()
         self.warn_win = None
 
     def _build_ui(self):
@@ -1151,20 +1159,20 @@ class Phase2Widget:
                               highlightthickness=1, highlightbackground=tok("border-default"))
         main_frame.pack(fill="both", expand=True)
         credit_lbl = tk.Label(main_frame, text=t("credit_line"), bg=tok("surface-sunken"),
-                              fg=tok("text-tertiary"), font=(UI_FONT, -11), anchor="w",
-                              padx=12, pady=4)
+                              fg=tok("text-tertiary"), font=(UI_FONT, -8), anchor="w",
+                              padx=8, pady=2)
         credit_lbl.grid(row=0, column=0, columnspan=3, sticky="ew")
-        main_frame.grid_columnconfigure(0, minsize=176)
+        main_frame.grid_columnconfigure(0, minsize=128)
         main_frame.grid_columnconfigure(2, weight=1)
         main_frame.grid_rowconfigure(1, weight=1)
         clock_frame = tk.Frame(main_frame, bg=tok("nav-surface"))
         clock_frame.grid(row=1, column=0, sticky="nsew")
         self.clock_time_lbl = tk.Label(clock_frame, text="0h 00m",
-            font=(MONO_FONT, -30, "bold"), bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="center", cursor="fleur")
-        self.clock_time_lbl.pack(side="top", fill="x", pady=(16,0))
+            font=(MONO_FONT, -20, "bold"), bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="center", cursor="fleur")
+        self.clock_time_lbl.pack(side="top", fill="x", pady=(10,0))
         self.clock_date_lbl = tk.Label(clock_frame, text="",
-            font=(UI_FONT, -12), bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="center", cursor="fleur")
-        self.clock_date_lbl.pack(side="top", fill="x", pady=(4,12))
+            font=(UI_FONT, -9), bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="center", cursor="fleur")
+        self.clock_date_lbl.pack(side="top", fill="x", pady=(2,8))
         self.update_clock()
         for w in (self.clock_time_lbl, self.clock_date_lbl, clock_frame):
             w.bind("<ButtonPress-1>",   self._drag_start)
@@ -1173,7 +1181,7 @@ class Phase2Widget:
         self.separator = tk.Frame(main_frame, bg=tok("nav-border"), width=1)
         self.separator.grid(row=1, column=1, sticky="ns")
         self.btn_frame = tk.Frame(main_frame, bg=tok("surface-raised"))
-        self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=12, pady=16)
+        self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=6, pady=8)
         for i, (label_key, style, status) in enumerate([
             ("btn_sick_leave_widget", "warning", "SICK_LEAVE"),
             ("btn_emergency_widget",  "danger",  "EMERGENCY"),
@@ -1181,8 +1189,9 @@ class Phase2Widget:
             ("btn_off_widget",        "primary", "OFF"),
         ]):
             btn = _pulse_button(self.btn_frame, t(label_key), lambda s=status: self._on_button(s),
-                                style=style, wraplength=104)
-            btn.grid(row=0, column=i, padx=(0, 8 if i < 3 else 0), sticky="nsew")
+                                style=style, wraplength=78)
+            btn.configure(font=(UI_FONT, -9), padx=6, pady=3)
+            btn.grid(row=0, column=i, padx=(0, 5 if i < 3 else 0), sticky="nsew")
             self.btn_frame.grid_columnconfigure(i, weight=1, uniform="actions")
             self.btn_frame.grid_rowconfigure(0, weight=1)
             if status == "PAUSE":
@@ -1208,14 +1217,14 @@ class Phase2Widget:
             try:
                 self.btn_frame.grid_remove()
                 self.separator.grid_remove()
-                self.root.geometry("178x128")
+                self.root.geometry(f"{self._W_COL}x{self._H}")
             except Exception as e:
                 log(f"TOGGLE ERROR: {e}")
         else:
             try:
                 self.separator.grid(row=1, column=1, sticky="ns")
-                self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=12, pady=16)
-                self.root.geometry("760x128")
+                self.btn_frame.grid(row=1, column=2, sticky="nsew", padx=6, pady=8)
+                self.root.geometry(f"{self._W_EXP}x{self._H}")
             except Exception as e:
                 log(f"TOGGLE ERROR: {e}")
         self.buttons_visible = not self.buttons_visible
@@ -1239,6 +1248,70 @@ class Phase2Widget:
             if self.root.winfo_exists():
                 self.root.after(0, self.trigger_auto_logout)
         _start_auto_timer(_trigger, shift_start=self.shift_start)
+
+    # (seconds since shift start, string key) — 3h, 6h and 8h reminder popups.
+    REMINDER_OFFSETS = (
+        (3 * 3600, "reminder_3h"),
+        (6 * 3600, "reminder_6h"),
+        (8 * 3600, "reminder_8h"),
+    )
+
+    def _start_reminder_timers(self):
+        """Schedule the 3h/6h/8h reminder popups against the real shift start
+        (server-provided when known), so they fire once per shift and reminders
+        already passed at process start (e.g. after a restart) are not re-shown."""
+        base = self.shift_start or datetime.now()
+        elapsed = (datetime.now() - base).total_seconds()
+        for seconds, key in self.REMINDER_OFFSETS:
+            remaining = seconds - elapsed
+            if remaining <= 0:
+                continue
+            timer = threading.Timer(remaining, self._trigger_reminder, args=(key,))
+            timer.daemon = True
+            timer.start()
+            self._reminder_timers.append(timer)
+        log(f"Reminder timers scheduled: {[k for _, k in self.REMINDER_OFFSETS]}")
+
+    def _trigger_reminder(self, key):
+        if self.root.winfo_exists():
+            self.root.after(0, lambda: self._show_reminder(t(key)))
+
+    def _cancel_reminder_timers(self):
+        for timer in self._reminder_timers:
+            try: timer.cancel()
+            except Exception: pass
+        self._reminder_timers = []
+
+    def _show_reminder(self, message):
+        self._restore_window()
+        win = tk.Toplevel(self.root)
+        win.title(t("window_title"))
+        win.configure(bg=tok("surface-raised"))
+        win.resizable(False, False)
+        win.protocol("WM_DELETE_WINDOW", lambda: None)
+        win.attributes("-topmost", True)
+        tk.Label(win, text=message, font=(UI_FONT, -13), bg=tok("surface-raised"),
+                 fg=tok("text-primary"), wraplength=340, justify="center",
+                 padx=24, pady=18).pack()
+        tk.Button(win, text=t("reminder_ok"), command=win.destroy, font=(UI_FONT, -11, "bold"),
+                  bg=tok("action-solid"), fg=tok("action-fg"), relief="flat", bd=0,
+                  padx=18, pady=6, cursor="hand2").pack(pady=(0, 18))
+        win.update_idletasks()
+        sw = win.winfo_screenwidth(); sh = win.winfo_screenheight()
+        w = win.winfo_width(); h = win.winfo_height()
+        win.geometry(f"+{(sw - w) // 2}+{(sh - h) // 2}")
+        win.lift(); win.focus_force()
+
+    def _restore_window(self):
+        """Bring Phase2 to the foreground, restoring it from the taskbar if minimized."""
+        try:
+            if self.root.state() == "iconic":
+                self.root.deiconify()
+            self.root.lift()
+            self.root.attributes("-topmost", True)
+            self.root.after(200, lambda: self.root.attributes("-topmost", False))
+        except Exception:
+            pass
 
     def _on_button(self, status):
         if status == "PAUSE":
@@ -1283,6 +1356,7 @@ class Phase2Widget:
             log("Phase2 EMERGENCY: locking"); self._exit(); time.sleep(0.5); lock_workstation()
 
     def trigger_auto_logout(self):
+        self._restore_window()
         sw = self.root.winfo_screenwidth(); sh = self.root.winfo_screenheight()
         self.warn_win = tk.Toplevel(self.root)
         self.warn_win.overrideredirect(True); self.warn_win.attributes("-topmost", True)
@@ -1306,12 +1380,13 @@ class Phase2Widget:
         self._exit(); time.sleep(0.5); lock_workstation()
 
     def _cancel_all_afters(self):
-        for attr in ("_clock_after", "_keep_on_top_after", "_action_after"):
+        for attr in ("_clock_after", "_action_after"):
             after_id = getattr(self, attr, None)
             if after_id:
                 try: self.root.after_cancel(after_id)
                 except Exception: pass
             setattr(self, attr, None)
+        self._cancel_reminder_timers()
 
     def _bind_exit(self):
         self.root.bind("<Control-Shift-Alt-a>", lambda e: self._supervisor_exit())

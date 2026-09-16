@@ -50,7 +50,7 @@ The prepared `deploy\Files\` and `KIOSK_PACKAGE\Files\` copies have these exact 
 
 | File | Size (bytes) | SHA-256 |
 |---|---:|---|
-| `main_kiosk.py` | 60066 | `818846defc569bde963ad439a1767622c6cce1566c48b98f00fa9c728939340a` |
+| `main_kiosk.py` | 63807 | `283E2F3E33E551380574BCC54C2E1BDBA2E6F66DA3ECA786252DF732AEA2D9C6` |
 | `theme.py` | 2819 | `01e588b79b98c4d7612e4907587ed755ea3d6aa426f8ab2ea5a39feefd6da8f1` |
 
 Verify the transferred files in PowerShell before running the installer:
