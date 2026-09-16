@@ -44,14 +44,14 @@ KIOSK\
 
 `C:\ShiftKiosk\vendor\` is **not** in the transfer — the installer creates it at runtime via `pip install --target`. Do not copy vendor manually.
 
-#### Expected kiosk files — WorkForce Pulse package, 2026-09-15
+#### Expected kiosk files — WorkForce Pulse package, 2026-09-16
 
 The prepared `deploy\Files\` and `KIOSK_PACKAGE\Files\` copies have these exact sizes and SHA-256 values:
 
 | File | Size (bytes) | SHA-256 |
 |---|---:|---|
-| `main_kiosk.py` | 57091 | `6fdf29d82c32215504a827228463894255035845729ecee3b7b328c8f22b6418` |
-| `theme.py` | 2749 | `4dda182e05cfe23b02956af42a1a697e2cd555fe884a87bad3b5241dfa883b1e` |
+| `main_kiosk.py` | 60115 | `92a66fe917bb26907aaef41a7cb374a6af4e9c643373bd21a63d5ee64470663b` |
+| `theme.py` | 2819 | `01e588b79b98c4d7612e4907587ed755ea3d6aa426f8ab2ea5a39feefd6da8f1` |
 
 Verify the transferred files in PowerShell before running the installer:
 
@@ -66,6 +66,8 @@ These checksums describe the prepared files' raw bytes; editor or Git checkout l
 The existing `ShiftKiosk_Install_T31561.zip` has **not** been rebuilt with this package; do not use that ZIP for this version.
 
 The desktop UI now uses the WorkForce Pulse dashboard's colors, fonts and visual structure. All existing buttons and DE/EN texts remain.
+The Phase1 action cards use the dashboard's KPI card pattern (dark card, coloured top border) with solid status-coloured buttons: green **Start Shift**, amber sick leave, neutral pause, red emergency.
+The Phase1 layout is derived from the real window width at runtime, so all four cards stay fully visible at 1366, 1024 and 800 px and on displays with Windows scaling; below roughly 760 px of content width the cards re-flow into two rows.
 At startup, if `/api/shift-status` confirms an **open shift**, the agent goes directly to the **Phase2 widget**, without another ON_SHIFT event; the auto-logout timer uses the recorded shift start.
 With no open shift, or if the startup status lookup fails, the kiosk shows Phase1.
 

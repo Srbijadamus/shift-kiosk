@@ -320,8 +320,10 @@ def _pulse_button(parent, text, command, style="default", wraplength=190):
     colors = {
         "default": ("surface-raised", "text-primary", "border-default", "surface-hover"),
         "primary": ("action-solid", "action-fg", "action-solid", "action-solid-hover"),
-        "warning": ("st-warn-bg", "st-warn-fg", "st-warn-bd", "st-warn-bg"),
-        "danger": ("st-crit-bg", "st-crit-fg", "st-crit-bd", "st-crit-bg"),
+        "good": ("st-good-solid", "text-inverse", "st-good-solid", "st-good-fg"),
+        "warning": ("st-warn-solid", "text-inverse", "st-warn-solid", "st-warn-fg"),
+        "danger": ("st-crit-solid", "text-inverse", "st-crit-solid", "st-crit-fg"),
+        "neutral": ("st-neutral-mid", "text-primary", "st-neutral-solid", "st-neutral-solid"),
     }
     bg, fg, border, hover = colors[style]
     return tk.Button(
@@ -856,6 +858,19 @@ class Phase1Kiosk:
         rail = tk.Frame(r, bg=tok("nav-surface"), width=rail_width)
         rail.pack(side="left", fill="y")
         rail.pack_propagate(False)
+
+        def _rail_resize(event):
+            if event.widget is not r:
+                return  # a toplevel binding also receives child <Configure> events
+            width = 248 if event.width >= 1200 else (208 if event.width >= 1000 else 176)
+            if getattr(self, "_rail_width", None) == width:
+                return
+            self._rail_width = width
+            rail.configure(width=width)
+            for widget in rail_wrapped:
+                widget.configure(wraplength=width - 40)
+        rail_wrapped = []
+        r.bind("<Configure>", _rail_resize)
         brand = tk.Frame(rail, bg=tok("nav-surface"), height=56)
         brand.pack(fill="x")
         brand.pack_propagate(False)
@@ -865,12 +880,14 @@ class Phase1Kiosk:
         tk.Frame(rail, bg=tok("nav-border"), height=1).pack(fill="x")
         identity = tk.Frame(rail, bg=tok("nav-surface"))
         identity.pack(fill="x", padx=20, pady=24)
-        tk.Label(identity, text=USERNAME, font=(MONO_FONT, -14),
-                 bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w",
-                 wraplength=208).pack(fill="x")
-        tk.Label(identity, text=HOSTNAME, font=(MONO_FONT, -12),
-                 bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="w",
-                 wraplength=208).pack(fill="x", pady=(6, 0))
+        user_lbl = tk.Label(identity, text=USERNAME, font=(MONO_FONT, -14),
+                            bg=tok("nav-surface"), fg=tok("nav-ink"), anchor="w",
+                            wraplength=208)
+        user_lbl.pack(fill="x")
+        host_lbl = tk.Label(identity, text=HOSTNAME, font=(MONO_FONT, -12),
+                            bg=tok("nav-surface"), fg=tok("nav-muted"), anchor="w",
+                            wraplength=208)
+        host_lbl.pack(fill="x", pady=(6, 0))
         clock_panel = tk.Frame(rail, bg=tok("nav-surface"))
         clock_panel.pack(side="bottom", fill="x", padx=20, pady=24)
         self.clock_lbl = tk.Label(clock_panel, text="", font=(MONO_FONT, -30, "bold"),
@@ -880,6 +897,7 @@ class Phase1Kiosk:
                                  bg=tok("nav-surface"), fg=tok("nav-muted"),
                                  anchor="w", justify="left", wraplength=208)
         self.date_lbl.pack(fill="x", pady=(8, 0))
+        rail_wrapped.extend([user_lbl, host_lbl, self.date_lbl])
 
         column = tk.Frame(r, bg=BG_COLOR)
         column.pack(side="left", fill="both", expand=True)
@@ -890,54 +908,93 @@ class Phase1Kiosk:
                  bg=tok("surface-raised"), fg=TEXT_COLOR, anchor="w"
                  ).pack(fill="both", expand=True, padx=24)
         tk.Frame(column, bg=tok("border-subtle"), height=1).pack(fill="x")
-        tk.Label(column, text=t("credit_line"), font=(UI_FONT, -11),
-                 bg=tok("surface-sunken"), fg=tok("text-tertiary"), anchor="w",
-                 justify="left", wraplength=max(240, sw-rail_width-48), padx=24, pady=4
-                 ).pack(fill="x")
+        credit_lbl = tk.Label(column, text=t("credit_line"), font=(UI_FONT, -11),
+                              bg=tok("surface-sunken"), fg=tok("text-tertiary"), anchor="w",
+                              justify="left", wraplength=240, padx=24, pady=4)
+        credit_lbl.pack(fill="x")
         page = tk.Frame(column, bg=BG_COLOR, padx=24, pady=24)
         page.pack(fill="both", expand=True)
         hdr = tk.Frame(page, bg=BG_COLOR)
         hdr.pack(fill="x")
-        tk.Label(hdr, text=t("subtitle"), font=(UI_FONT, -24, "bold"),
-                 bg=BG_COLOR, fg=TEXT_COLOR, anchor="w",
-                 wraplength=max(240, sw-rail_width-48), justify="left").pack(fill="x")
+        title_lbl = tk.Label(hdr, text=t("subtitle"), font=(UI_FONT, -24, "bold"),
+                             bg=BG_COLOR, fg=TEXT_COLOR, anchor="w",
+                             wraplength=240, justify="left")
+        title_lbl.pack(fill="x")
         self.holiday_lbl = tk.Label(hdr, text="", font=(UI_FONT, -13),
                                     bg=BG_COLOR, fg=tok("st-warn-fg"), padx=16, pady=0,
-                                    anchor="w", wraplength=max(208, sw-rail_width-80))
+                                    anchor="w", wraplength=208)
         self.holiday_lbl.pack(fill="x", pady=(12, 0))
         hdr.update_idletasks()
         hdr_h = hdr.winfo_reqheight()
-        columns = 4 if sw-rail_width >= 960 else 2
-        bw, bh = (sw-rail_width-48-(columns-1)*12)//columns, 104
+        bh = 124
         by = hdr_h + 40
         if by + bh + 60 > sh:
             log(f"LAYOUT: hdr={hdr_h} by={by} bh={bh} sh={sh} — ne staje")
-        actions = tk.Frame(page, bg=BG_COLOR)
-        actions.pack(fill="x", pady=(20, 0))
+        actions = tk.Frame(page, bg=BG_COLOR, height=bh)
+        actions.pack(fill="x", expand=True, pady=(20, 0))
+        cards = []
         for i, (label_key, color, style, status) in enumerate([
-            ("btn_on_shift",   BTN_ON,    "primary", "ON_SHIFT"),
-            ("btn_sick_leave", BTN_SICK,  "default", "SICK_LEAVE"),
-            ("btn_pause",      BTN_PAUSE, "default", "PAUSE"),
+            ("btn_on_shift",   BTN_ON,    "good",    "ON_SHIFT"),
+            ("btn_sick_leave", BTN_SICK,  "warning", "SICK_LEAVE"),
+            ("btn_pause",      BTN_PAUSE, "neutral", "PAUSE"),
             ("btn_emergency",  BTN_EMERG, "danger",  "EMERGENCY"),
         ]):
-            card = tk.Frame(actions, bg=tok("surface-raised"), height=bh,
+            # width=1 so a long label never widens the column: the grid splits the
+            # real width evenly and the label wraps instead of overflowing the screen.
+            card = tk.Frame(actions, bg=tok("surface-raised"), width=1, height=bh,
                             highlightthickness=1, highlightbackground=tok("border-subtle"))
-            card.grid(row=i//columns, column=i%columns, sticky="nsew",
-                      padx=(0, 12 if i%columns < columns-1 else 0), pady=(0, 12))
             card.grid_propagate(False)
             card.pack_propagate(False)
-            actions.grid_columnconfigure(i%columns, weight=1, uniform="actions")
             tk.Frame(card, bg=color, height=3).pack(fill="x")
-            _pulse_button(card, t(label_key), lambda s=status: self._on_button(s),
-                          style=style, wraplength=max(80, bw-56)
-                          ).pack(fill="both", expand=True, padx=16, pady=16)
+            button = _pulse_button(card, t(label_key), lambda s=status: self._on_button(s),
+                                   style=style, wraplength=96)
+            button.configure(font=(UI_FONT, -15, "bold"))
+            button.pack(fill="both", expand=True, padx=12, pady=12)
+            cards.append((card, button))
+        # Re-flow from the real widget width, not from the reported screen size:
+        # with Windows display scaling the window is narrower than winfo_screenwidth().
+        def _reflow(event):
+            if event.widget is not actions:
+                return
+            columns = 4 if event.width >= 760 else 2
+            width = max(96, (event.width - (columns - 1) * 12) // columns)
+            if getattr(self, "_action_layout", None) == (columns, width):
+                return  # idempotent: re-gridding fires <Configure> again
+            self._action_layout = (columns, width)
+            card_h = 208 if columns == 4 else 132
+            for index, (card, button) in enumerate(cards):
+                row, col = index // columns, index % columns
+                card.configure(height=card_h)
+                card.grid(row=row, column=col, sticky="nsew",
+                          padx=(0 if col == 0 else 6, 0 if col == columns - 1 else 6),
+                          pady=(0 if row == 0 else 12, 0))
+                button.configure(wraplength=max(72, width - 64))
+            for index in range(4):
+                actions.grid_columnconfigure(index, weight=1 if index < columns else 0,
+                                             uniform="actions")
+            for index in range(2):
+                actions.grid_rowconfigure(index, weight=1, minsize=card_h if index * columns < 4 else 0)
+            actions.configure(height=card_h if columns == 4 else card_h * 2 + 12)
+        actions.bind("<Configure>", _reflow)
+        wrapped = [(credit_lbl, 56), (title_lbl, 56), (self.holiday_lbl, 88)]
         self.feedback_lbl = tk.Label(page, text="", font=(UI_FONT, -14), bg=BG_COLOR,
                                      fg=tok("st-good-solid"))
         self.feedback_lbl.pack(fill="x", pady=(8, 0))
         self.queue_lbl = tk.Label(page, text="", font=(UI_FONT, -12), bg=BG_COLOR,
                                   fg=tok("st-warn-fg"), anchor="w",
-                                  wraplength=max(240, sw-rail_width-48))
+                                  wraplength=240)
         self.queue_lbl.pack(side="bottom", fill="x", pady=(16, 0))
+        wrapped.append((self.queue_lbl, 56))
+
+        def _rewrap(event):
+            if event.widget is not column:
+                return
+            if getattr(self, "_wrap_width", None) == event.width:
+                return
+            self._wrap_width = event.width
+            for widget, padding in wrapped:
+                widget.configure(wraplength=max(200, event.width - padding))
+        column.bind("<Configure>", _rewrap)
         self.overlay = tk.Frame(r, bg=tok("surface-page"))
         self.overlay.place(x=0, y=0, width=sw, height=sh)
         self.overlay.place_forget()
@@ -1123,7 +1180,7 @@ class Phase2Widget:
         for i, (label_key, style, status) in enumerate([
             ("btn_sick_leave_widget", "warning", "SICK_LEAVE"),
             ("btn_emergency_widget",  "danger",  "EMERGENCY"),
-            ("btn_pause",             "default", "PAUSE"),
+            ("btn_pause",             "neutral", "PAUSE"),
             ("btn_off_widget",        "primary", "OFF"),
         ]):
             btn = _pulse_button(self.btn_frame, t(label_key), lambda s=status: self._on_button(s),
