@@ -32,6 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -61,24 +62,16 @@ PULSE_REQUIRED = {
 PROFILES = {
     "dan0": dict(docs_disabled="off", legacy_scope="off", key_in_query="off",
                  anon_identifiers="off", session_auth="off", supervisor_auth="off",
-                 kiosk_min_data="off", device_binding="off", rate_limit="off",
-                 anomaly_detection="shadow"),
-    "dan1": dict(docs_disabled="enforce", legacy_scope="shadow", key_in_query="enforce",
+                 device_binding="off", rate_limit="off", anomaly_detection="shadow"),
+    "dan1": dict(docs_disabled="enforce", legacy_scope="enforce", key_in_query="enforce",
                  anon_identifiers="shadow", session_auth="shadow", supervisor_auth="shadow",
-                 kiosk_min_data="shadow", device_binding="shadow", rate_limit="shadow",
-                 anomaly_detection="shadow"),
+                 device_binding="shadow", rate_limit="shadow", anomaly_detection="shadow"),
     "dan2": dict(docs_disabled="enforce", legacy_scope="enforce", key_in_query="enforce",
-                 anon_identifiers="shadow", session_auth="shadow", supervisor_auth="shadow",
-                 kiosk_min_data="shadow", device_binding="shadow", rate_limit="shadow",
-                 anomaly_detection="shadow"),
-    "dan3": dict(docs_disabled="enforce", legacy_scope="enforce", key_in_query="enforce",
                  anon_identifiers="enforce", session_auth="shadow", supervisor_auth="shadow",
-                 kiosk_min_data="shadow", device_binding="shadow", rate_limit="shadow",
-                 anomaly_detection="shadow"),
-    "dan4": dict(docs_disabled="enforce", legacy_scope="enforce", key_in_query="enforce",
+                 device_binding="shadow", rate_limit="shadow", anomaly_detection="shadow"),
+    "dan3": dict(docs_disabled="enforce", legacy_scope="enforce", key_in_query="enforce",
                  anon_identifiers="enforce", session_auth="enforce", supervisor_auth="enforce",
-                 kiosk_min_data="shadow", device_binding="shadow", rate_limit="shadow",
-                 anomaly_detection="shadow"),
+                 device_binding="shadow", rate_limit="shadow", anomaly_detection="shadow"),
 }
 
 
@@ -87,8 +80,13 @@ def check(name, ok, detail=""):
     print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
 
 
-def http(method, url, *, headers=None, timeout=20):
-    req = urllib.request.Request(url, headers=dict(headers or {}), method=method)
+def http(method, url, *, headers=None, body=None, timeout=20):
+    data = None
+    hdrs = dict(headers or {})
+    if body is not None:
+        data = json.dumps(body).encode()
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
@@ -109,7 +107,7 @@ def wait_up(timeout=30):
 
 def main() -> int:
     ap = argparse.ArgumentParser()
-    ap.add_argument("--profile", default="dan3", choices=list(PROFILES))
+    ap.add_argument("--profile", default="dan1", choices=list(PROFILES))
     args = ap.parse_args()
 
     cfg = configparser.ConfigParser()
@@ -221,6 +219,29 @@ def main() -> int:
             check("a pulse-backend service device is enrolled", False,
                   "run: admin_cli.py device enroll --hostname pulse-backend")
 
+        # ---- THE TESTER'S ATTACK, replayed -------------------------------
+        print(chr(10) + "-- ATTACK: anonymous token -> start a shift as someone else " + "-" * 11)
+        scope_on = PROFILES[args.profile]["legacy_scope"] == "enforce"
+        st, body = http("GET", f"{BASE}/api/session")
+        atk_token = json.loads(body)["token"] if st == 200 else None
+        if atk_token:
+            victim = _pick_victim()
+            payload = {"agent_username": victim, "agent_hostname": "ATTACKER-BOX",
+                       "status": "ON_SHIFT", "note": "attack replay",
+                       "work_location": "", "timestamp": datetime.now().isoformat(),
+                       "client_version": "2.1.1", "wic_center_id": None}
+            st, _ = http("POST", f"{BASE}/api/status",
+                         headers={"X-API-Key": atk_token}, body=payload)
+            if scope_on:
+                check("ATTACK FAILS: session token cannot POST /api/status",
+                      st == 403, f"HTTP {st} (403 expected)")
+            else:
+                check("attack still possible at this profile (expected, not yet closed)",
+                      st == 200, f"HTTP {st}")
+        else:
+            check("ATTACK FAILS at the first step: /api/session is gated",
+                  True, f"HTTP {st} - no token to attack with")
+
         # ---- consumer 4: the six kiosk calls, still ----------------------
         print("\n-- OLD KIOSK (legacy key) " + "-" * 45)
         khdr = {"X-API-Key": cfg["Server"]["api_key"]}
@@ -246,6 +267,27 @@ def main() -> int:
         print(f"  FAILED: {f}")
     print("=" * 72)
     return 0 if not FAILED else 1
+
+
+def _pick_victim() -> str:
+    """A real username, so the attack is realistic rather than a 404."""
+    import configparser
+    cfg = configparser.ConfigParser()
+    cfg.read(SERVER_DIR / "server_config.test.ini", encoding="utf-8")
+    try:
+        import pyodbc
+        db = cfg["Database"]
+        cn = pyodbc.connect(
+            f"DRIVER={{ODBC Driver 17 for SQL Server}};SERVER={db['server']};"
+            f"DATABASE={db['database']};Trusted_Connection=yes", timeout=5)
+        cur = cn.cursor()
+        cur.execute("""SELECT TOP 1 windows_username FROM agents
+                        WHERE active=1 AND windows_username IS NOT NULL
+                          AND LTRIM(RTRIM(windows_username)) <> '' ORDER BY id""")
+        r = cur.fetchone(); cn.close()
+        return r[0] if r else "victim.user"
+    except Exception:
+        return "victim.user"
 
 
 def _service_device(cfg) -> str | None:

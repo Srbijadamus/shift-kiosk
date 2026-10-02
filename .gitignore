@@ -25,3 +25,7 @@ server/server_config.consumers.ini
 server/server_config.dan3.ini
 server/server.consumers.log
 tools/*.token.json
+server/server_config.tltest.ini
+server/server_config.e2e.ini
+server/server.tltest.log
+server/server.e2e_*.log

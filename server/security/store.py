@@ -60,6 +60,14 @@ class SecurityStore:
         self._user_hosts: set[tuple[str, str]] = set()
         self._user_hosts_loaded = False
 
+        # username -> team_leader and agent_id -> team_leader, for Team-Lead
+        # scoping. Refreshed on a TTL so a reassignment takes effect without a
+        # restart; a miss costs one indexed query, not a per-request join.
+        self._teams_by_user: dict[str, str] = {}
+        self._teams_by_id: dict[int, str] = {}
+        self._teams_loaded_at = 0.0
+        self._teams_ttl = 300.0
+
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -332,6 +340,29 @@ class SecurityStore:
             conn.close()
         except Exception as exc:
             self._log.warning("sec: touch_device failed: %s", exc)
+
+    # ------------------------------------------------------- team-lead scoping
+    def agent_teams(self) -> tuple[dict, dict]:
+        """(by_username, by_agent_id). Cached for `_teams_ttl` seconds."""
+        now = time.time()
+        if self._teams_by_user and now - self._teams_loaded_at < self._teams_ttl:
+            return self._teams_by_user, self._teams_by_id
+        try:
+            conn = self._get_conn(); cur = conn.cursor()
+            cur.execute("""SELECT id, windows_username, team_leader
+                             FROM agents WHERE team_leader IS NOT NULL""")
+            by_user, by_id = {}, {}
+            for aid, uname, tl in cur.fetchall():
+                if uname:
+                    by_user[uname.lower()] = tl
+                by_id[aid] = tl
+            conn.close()
+            self._teams_by_user, self._teams_by_id = by_user, by_id
+            self._teams_loaded_at = now
+            self._log.info("sec: team map refreshed (%d agents)", len(by_id))
+        except Exception as exc:
+            self._log.warning("sec: team map refresh failed, keeping the old one: %s", exc)
+        return self._teams_by_user, self._teams_by_id
 
     # ------------------------------------------------- concurrent-session check
     def open_sessions_for(self, username: str, since_minutes: int = 720) -> list[tuple]:

@@ -9,6 +9,16 @@
     left byte-for-byte alone. The previous config is always backed up first, so
     -Rollback is exact rather than "apply the previous profile and hope".
 
+    SCOPE OF -Rollback - READ THIS.
+    -Rollback restores THE FLAGS ONLY. It restores server_config.ini from the
+    backup this script took. It does NOT put server.py back, it does NOT remove
+    the security\ folder, and it does NOT touch Pulse or the database.
+    The three rollbacks are separate:
+        flags  -> set_profile.ps1 -Rollback
+        code   -> toolsestore_code.ps1 -From <snapshot>
+        schema -> sql_security_additive_rollback.sql (revert the CODE FIRST)
+    Take a code snapshot with toolsackup_code.ps1 BEFORE overwriting any file.
+
 .EXAMPLE
     # look before you leap
     .\set_profile.ps1 -Profile dan1 -WhatIf
@@ -56,6 +66,7 @@ if (-not (Test-Path $Config)) { Die "Config not found: $Config" }
 
 # ---------------------------------------------------------------- rollback
 if ($Rollback) {
+    Write-Warn 'This restores the FLAGS only. Code: toolsestore_code.ps1. Schema: the rollback SQL.'
     $backups = Get-ChildItem -Path (Split-Path $Config -Parent) `
                              -Filter "$(Split-Path $Config -Leaf).bak-*" |
                Sort-Object LastWriteTime -Descending

@@ -12,14 +12,14 @@
    It overwrites ShiftKioskTest. It never touches ShiftKioskDB.
 
    Usage:
-       sqlcmd -S .\SQLEXPRESS -v BakFile="C:\SQLBackup\ShiftKioskDB_20261002_1900.bak" ^
+       sqlcmd -S .\SQLEXPRESS -v BakFile="C:\Program Files\Microsoft SQL Server\MSSQL16.SQLEXPRESS\MSSQL\Backup\ShiftKioskDB_20261002_201116.bak" ^
               -i C:\ShiftKiosk_secure\tools\restore_to_test.sql
    ========================================================================== */
 
 SET NOCOUNT ON;
 GO
 
-:setvar BakFile "C:\SQLBackup\ShiftKioskDB_LATEST.bak"
+:setvar BakFile "C:\Program Files\Microsoft SQL Server\MSSQL16.SQLEXPRESS\MSSQL\Backup\ShiftKioskDB_20261002_201116.bak"
 
 DECLARE @Bak NVARCHAR(520) = N'$(BakFile)';
 DECLARE @DataDir NVARCHAR(260) = CAST(SERVERPROPERTY('InstanceDefaultDataPath') AS NVARCHAR(260));

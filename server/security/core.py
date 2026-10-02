@@ -256,10 +256,27 @@ class SecurityLayer:
         # dashboard -- proven by tests/test_consumers.py --profile dan2 before
         # this change. Closing the "anyone can mint a session token" hole is the
         # job of the session_auth flag, not of this rule.
-        if kind == CRED_LEGACY_KEY and not f.is_off("legacy_scope"):
-            if path not in KIOSK_ALLOWED_PATHS:
+        if not f.is_off("legacy_scope"):
+            if kind == CRED_LEGACY_KEY and path not in KIOSK_ALLOWED_PATHS:
                 return self._verdict(f, "legacy_scope", "R-SCOPE",
                                      f"legacy credential may not call {path}", 403)
+            # ...and the mirror image, which closes the attack the tester used.
+            #
+            # THE ATTACK: anonymous GET /api/session returns an 8 h token
+            # (server.py), verify_api_key accepts it, and the attacker POSTs
+            # /api/status as any colleague. No credential of any kind required.
+            #
+            # THE FIX: a session token is the DASHBOARD's credential, and the
+            # dashboard never calls a kiosk endpoint - verified over every path
+            # in DASHBOARD_HTML. The kiosk, conversely, never calls /api/session:
+            # zero hits across all five client copies on disk and all 25 commits
+            # of kiosk/main_kiosk.py. The two surfaces are disjoint, so denying a
+            # session token on the kiosk endpoints costs nothing and ends the
+            # attack without requiring anyone to sign in.
+            if kind == CRED_SESSION_TOKEN and path in KIOSK_ALLOWED_PATHS:
+                return self._verdict(f, "legacy_scope", "R-SCOPE-SESSION",
+                                     f"a session token may not call the kiosk endpoint {path}",
+                                     403)
 
         # --- rate limiting ---------------------------------------------------
         if not f.is_off("rate_limit"):

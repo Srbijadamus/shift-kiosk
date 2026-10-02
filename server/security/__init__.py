@@ -176,6 +176,50 @@ class _Facade:
             return scrub_rows(rows)
         return rows
 
+    # -- Team-Lead scoping --------------------------------------------------
+    def tl_of(self, request):
+        """The team_leader a TEAM_LEAD session is restricted to, else None.
+
+        RTM and DEV are unrestricted by design (documentation/auth_rbac.md).
+        An unauthenticated caller is NOT restricted here either - it is handled
+        by the other flags; adding a filter would wrongly imply this is an
+        authorization boundary for anonymous callers.
+        """
+        sess = getattr(getattr(request, "state", None), "sec_session", None)
+        if not sess or sess.get("role") != "TEAM_LEAD":
+            return None
+        return sess.get("team_leader")
+
+    def tl_filter(self, request, rows, *, user_key="agent_username",
+                  id_key="agent_id", team_key="team_leader"):
+        """Drop rows outside a TEAM_LEAD's own team.
+
+        Resolution order per row: an explicit team field, then the username, then
+        the agent id. A row that cannot be resolved at all is DROPPED, not kept -
+        for a scoping rule, failing closed is the safe direction, and the only
+        rows that cannot be resolved are ones with no agent behind them.
+        """
+        tl = self.tl_of(request)
+        if tl is None or not rows:
+            return rows
+        by_user, by_id = self.store.agent_teams()
+        out = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            team = r.get(team_key)
+            if team is None:
+                u = r.get(user_key)
+                if u:
+                    team = by_user.get(str(u).lower())
+            if team is None:
+                i = r.get(id_key)
+                if i is not None:
+                    team = by_id.get(i)
+            if team == tl:
+                out.append(r)
+        return out
+
     # -- used by /api/status -----------------------------------------------
     def on_status(self, request, payload_dict: dict, *, agent_known: bool):
         """Returns (client_version, device_id) to persist, and runs the log-only

@@ -10,25 +10,24 @@
    Usage (PowerShell, as a user with SQL rights):
        sqlcmd -S .\SQLEXPRESS -i C:\ShiftKiosk_secure\tools\backup_live_db.sql
 
-   Adjust @BackupDir if C:\SQLBackup does not exist or is not writable by the
-   SQL Server service account. The SERVICE account needs write access, not you.
+   Override @BackupDir only if you want the file somewhere else; the SQL Server
+   SERVICE account needs write access there, not you.
    ========================================================================== */
 
 SET NOCOUNT ON;
 GO
 
-DECLARE @BackupDir  NVARCHAR(260) = N'C:\SQLBackup';
+-- The SQL Server instance's own backup directory. Using the instance default
+-- means the service account already has write access, which is the usual
+-- reason a BACKUP statement fails.
+DECLARE @BackupDir  NVARCHAR(260) =
+    ISNULL(CAST(SERVERPROPERTY('InstanceDefaultBackupPath') AS NVARCHAR(260)),
+           N'C:\Program Files\Microsoft SQL Server\MSSQL16.SQLEXPRESS\MSSQL\Backup');
 DECLARE @Stamp      NVARCHAR(32)  = CONVERT(NVARCHAR(8),  GETDATE(), 112) + N'_' +
                                     REPLACE(CONVERT(NVARCHAR(8), GETDATE(), 108), N':', N'');
-DECLARE @File       NVARCHAR(520) = @BackupDir + N'\ShiftKioskDB_' + @Stamp + N'.bak';
-
-/* Create the folder if the instance allows xp_create_subdir (it normally does). */
-BEGIN TRY
-    EXEC master.dbo.xp_create_subdir @BackupDir;
-END TRY
-BEGIN CATCH
-    PRINT 'Could not create ' + @BackupDir + ' — create it manually and grant the SQL service account write access.';
-END CATCH
+DECLARE @File       NVARCHAR(520) =
+    CASE WHEN RIGHT(@BackupDir,1) IN ('\','/') THEN @BackupDir ELSE @BackupDir + N'\' END
+    + N'ShiftKioskDB_' + @Stamp + N'.bak';
 
 BACKUP DATABASE [ShiftKioskDB]
     TO DISK = @File

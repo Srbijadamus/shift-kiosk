@@ -1147,16 +1147,21 @@ async def get_agents(request: Request, tl: Optional[str]=Query(None), active: bo
     # SECURITY: employee_id / primary_kid / secondary_kid are accepted by Pulse as
     # a complete sign-in (Backend/Services/AuthService.cs:63-86). They are removed
     # for unauthenticated callers.
-    return SEC.scrub_for(request, db_get_agents(tl, active))
+    # TEAM_LEAD sees only their own team. RTM/DEV unrestricted.
+    tl = SEC.tl_of(request) or tl
+    return SEC.scrub_for(request, SEC.tl_filter(request, db_get_agents(tl, active)))
 
 @app.get("/api/teams")
-async def get_teams():
-    return db_get_teams()
+async def get_teams(request: Request):
+    _tl = SEC.tl_of(request)
+    teams = db_get_teams()
+    return [t for t in teams if t == _tl] if _tl else teams
 
 @app.get("/api/attendance")
 async def get_attendance(request: Request, date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
     try:
-        return SEC.scrub_for(request, db_get_attendance(date, tl))
+        tl = SEC.tl_of(request) or tl
+        return SEC.scrub_for(request, SEC.tl_filter(request, db_get_attendance(date, tl)))
     except Exception as e:
         log.error(f"get_attendance error: {e}")
         return []
@@ -1242,27 +1247,30 @@ async def ack_emergency(status_log_id: int, payload: AckPayload):
     return {"success":True}
 
 @app.get("/api/audit-log", dependencies=[Depends(verify_api_key)])
-async def get_audit_log(): return db_get_audit_log()
+async def get_audit_log(request: Request):
+    return SEC.tl_filter(request, db_get_audit_log())
 
 @app.get("/api/history", dependencies=[Depends(verify_api_key)])
-async def get_history(date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
-    return db_get_history(date, status)
+async def get_history(request: Request, date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
+    return SEC.tl_filter(request, db_get_history(date, status))
 
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 async def get_stats(): return db_get_stats()
 
 @app.get("/api/summary", dependencies=[Depends(verify_api_key)])
 async def get_summary(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
-    return db_get_shift_summary(date_from or mon, date_to or today, tl)
+    tl = SEC.tl_of(request) or tl
+    return SEC.tl_filter(request, db_get_shift_summary(date_from or mon, date_to or today, tl))
 
 @app.get("/api/export/csv", dependencies=[Depends(verify_api_key)])
-async def export_csv(date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
-    rows = db_get_history(date, status)
+async def export_csv(request: Request, date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
+    rows = SEC.tl_filter(request, db_get_history(date, status))
     out = io.StringIO()
     if rows:
         w = csv.DictWriter(out, fieldnames=rows[0].keys())
@@ -1273,8 +1281,9 @@ async def export_csv(date: Optional[str]=Query(None), status: Optional[str]=Quer
         media_type="text/csv", headers={"Content-Disposition":f"attachment; filename={fn}"})
 
 @app.get("/api/export/attendance/csv", dependencies=[Depends(verify_api_key)])
-async def export_attendance_csv(tl: Optional[str]=Query(None)):
-    rows = db_get_attendance(filter_tl=tl)
+async def export_attendance_csv(request: Request, tl: Optional[str]=Query(None)):
+    tl = SEC.tl_of(request) or tl
+    rows = SEC.tl_filter(request, db_get_attendance(filter_tl=tl))
     out = io.StringIO()
     if rows:
         w = csv.DictWriter(out, fieldnames=rows[0].keys())
@@ -1328,8 +1337,9 @@ async def export_summary_csv(
         media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
 @app.get("/api/agents/export/csv", dependencies=[Depends(verify_api_key)])
-async def export_agents_csv(tl: Optional[str]=Query(None), active: bool=Query(True)):
-    rows = db_get_agents(tl, active)
+async def export_agents_csv(request: Request, tl: Optional[str]=Query(None), active: bool=Query(True)):
+    tl = SEC.tl_of(request) or tl
+    rows = SEC.tl_filter(request, db_get_agents(tl, active))
     _LABELS = {
         "id": "ID",
         "first_name": "First Name / Vorname",
@@ -1392,14 +1402,21 @@ async def delete_wic_center(wic_id: int):
     return {"success": True}
 
 @app.get("/api/wic-coverage", dependencies=[Depends(verify_api_key)])
-async def get_wic_coverage(date: str = Query(...), wic_id: int = Query(...)):
+async def get_wic_coverage(request: Request, date: str = Query(...), wic_id: int = Query(...)):
     result = db_get_wic_coverage(date, wic_id)
     if result is None: raise HTTPException(404, "WIC center not found")
+    # The payload is a dict with an agent list; scope the list, keep the shape.
+    if isinstance(result, dict):
+        for key in ("agents", "rows"):
+            if isinstance(result.get(key), list):
+                result[key] = SEC.tl_filter(request, result[key])
+    elif isinstance(result, list):
+        result = SEC.tl_filter(request, result)
     return result
 
 @app.get("/api/wic-agents", dependencies=[Depends(verify_api_key)])
-async def get_wic_agents():
-    return db_get_wic_agents()
+async def get_wic_agents(request: Request):
+    return SEC.tl_filter(request, db_get_wic_agents())
 
 @app.get("/api/agent-lookup", dependencies=[Depends(verify_api_key)])
 async def agent_lookup(username: str = Query(...)):
@@ -1553,12 +1570,14 @@ async def export_worked_report_xlsx(lang: str = Query('de')):
 
 @app.get("/api/worked-report", dependencies=[Depends(verify_api_key)])
 async def get_worked_report(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
-    return db_get_worked_report(date_from or mon, date_to or today, tl)
+    tl = SEC.tl_of(request) or tl
+    return SEC.tl_filter(request, db_get_worked_report(date_from or mon, date_to or today, tl))
 
 @app.get("/api/worked-report/csv", dependencies=[Depends(verify_api_key)])
 async def export_worked_report_csv(
@@ -1593,13 +1612,14 @@ async def export_worked_report_csv(
 
 @app.get("/api/logout-audit", dependencies=[Depends(verify_api_key)])
 async def get_logout_audit(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     type:      str           = Query('all'),
 ):
     today = _date.today().isoformat()
     thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
-    return db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
+    return SEC.tl_filter(request, db_get_logout_audit(date_from or thirty_ago, date_to or today, type))
 
 @app.get("/api/logout-audit/csv", dependencies=[Depends(verify_api_key)])
 async def export_logout_audit_csv(
@@ -1681,12 +1701,13 @@ async def export_logout_audit_xlsx(
 
 @app.get("/api/wic-attendance", dependencies=[Depends(verify_api_key)])
 async def get_wic_attendance(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     center_id: Optional[int] = Query(None),
 ):
     _, today = _iso_week_bounds()
-    return db_get_wic_attendance(date_from or today, date_to or today, center_id)
+    return SEC.tl_filter(request, db_get_wic_attendance(date_from or today, date_to or today, center_id))
 
 @app.get("/api/wic-attendance/csv", dependencies=[Depends(verify_api_key)])
 async def export_wic_attendance_csv(

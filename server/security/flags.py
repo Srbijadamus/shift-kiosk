@@ -66,6 +66,21 @@ REGISTRY: dict[str, Flag] = {f.name: f for f in [
          "These are Pulse login credentials (AuthService.cs:63-86).",
          False),
 
+    # REMOVED 2026-10-02: `kiosk_min_data` was declared here and had NO
+    # implementation in any mode - a flag that did nothing. It was meant to scope
+    # /api/agent-lookup, /api/shift-status and /api/agent-location-options to the
+    # caller's own record. It is not reinstated, because it can only be enforced
+    # where the identity is already trustworthy:
+    #   * legacy kiosk: the only binding available is hostname -> username, and
+    #     the hostname is client-supplied exactly like the username, so scoping on
+    #     it would stop nobody and would break any kiosk whose hostname changed.
+    #   * new client: the SYSTEM broker ALREADY scopes these calls - it overwrites
+    #     `username` with the OS-derived caller (kiosk-ng/broker.py, the "get"
+    #     branch) and refuses any path outside the kiosk set. A server flag would
+    #     be a second, weaker copy of a control that already exists.
+    # If it is ever needed server-side, it belongs behind device binding, not
+    # beside it.
+
     # ---- SHADOW by default: can touch kiosks, Pulse, or sign-in -------------
     Flag("session_auth", SHADOW,
          "GET /api/session and GET /dashboard require a supervisor session. "
@@ -75,10 +90,6 @@ REGISTRY: dict[str, Flag] = {f.name: f for f in [
          "Supervisor authentication (password + TOTP) gates dashboard writes and Pulse. "
          "SHADOW until the owner confirms sign-in works. This is the lockout guard.",
          False),
-    Flag("kiosk_min_data", SHADOW,
-         "Minimise what the six kiosk endpoints reveal about OTHER users "
-         "(agent-lookup / shift-status / agent-location-options scoped to the bound user).",
-         True),
     Flag("device_binding", SHADOW,
          "A request carrying a device token must match the device's bound hostname/username.",
          True),
