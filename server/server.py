@@ -1390,7 +1390,13 @@ async def get_today_holiday():
     try:
         year = datetime.today().year
         def _fetch():
-            with urllib.request.urlopen(f"http://localhost:5000/api/publicholidays?year={year}", timeout=3) as resp:
+            # TEST FENCE: this is a server-side call into the Pulse backend, which
+            # reads the LIVE Pulse database. It must be redirectable or a test
+            # instance silently touches production. Default is unchanged.
+            _hsrc = cfg["Server"].get("holiday_source_url", "http://localhost:5000").rstrip("/")
+            if not _hsrc:
+                return {"holiday": False, "name": "", "date": today}
+            with urllib.request.urlopen(f"{_hsrc}/api/publicholidays?year={year}", timeout=3) as resp:
                 return _json.loads(resp.read())
         holidays = await asyncio.to_thread(_fetch)
         for h in holidays:
