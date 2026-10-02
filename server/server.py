@@ -968,9 +968,19 @@ app = FastAPI(title="Shift Kiosk Server", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 async def verify_api_key(
+    request: Request,
     x_api_key: Optional[str] = Header(None),
     token: Optional[str] = Query(None)
 ):
+    # SECURITY: the security middleware has already classified the credential and
+    # put the result on request.state. A valid DEVICE TOKEN or a supervisor
+    # session is accepted here too, so the new kiosk client does not need the
+    # legacy shared key. Everything else is unchanged: the legacy key and the
+    # session token keep working exactly as before, which is what keeps the 60
+    # installed kiosks alive.
+    kind = getattr(request.state, "sec_kind", None)
+    if kind in ("device_token", "supervisor"):
+        return
     key = x_api_key or token
     if key and (key == API_KEY or _verify_session_token(key)):
         return

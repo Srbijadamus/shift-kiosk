@@ -33,6 +33,33 @@ __all__ = ["install", "SecurityLayer", "AuthError", "VALID_ROLES", "config_templ
 SESSION_COOKIE = "sk_sup"
 
 
+# NOTE: these models MUST stay at module level. With
+# `from __future__ import annotations` every hint is a string, and FastAPI
+# resolves it against the module globals -- a class defined inside a function is
+# invisible there and the parameter silently degrades to a query parameter
+# (HTTP 422 "missing query.body"). Caught by tests/test_auth_and_devices.py.
+try:
+    # Module-level imports for the same reason as the models below: FastAPI
+    # resolves string annotations against MODULE globals.
+    from fastapi import Request
+    from fastapi.responses import JSONResponse, PlainTextResponse
+    from pydantic import BaseModel as _BaseModel
+
+    class LoginBody(_BaseModel):
+        username: str
+        password: str
+        totp: "str | None" = None
+        recovery_code: "str | None" = None
+
+    class ChangePwdBody(_BaseModel):
+        username: str
+        old_password: str
+        new_password: str
+except Exception:  # fastapi/pydantic absent (unit tests of crypto only)
+    Request = JSONResponse = PlainTextResponse = None
+    LoginBody = ChangePwdBody = None
+
+
 class _Facade:
     """What server.py holds. Thin wrappers so the server never imports internals."""
 
@@ -124,9 +151,6 @@ class _Facade:
 
 def install(app, *, cfg, get_conn, api_key: str, verify_session_token, log):
     """Wire the security layer into an existing FastAPI app."""
-    from fastapi import Request
-    from fastapi.responses import JSONResponse, PlainTextResponse
-
     flags = Flags(cfg)
     for w in flags.warnings:
         log.warning("security config: %s", w)
@@ -205,23 +229,8 @@ def install(app, *, cfg, get_conn, api_key: str, verify_session_token, log):
 
 
 def _mount_auth_routes(app, facade, log):
-    from fastapi import Request
-    from fastapi.responses import JSONResponse
-    from pydantic import BaseModel
-
     accounts = facade.accounts
     store = facade.store
-
-    class LoginBody(BaseModel):
-        username: str
-        password: str
-        totp: str | None = None
-        recovery_code: str | None = None
-
-    class ChangePwdBody(BaseModel):
-        username: str
-        old_password: str
-        new_password: str
 
     @app.post("/api/auth/login")
     async def sup_login(body: LoginBody, request: Request):

@@ -14,3 +14,7 @@ server_config.ini
 server/server_config.matrix_*.ini
 server/server.test.log
 server/server.matrix_*.log
+server/server_config.authtest.ini
+server/server.authtest.log
+*.token.json
+BREAKGLASS.txt
