@@ -9,3 +9,8 @@ server_config.ini
 *_b_*.py
 *.backup_*.py
 *_backup_*.md
+
+# security test artifacts
+server/server_config.matrix_*.ini
+server/server.test.log
+server/server.matrix_*.log

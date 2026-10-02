@@ -5,7 +5,7 @@ import asyncio, configparser, csv, hashlib, hmac, io, logging, openpyxl, re, tim
 from datetime import datetime, date as _date, timedelta
 from typing import Optional, List
 import pyodbc, uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, field_validator
@@ -13,11 +13,18 @@ from pydantic import BaseModel, field_validator
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
+# SECURITY/TEST: both paths are overridable so a TEST INSTANCE can never read the
+# live configuration or write the live log. Defaults are unchanged, so production
+# behaviour is identical when the variables are unset.
+import os as _os
+_CONFIG_PATH = _os.environ.get("SHIFTKIOSK_CONFIG", "C:/ShiftKiosk/server/server_config.ini")
+_LOG_PATH    = _os.environ.get("SHIFTKIOSK_LOG",    "C:/ShiftKiosk/server/server.log")
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("C:/ShiftKiosk/server/server.log", encoding="utf-8"),
+        logging.FileHandler(_LOG_PATH, encoding="utf-8"),
         logging.StreamHandler()
     ]
 )
@@ -27,7 +34,9 @@ log = logging.getLogger(__name__)
 # Config
 # ---------------------------------------------------------------------------
 cfg = configparser.ConfigParser()
-cfg.read("C:/ShiftKiosk/server/server_config.ini", encoding="utf-8")
+if not cfg.read(_CONFIG_PATH, encoding="utf-8"):
+    raise SystemExit(f"config not found: {_CONFIG_PATH}")
+log.info("config: %s", _CONFIG_PATH)
 API_KEY       = cfg["Server"]["api_key"]
 DB_SERVER     = cfg["Database"]["server"]
 DB_NAME       = cfg["Database"]["database"]
@@ -87,7 +96,8 @@ def _rows(cur) -> list:
         rows.append(d)
     return rows
 
-def db_insert_status(payload: dict, ip: str) -> int:
+def db_insert_status(payload: dict, ip: str, client_version: str = None,
+                     device_id: str = None) -> int:
     conn = get_conn(); cur = conn.cursor()
     # resolve agent_id by windows_username
     agent_id = None
@@ -95,14 +105,19 @@ def db_insert_status(payload: dict, ip: str) -> int:
         cur.execute("SELECT id FROM agents WHERE windows_username=? AND active=1", payload["agent_username"])
         row = cur.fetchone()
         if row: agent_id = row[0]
+    # SECURITY (additive): client_version and device_id are persisted so a legacy
+    # kiosk can be told apart from a new one -- the retirement criterion for the
+    # legacy credential. ip_address now carries the SERVER-OBSERVED source address
+    # instead of the empty string the caller used to pass.
     cur.execute(
         """INSERT INTO status_log
-           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id)
-           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?)""",
+           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id,client_version,device_id)
+           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
         payload["agent_username"], payload["agent_hostname"],
         payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
         payload.get("work_location", ""),
-        payload.get("wic_center_id", None))
+        payload.get("wic_center_id", None),
+        client_version, device_id)
     row = cur.fetchone(); conn.commit(); conn.close()
     return row[0] if row else -1
 
@@ -961,6 +976,16 @@ async def verify_api_key(
         return
     raise HTTPException(status_code=401, detail="Invalid API key")
 
+# ---------------------------------------------------------------------------
+# Security layer (additive). Everything it does is governed by [Security] flags
+# in server_config.ini; with every flag "off" the server behaves exactly as
+# before. See documentation/KIOSK_HARDENING_DEPLOY_NOTE.md.
+# ---------------------------------------------------------------------------
+import security as _securitypkg
+SEC = _securitypkg.install(app, cfg=cfg, get_conn=get_conn, api_key=API_KEY,
+                           verify_session_token=_verify_session_token, log=log)
+
+
 class StatusPayload(BaseModel):
     agent_username: str; agent_hostname: str; status: str
     note: str = ""; timestamp: str; client_version: str = "2.0.0"
@@ -1013,15 +1038,28 @@ async def get_session():
     return {"token": _issue_session_token(), "expires_in": SESSION_TTL}
 
 @app.post("/api/status", dependencies=[Depends(verify_api_key)])
-async def receive_status(payload: StatusPayload):
+async def receive_status(payload: StatusPayload, request: Request):
     if payload.status not in VALID_STATUSES:
         raise HTTPException(400, f"Invalid status: {payload.status}")
     data = payload.dict()
     agent_info = get_agent_info(payload.agent_username)
     data.update(agent_info)
-    row_id = db_insert_status(data, "")
+    # SECURITY: device binding is checked (log-only in shadow) and the
+    # server-observed facts are captured. A legitimate legacy request is never
+    # rejected here -- check_device_binding only applies when a device token was
+    # presented, which no installed kiosk does.
+    _dev = getattr(request.state, "sec_device", None)
+    _bind = SEC.layer.check_device_binding(_dev, payload.agent_username,
+                                           payload.agent_hostname,
+                                           SEC.layer.client_ip(request))
+    if not _bind.allowed:
+        raise HTTPException(403, _bind.reason or "device binding mismatch")
+    _cv, _did, _ip = SEC.on_status(request, data,
+                                   agent_known=bool(agent_info.get("team_leader")) or
+                                   agent_info.get("full_name") != payload.agent_username)
+    row_id = db_insert_status(data, _ip or "", _cv, _did)
     log.info(f"Status: {payload.agent_username} -> {payload.status}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"update","agents":attendance,"stats":db_get_stats()})
     if should_notify(payload.status):
         subj = None
@@ -1050,23 +1088,32 @@ async def import_agents(file: UploadFile = File(...)):
     return result
 
 @app.get("/api/agents")
-async def get_agents(tl: Optional[str]=Query(None), active: bool=Query(True)):
-    return db_get_agents(tl, active)
+async def get_agents(request: Request, tl: Optional[str]=Query(None), active: bool=Query(True)):
+    # SECURITY: employee_id / primary_kid / secondary_kid are accepted by Pulse as
+    # a complete sign-in (Backend/Services/AuthService.cs:63-86). They are removed
+    # for unauthenticated callers.
+    return SEC.scrub_for(request, db_get_agents(tl, active))
 
 @app.get("/api/teams")
 async def get_teams():
     return db_get_teams()
 
 @app.get("/api/attendance")
-async def get_attendance(date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
+async def get_attendance(request: Request, date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
     try:
-        return db_get_attendance(date, tl)
+        return SEC.scrub_for(request, db_get_attendance(date, tl))
     except Exception as e:
         log.error(f"get_attendance error: {e}")
         return []
 
 @app.post("/api/manual-checkin", dependencies=[Depends(verify_api_key)])
-async def manual_checkin(payload: ManualActionPayload):
+async def manual_checkin(payload: ManualActionPayload, request: Request = None):
+    # SECURITY: performed_by keeps its column and meaning (db_get_audit_log reads
+    # it, server.py:490-496) but is filled FROM THE SESSION when a supervisor is
+    # authenticated, next to the server-observed account/role/ip.
+    _pb, _acct, _role, _ip = SEC.actor_for(request, payload.performed_by) if request         else (payload.performed_by, None, None, None)
+    if _pb:
+        payload = payload.copy(update={"performed_by": _pb})
     conn = get_conn(); cur = conn.cursor()
     cur.execute("SELECT full_name, windows_username, team_leader FROM agents WHERE id=? AND active=1", payload.agent_id)
     agent = cur.fetchone()
@@ -1077,16 +1124,22 @@ async def manual_checkin(payload: ManualActionPayload):
                    VALUES (?,?,?,?,?,?,?,?)""",
                 win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(),
                 payload.agent_id, payload.work_location, payload.wic_center_id)
-    cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
-                payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
+    cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                               actor_account,actor_role,actor_ip)
+                   VALUES (?,?,?,?,?,?,?)""",
+                payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note,
+                _acct, _role, _ip)
     conn.commit(); conn.close()
     log.info(f"Manual checkin: {full_name} by {payload.performed_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"manual_action","data":{"agent_id":payload.agent_id,"action":"MANUAL_CHECKIN"},"agents":attendance,"stats":db_get_stats()})
     return {"success":True}
 
 @app.post("/api/manual-logout", dependencies=[Depends(verify_api_key)])
-async def manual_logout(payload: ManualActionPayload):
+async def manual_logout(payload: ManualActionPayload, request: Request = None):
+    _pb, _acct, _role, _ip = SEC.actor_for(request, payload.performed_by) if request         else (payload.performed_by, None, None, None)
+    if _pb:
+        payload = payload.copy(update={"performed_by": _pb})
     conn = get_conn(); cur = conn.cursor()
     cur.execute("SELECT full_name, windows_username, team_leader FROM agents WHERE id=? AND active=1", payload.agent_id)
     agent = cur.fetchone()
@@ -1095,11 +1148,14 @@ async def manual_logout(payload: ManualActionPayload):
     note = f"Manual logout by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
                    VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'OFF', note, datetime.now(), payload.agent_id)
-    cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
-                payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
+    cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                               actor_account,actor_role,actor_ip)
+                   VALUES (?,?,?,?,?,?,?)""",
+                payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note,
+                _acct, _role, _ip)
     conn.commit(); conn.close()
     log.info(f"Manual logout: {full_name} by {payload.performed_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"manual_action","data":{"agent_id":payload.agent_id,"action":"MANUAL_LOGOUT"},"agents":attendance,"stats":db_get_stats()})
     return {"success":True}
 
@@ -1115,7 +1171,7 @@ async def ack_emergency(status_log_id: int, payload: AckPayload):
         manual_payload = ManualActionPayload(agent_id=row[0], performed_by=payload.acked_by, note="Emergency acknowledged")
         await manual_logout(manual_payload)
     log.info(f"Emergency acked: id={status_log_id} by {payload.acked_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"emergency_acked","data":{"id":status_log_id,"acked_by":payload.acked_by},"agents":attendance,"stats":db_get_stats()})
     data = {"agent_username":"","status":"EMERGENCY_ACKED","timestamp":datetime.now().isoformat(),
             "note":f"Acknowledged by {payload.acked_by}","full_name":"","team_leader":""}
@@ -1650,7 +1706,9 @@ async def agents_template():
 async def websocket_endpoint(ws: WebSocket):
     await manager.connect(ws)
     try:
-        attendance = db_get_attendance()
+        # SECURITY: /ws has no per-message credential, so it is always treated as
+        # an anonymous caller and identifiers are stripped when the flag enforces.
+        attendance = SEC.scrub_always(db_get_attendance())
         await ws.send_json({"type":"initial_state","agents":attendance,"stats":db_get_stats(),"teams":db_get_teams()})
     except WebSocketDisconnect:
         log.info("WS init: client disconnected before initial state was sent")
