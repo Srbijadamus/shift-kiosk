@@ -65,7 +65,15 @@ def _log(msg):
 # Broker channel
 # --------------------------------------------------------------------------
 def broker_available() -> bool:
-    return time.time() >= _broker_down_until and Path(PIPE_NAME).exists() is not None
+    """Circuit-breaker state only.
+
+    The previous version also tested `Path(PIPE_NAME).exists() is not None`,
+    which is always True because .exists() returns a bool - a no-op check
+    (independent review, finding 11). A named pipe cannot be probed reliably
+    with Path.exists() anyway; the only honest test is to open it, which
+    _broker_call does.
+    """
+    return time.time() >= _broker_down_until
 
 
 def _broker_call(req: dict, timeout: float | None = None) -> dict | None:

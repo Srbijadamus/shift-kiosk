@@ -109,15 +109,26 @@ def db_insert_status(payload: dict, ip: str, client_version: str = None,
     # kiosk can be told apart from a new one -- the retirement criterion for the
     # legacy credential. ip_address now carries the SERVER-OBSERVED source address
     # instead of the empty string the caller used to pass.
-    cur.execute(
-        """INSERT INTO status_log
-           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id,client_version,device_id)
-           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
-        payload["agent_username"], payload["agent_hostname"],
-        payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
-        payload.get("work_location", ""),
-        payload.get("wic_center_id", None),
-        client_version, device_id)
+    if HAS_STATUS_EXTRA_COLS:
+        cur.execute(
+            """INSERT INTO status_log
+               (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id,client_version,device_id)
+               OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            payload["agent_username"], payload["agent_hostname"],
+            payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
+            payload.get("work_location", ""),
+            payload.get("wic_center_id", None),
+            client_version, device_id)
+    else:
+        # Pre-migration (or post-rollback) schema: exactly the original statement.
+        cur.execute(
+            """INSERT INTO status_log
+               (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id)
+               OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?)""",
+            payload["agent_username"], payload["agent_hostname"],
+            payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
+            payload.get("work_location", ""),
+            payload.get("wic_center_id", None))
     row = cur.fetchone(); conn.commit(); conn.close()
     return row[0] if row else -1
 
@@ -987,6 +998,40 @@ async def verify_api_key(
     raise HTTPException(status_code=401, detail="Invalid API key")
 
 # ---------------------------------------------------------------------------
+# SCHEMA PROBE (independent review, finding 3).
+# The new columns are added by sql/001_security_additive.sql. If the code is
+# restarted BEFORE that migration runs -- or if the rollback script drops the
+# columns while this code is still running -- an unconditional INSERT naming
+# them raises and /api/status returns 500, i.e. no kiosk can start a shift.
+# So the column set is probed once at startup and the INSERT adapts. Both
+# deployment orders are now safe, and the flags have nothing to do with it.
+# ---------------------------------------------------------------------------
+HAS_STATUS_EXTRA_COLS = False
+HAS_ACTOR_COLS = False
+
+
+def _probe_optional_columns():
+    global HAS_STATUS_EXTRA_COLS, HAS_ACTOR_COLS
+    try:
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("""SELECT
+            (SELECT COUNT(*) FROM sys.columns
+              WHERE object_id=OBJECT_ID('status_log') AND name IN ('client_version','device_id')),
+            (SELECT COUNT(*) FROM sys.columns
+              WHERE object_id=OBJECT_ID('manual_actions') AND name IN ('actor_account','actor_role','actor_ip'))""")
+        r = cur.fetchone(); conn.close()
+        HAS_STATUS_EXTRA_COLS = bool(r and r[0] == 2)
+        HAS_ACTOR_COLS = bool(r and r[1] == 3)
+    except Exception as exc:
+        log.warning("column probe failed, assuming the pre-migration schema: %s", exc)
+        HAS_STATUS_EXTRA_COLS = HAS_ACTOR_COLS = False
+    log.info("schema probe: status_log extra columns=%s, manual_actions actor columns=%s",
+             HAS_STATUS_EXTRA_COLS, HAS_ACTOR_COLS)
+
+
+_probe_optional_columns()
+
+# ---------------------------------------------------------------------------
 # Security layer (additive). Everything it does is governed by [Security] flags
 # in server_config.ini; with every flag "off" the server behaves exactly as
 # before. See documentation/KIOSK_HARDENING_DEPLOY_NOTE.md.
@@ -1134,11 +1179,15 @@ async def manual_checkin(payload: ManualActionPayload, request: Request = None):
                    VALUES (?,?,?,?,?,?,?,?)""",
                 win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(),
                 payload.agent_id, payload.work_location, payload.wic_center_id)
-    cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
-                                               actor_account,actor_role,actor_ip)
-                   VALUES (?,?,?,?,?,?,?)""",
-                payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note,
-                _acct, _role, _ip)
+    if HAS_ACTOR_COLS:
+        cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                                   actor_account,actor_role,actor_ip)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note,
+                    _acct, _role, _ip)
+    else:
+        cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
+                    payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
     conn.commit(); conn.close()
     log.info(f"Manual checkin: {full_name} by {payload.performed_by}")
     attendance = SEC.scrub_always(db_get_attendance())
@@ -1158,11 +1207,15 @@ async def manual_logout(payload: ManualActionPayload, request: Request = None):
     note = f"Manual logout by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
                    VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'OFF', note, datetime.now(), payload.agent_id)
-    cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
-                                               actor_account,actor_role,actor_ip)
-                   VALUES (?,?,?,?,?,?,?)""",
-                payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note,
-                _acct, _role, _ip)
+    if HAS_ACTOR_COLS:
+        cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                                   actor_account,actor_role,actor_ip)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note,
+                    _acct, _role, _ip)
+    else:
+        cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
+                    payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
     conn.commit(); conn.close()
     log.info(f"Manual logout: {full_name} by {payload.performed_by}")
     attendance = SEC.scrub_always(db_get_attendance())
@@ -1395,7 +1448,10 @@ async def get_today_holiday():
             # instance silently touches production. Default is unchanged.
             _hsrc = cfg["Server"].get("holiday_source_url", "http://localhost:5000").rstrip("/")
             if not _hsrc:
-                return {"holiday": False, "name": "", "date": today}
+                # No source configured: return an EMPTY LIST, because the caller
+                # iterates this value. Returning a dict here made the caller raise
+                # AttributeError on every call (independent review, finding 10).
+                return []
             with urllib.request.urlopen(f"{_hsrc}/api/publicholidays?year={year}", timeout=3) as resp:
                 return _json.loads(resp.read())
         holidays = await asyncio.to_thread(_fetch)
@@ -3010,8 +3066,12 @@ async function loadAgentList(){
   if(!agents.length)emptyTable(body,6);
   agents.forEach(a=>{
     const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+a.employee_id+'</td>'+
-      '<td>'+a.windows_username+'</td><td>'+a.location+'</td>'+
+    // These two columns are stripped for unauthenticated callers once
+    // anon_identifiers is enforced; they return in full under a supervisor
+    // session. Render a dash rather than the literal "undefined".
+    const _f=v=>(v===undefined||v===null||v==='')?'—':v;
+    tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+_f(a.employee_id)+'</td>'+
+      '<td>'+_f(a.windows_username)+'</td><td>'+a.location+'</td>'+
       '<td>'+(a.active?'<span style="color:rgb(var(--st-good-fg))">'+t('agent_active')+'</span>':'<span style="color:rgb(var(--text-secondary))">'+t('agent_inactive')+'</span>')+'</td>';
     body.appendChild(tr);
   });

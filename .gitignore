@@ -21,3 +21,7 @@ BREAKGLASS.txt
 kiosk-ng/device.token.json
 kiosk-ng/broker_queue.json
 kiosk-ng/*.log
+server/server_config.consumers.ini
+server/server_config.dan3.ini
+server/server.consumers.log
+tools/*.token.json

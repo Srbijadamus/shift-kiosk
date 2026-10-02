@@ -179,8 +179,12 @@ def main():
         check("/api/session anonymous is refused (enforce)", st == 401, f"HTTP {st}")
         st, _ = http("GET", f"{BASE}/api/session", opener=opener)
         check("/api/session with a supervisor session works", st == 200, f"HTTP {st}")
-        st, _ = http("GET", f"{BASE}/dashboard")
-        check("/dashboard anonymous is refused (enforce)", st == 401, f"HTTP {st}")
+        st, body = http("GET", f"{BASE}/dashboard")
+        # Changed deliberately: /dashboard now 302s to the sign-in form instead
+        # of answering 401 JSON at a browser. urllib follows the redirect, so a
+        # correct result is 200 with the login page, NOT the dashboard.
+        check("/dashboard anonymous lands on the sign-in form (enforce)",
+              st == 200 and "Supervisor sign in" in body, f"HTTP {st}")
         st, _ = http("GET", f"{BASE}/dashboard", opener=opener)
         check("/dashboard with a supervisor session works", st == 200, f"HTTP {st}")
 
@@ -241,8 +245,15 @@ def main():
         bad = dict(payload, agent_hostname="SOMEONE-ELSE",
                    timestamp=datetime.now().isoformat())
         st, _ = http("POST", f"{BASE}/api/status", headers=dev_hdr, body=bad)
-        time.sleep(0.5)
-        after = _anomaly_count(get_conn, "device_binding_mismatch")
+        # Anomalies are QUEUED and written by the background flusher now, so that
+        # /api/status does no synchronous DB work. Wait for one flush interval
+        # (5 s) plus a margin instead of assuming a synchronous write.
+        after = before
+        for _ in range(16):
+            time.sleep(1)
+            after = _anomaly_count(get_conn, "device_binding_mismatch")
+            if after > before:
+                break
         check("hostname mismatch is ALLOWED in shadow but logged as an anomaly",
               st == 200 and after > before, f"HTTP {st} anomalies {before}->{after}")
 

@@ -98,11 +98,20 @@ class RateLimiter:
 
 
 #: bucket -> (limit, window seconds)
+#:
+#: The "status" bucket is per SOURCE IP, and client_ip deliberately ignores
+#: X-Forwarded-For. Independent review, finding 9: if the kiosks ever egress
+#: through a NAT or a VPN concentrator they SHARE one bucket, and 60 laptops
+#: checking in within the same minute at shift start would trip a tight limit.
+#: 1200/min is ten times the worst realistic burst (60 kiosks x ~2 calls), so a
+#: legitimate shift start can never hit it; it still stops a scripted flood.
+#: Before moving rate_limit to enforce, check sec_observation_log for how many
+#: distinct source IPs the kiosks actually present.
 RATE_LIMITS = {
     "auth": (10, 60),          # supervisor login attempts per IP per minute
     "session": (30, 60),       # /api/session
-    "status": (120, 60),       # /api/status per source IP
-    "heavy": (30, 60),         # exports / history / audit-log
+    "status": (1200, 60),      # /api/status per source IP - NAT-safe, see above
+    "heavy": (60, 60),         # exports / history / audit-log
 }
 
 
@@ -238,7 +247,16 @@ class SecurityLayer:
                                  "master key must not travel in the URL", 401)
 
         # --- legacy credential scope ----------------------------------------
-        if kind in (CRED_LEGACY_KEY, CRED_SESSION_TOKEN) and not f.is_off("legacy_scope"):
+        # SCOPE IS THE KIOSK CREDENTIAL ONLY.
+        # CRED_SESSION_TOKEN deliberately does NOT belong here: it is the
+        # DASHBOARD's credential. The dashboard JS puts the token from
+        # /api/session into X-API-Key and calls ~25 endpoints with it
+        # (server.py:2791, 3595, 3621 and the fetch/window.open calls that follow).
+        # Including it here returned 403 for every one of them and killed the
+        # dashboard -- proven by tests/test_consumers.py --profile dan2 before
+        # this change. Closing the "anyone can mint a session token" hole is the
+        # job of the session_auth flag, not of this rule.
+        if kind == CRED_LEGACY_KEY and not f.is_off("legacy_scope"):
             if path not in KIOSK_ALLOWED_PATHS:
                 return self._verdict(f, "legacy_scope", "R-SCOPE",
                                      f"legacy credential may not call {path}", 403)
@@ -262,10 +280,16 @@ class SecurityLayer:
                                          f"rate limit {limit}/{window}s exceeded", 429)
 
         # --- /api/session and /dashboard need a supervisor -------------------
+        # /login and the auth endpoints must stay reachable or there is no way
+        # back in (independent review, finding 5: session_auth=enforce locked the
+        # dashboard with no sign-in UI in existence).
         if path in ("/api/session", "/dashboard") and not f.is_off("session_auth"):
             if kind != CRED_SUPERVISOR:
+                # 302 for the HTML page so a browser lands on the form; 401 for
+                # the XHR so the dashboard JS can react.
+                status = 302 if path == "/dashboard" else 401
                 return self._verdict(f, "session_auth", "R-SESSION",
-                                     "supervisor sign-in required", 401)
+                                     "supervisor sign-in required", status)
 
         return Decision()
 

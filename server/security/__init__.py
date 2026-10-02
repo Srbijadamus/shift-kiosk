@@ -32,6 +32,69 @@ __all__ = ["install", "SecurityLayer", "AuthError", "VALID_ROLES", "config_templ
 
 SESSION_COOKIE = "sk_sup"
 
+LOGIN_HTML = """<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>ShiftKiosk - Supervisor sign in</title>
+<style>
+  :root{color-scheme:dark}
+  *{box-sizing:border-box}
+  body{margin:0;min-height:100vh;display:grid;place-items:center;
+       background:#0f1115;color:#e6e8ec;
+       font:14px/1.5 "Segoe UI Variable Text","Segoe UI",system-ui,sans-serif}
+  form{width:340px;background:#171a21;border:1px solid #262b35;border-radius:10px;padding:26px}
+  h1{margin:0 0 4px;font-size:17px;font-weight:600}
+  p.sub{margin:0 0 20px;color:#8b93a3;font-size:12px}
+  label{display:block;margin:14px 0 5px;font-size:12px;color:#aab2c0}
+  input{width:100%;padding:9px 10px;border-radius:6px;border:1px solid #2d3342;
+        background:#0f1115;color:#e6e8ec;font-size:14px;font-family:inherit}
+  input:focus{outline:none;border-color:#4b7bec}
+  button{width:100%;margin-top:20px;padding:10px;border:0;border-radius:6px;
+         background:#4b7bec;color:#fff;font-size:14px;font-weight:600;cursor:pointer}
+  button:disabled{opacity:.55;cursor:default}
+  .err{margin-top:14px;padding:9px 10px;border-radius:6px;background:#2a1618;
+       border:1px solid #5b2a2f;color:#ff9aa2;font-size:12px;display:none}
+  .hint{margin-top:16px;color:#6c7486;font-size:11px;line-height:1.6}
+  code{background:#0f1115;padding:1px 4px;border-radius:3px;color:#8b93a3}
+</style></head><body>
+<form id="f" autocomplete="off">
+  <h1>Supervisor sign in</h1>
+  <p class="sub">Team Lead, RTM and Developer only. Agents never sign in.</p>
+  <label for="u">Username</label><input id="u" name="u" autocomplete="username" autofocus required>
+  <label for="p">Password</label><input id="p" name="p" type="password" autocomplete="current-password" required>
+  <label for="t">Authenticator code</label><input id="t" name="t" inputmode="numeric" pattern="[0-9]*" maxlength="6" placeholder="6 digits">
+  <label for="r">or recovery code</label><input id="r" name="r" placeholder="xxxxx-xxxxx-xxxxx">
+  <button id="b" type="submit">Sign in</button>
+  <div class="err" id="e"></div>
+  <div class="hint">Locked out? Set <code>session_auth = off</code> and
+    <code>supervisor_auth = off</code> in <code>server_config.ini</code> and restart
+    the <code>ShiftKioskServer</code> task. See BREAKGLASS.txt.</div>
+</form>
+<script>
+const f=document.getElementById('f'),e=document.getElementById('e'),b=document.getElementById('b');
+f.onsubmit=async ev=>{
+  ev.preventDefault(); e.style.display='none'; b.disabled=true; b.textContent='Signing in...';
+  try{
+    const body={username:f.u.value.trim(),password:f.p.value};
+    if(f.t.value.trim()) body.totp=f.t.value.trim();
+    if(f.r.value.trim()) body.recovery_code=f.r.value.trim();
+    const r=await fetch('/api/auth/login',{method:'POST',
+      headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
+    const d=await r.json().catch(()=>({}));
+    if(r.ok){
+      if(d.must_change_password){
+        e.style.display='block';
+        e.textContent='Signed in. Your initial password must still be changed - ask the administrator to run account reset-password, or use /api/auth/change-password.';
+      }
+      location.href='__NEXT__'; return;
+    }
+    e.textContent=d.error||('Sign-in failed ('+r.status+')');
+  }catch(err){ e.textContent='Server unreachable: '+err; }
+  e.style.display='block'; b.disabled=false; b.textContent='Sign in';
+};
+</script></body></html>"""
+
+
 
 # NOTE: these models MUST stay at module level. With
 # `from __future__ import annotations` every hint is a string, and FastAPI
@@ -78,6 +141,17 @@ class _Facade:
         A supervisor session or a device token keeps the full payload; an
         anonymous caller does not. In shadow the rows are returned untouched and
         a would_block row is written, so nothing can break silently.
+
+        CRED_SESSION_TOKEN is deliberately NOT exempt (independent review,
+        finding 4). Until session_auth=enforce, anyone can mint a session token
+        at /api/session, so exempting it would hand the identifiers straight back
+        to an anonymous caller and make anon_identifiers pointless. The
+        consequence is visible and small: while session_auth is still shadow, the
+        dashboard's Agents tab shows a dash in the Employee-ID and Windows-user
+        columns (the JS renders "-" rather than the literal "undefined"). Both
+        columns come back in full the moment session_auth=enforce, because the
+        dashboard then carries a supervisor cookie and classifies as
+        CRED_SUPERVISOR.
         """
         f = self.flags
         if f.is_off("anon_identifiers"):
@@ -202,10 +276,24 @@ def install(app, *, cfg, get_conn, api_key: str, verify_session_token, log):
                          device_id=(device or {}).get("device_id"),
                          status_code=verdict.status_code, decision="block",
                          rule_id=verdict.rule_id, reason=verdict.reason)
+            # Independent review, finding 7: this middleware is OUTSIDE
+            # CORSMiddleware (Starlette's add_middleware inserts at index 0 and
+            # we are added last), so a short-circuit here never passes through
+            # CORS. Without these headers a browser sees an opaque CORS failure
+            # instead of the real 401/403/404/429, which is the worst possible
+            # thing to debug. Mirror what CORSMiddleware would have added.
+            _cors = {}
+            _origin = request.headers.get("origin")
+            if _origin:
+                _cors["Access-Control-Allow-Origin"] = _origin
+                _cors["Vary"] = "Origin"
+            if verdict.status_code == 302:
+                from fastapi.responses import RedirectResponse
+                return RedirectResponse("/login?next=" + request.url.path, status_code=302)
             if verdict.status_code == 404:
-                return PlainTextResponse("Not Found", status_code=404)
+                return PlainTextResponse("Not Found", status_code=404, headers=_cors)
             return JSONResponse({"detail": verdict.reason or "Forbidden"},
-                                status_code=verdict.status_code or 403)
+                                status_code=verdict.status_code or 403, headers=_cors)
 
         response = await call_next(request)
 
@@ -305,5 +393,18 @@ def _mount_auth_routes(app, facade, log):
                 "dropped_observation_rows": store.dropped_rows,
                 "flush_failures": store.flush_failures}
 
+    @app.get("/login")
+    async def sup_login_page(next: str = "/dashboard"):
+        """Minimal sign-in form for the supervisor dashboard.
+
+        It exists because session_auth=enforce otherwise locks the dashboard with
+        no way in from a browser (independent review, finding 5). Deliberately
+        tiny and dependency-free: it posts to /api/auth/login, which sets the
+        HttpOnly cookie, then follows `next`.
+        """
+        from fastapi.responses import HTMLResponse as _H
+        safe_next = next if next.startswith("/") and not next.startswith("//") else "/dashboard"
+        return _H(LOGIN_HTML.replace("__NEXT__", safe_next))
+
     log.info("security: supervisor auth routes mounted "
-             "(/api/auth/login, /logout, /me, /change-password, /verify)")
+             "(/login, /api/auth/login, /logout, /me, /change-password, /verify)")

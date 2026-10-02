@@ -45,6 +45,12 @@ class SecurityStore:
         self._device_cache_ttl = device_cache_ttl
 
         self._obs: deque = deque(maxlen=max_buffer)
+        # Deferred side effects (anomaly rows, user/host upserts, device touches).
+        # Independent review, finding 8: these used to open a NEW DB CONNECTION
+        # and commit SYNCHRONOUSLY on the /api/status request thread, which broke
+        # the "one deque append per request" contract this class promises. They
+        # are now queued and written by the same background flusher.
+        self._side: deque = deque(maxlen=max_buffer)
         self._registry: dict[tuple[str, str], dict] = {}
         self._registry_lock = threading.Lock()
 
@@ -144,7 +150,14 @@ class SecurityStore:
         with self._registry_lock:
             registry, self._registry = self._registry, {}
 
-        if not rows and not registry:
+        side = []
+        while self._side:
+            try:
+                side.append(self._side.popleft())
+            except IndexError:
+                break
+
+        if not rows and not registry and not side:
             return
 
         conn = None
@@ -178,10 +191,29 @@ class SecurityStore:
                     agg.get("device_id"), agg.get("ip"),
                     hostname, cred, agg.get("client_version"), agg.get("device_id"),
                     agg.get("ip"), agg["last_seen"], agg["last_seen"], agg["count"])
+            for kind, args in side:
+                try:
+                    if kind == "anomaly":
+                        cur.execute(
+                            """INSERT INTO sec_anomalies (kind, severity, username, hostname,
+                                                          device_id, source_ip, detail)
+                               VALUES (?,?,?,?,?,?,?)""", *args)
+                    elif kind == "user_host":
+                        cur.execute(
+                            """MERGE sec_user_hosts AS t
+                               USING (SELECT ? AS username, ? AS hostname) AS s
+                                 ON t.username = s.username AND t.hostname = s.hostname
+                               WHEN MATCHED THEN UPDATE SET last_seen = SYSUTCDATETIME(),
+                                                            seen_count = t.seen_count + 1
+                               WHEN NOT MATCHED THEN INSERT (username, hostname) VALUES (?, ?);""",
+                            args[0], args[1], args[0], args[1])
+                except Exception as exc:
+                    self._log.warning("sec side-effect %s failed: %s", kind, exc)
             conn.commit()
         except Exception as exc:
             self.flush_failures += 1
-            self._log.warning("sec flush error (%d obs rows lost): %s", len(rows), exc)
+            self._log.warning("sec flush error (%d obs rows, %d side effects lost): %s",
+                              len(rows), len(side), exc)
         finally:
             if conn is not None:
                 try:
@@ -211,20 +243,16 @@ class SecurityStore:
     def anomaly(self, kind: str, *, severity: str = "info", username: str | None = None,
                 hostname: str | None = None, device_id: str | None = None,
                 source_ip: str | None = None, detail: str | None = None):
+        """O(1). Queued, never written on the request thread."""
         try:
-            conn = self._get_conn()
-            cur = conn.cursor()
-            cur.execute(
-                """INSERT INTO sec_anomalies (kind, severity, username, hostname,
-                                              device_id, source_ip, detail)
-                   VALUES (?,?,?,?,?,?,?)""",
+            self._side.append(("anomaly", (
                 kind[:48], severity[:16], username and username[:128],
                 hostname and hostname[:128], device_id and device_id[:64],
-                source_ip and source_ip[:64], detail and detail[:512])
-            conn.commit()
-            conn.close()
-        except Exception as exc:
-            self._log.warning("anomaly write failed (%s): %s", kind, exc)
+                source_ip and source_ip[:64], detail and detail[:512])))
+            if len(self._side) >= 50:
+                self._wake.set()
+        except Exception:
+            pass
 
     # --------------------------------------------------------- user/host map
     def load_user_hosts(self):
@@ -248,22 +276,14 @@ class SecurityStore:
             return
         if (username, hostname) in self._user_hosts:
             return
+        # In-memory first so the next request already sees it as known, then
+        # queued for persistence. Never a synchronous write (finding 8).
         self._user_hosts.add((username, hostname))
         try:
-            conn = self._get_conn()
-            cur = conn.cursor()
-            cur.execute(
-                """MERGE sec_user_hosts AS t
-                   USING (SELECT ? AS username, ? AS hostname) AS s
-                     ON t.username = s.username AND t.hostname = s.hostname
-                   WHEN MATCHED THEN UPDATE SET last_seen = SYSUTCDATETIME(),
-                                                seen_count = t.seen_count + 1
-                   WHEN NOT MATCHED THEN INSERT (username, hostname) VALUES (?, ?);""",
-                username[:128], hostname[:128], username[:128], hostname[:128])
-            conn.commit()
-            conn.close()
-        except Exception as exc:
-            self._log.warning("sec: remember_user_host failed: %s", exc)
+            self._side.append(("user_host", (username[:128], hostname[:128])))
+            self._wake.set()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------- devices
     def device_by_token_hash(self, token_hash: str) -> dict | None:
@@ -333,8 +353,13 @@ class SecurityStore:
                             SELECT 1 FROM status_log c
                              WHERE c.agent_username = status_log.agent_username
                                AND c.status IN ('OFF','AUTO_LOGOUT')
-                               AND c.agent_timestamp > status_log.agent_timestamp)""",
-                username, since_minutes)
+                               AND c.agent_timestamp > status_log.agent_timestamp
+                               -- Finding 8: without this bound the correlated
+                               -- subquery scanned the agent's ENTIRE history on
+                               -- every ON_SHIFT. 60 kiosks do that at once at
+                               -- shift start.
+                               AND c.agent_timestamp >= DATEADD(MINUTE, -?, SYSDATETIME()))""",
+                username, since_minutes, since_minutes)
             rows = cur.fetchall()
             conn.close()
             return [r[0] for r in rows]
