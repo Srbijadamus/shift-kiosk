@@ -1,5 +1,5 @@
 # main_kiosk.py — Shift Kiosk Client Application
-# Language: Configurable (DE / EN) | Version: 2.1.1
+# Language: Configurable (DE / EN) | Version: 3.0.0-ng
 # Phase 1: Fullscreen startup block
 # Phase 2: Floating widget after ON SHIFT
 # v2.1.1 — Added drag&drop and clock-click toggle buttons
@@ -16,50 +16,34 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from kiosk_runtime import elapsed_seconds, migrate_pending_queue, parse_shift_start, user_data_dir
+
+sys.dont_write_bytecode = True
 
 # Early breadcrumb + stdout/stderr redirect — stdlib only.
 # Must precede every third-party import so an ImportError leaves evidence in the log.
-_LOG_FILE_EARLY = Path(__file__).resolve().parent / "kiosk.log"
 try:
+    _USER_DATA_DIR = user_data_dir()
+    _LOG_FILE_EARLY = _USER_DATA_DIR / "kiosk.log"
     _LOG_FILE_EARLY.parent.mkdir(parents=True, exist_ok=True)
     with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
         _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " [BOOT] main_kiosk.py loading\n")
-except Exception:
-    pass
+except OSError as exc:
+    ctypes.windll.user32.MessageBoxW(None, f"Cannot write kiosk log: {exc}",
+                                    "ShiftKiosk NG startup error", 0x10)
+    raise
 if sys.stdout is None:
-    try:
-        sys.stdout = open(_LOG_FILE_EARLY, "a", encoding="utf-8", buffering=1)
-    except Exception:
-        sys.stdout = open(os.devnull, "w")
+    sys.stdout = open(_LOG_FILE_EARLY, "a", encoding="utf-8", buffering=1)
 if sys.stderr is None:
     sys.stderr = sys.stdout
-
-# Vendor directory populated by the installer — machine-wide, readable by all users.
-# Resolved relative to this file so it works on any machine without hardcoded paths.
-# Must be inserted before any third-party import.
-_VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor"
-if _VENDOR_DIR.exists():
-    sys.path.insert(0, str(_VENDOR_DIR))
-else:
-    try:
-        with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
-            _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") +
-                     f" [BOOT] WARNING: vendor dir missing at {_VENDOR_DIR}\n")
-    except Exception:
-        pass
 
 import tkinter as tk
 from tkinter import messagebox, simpledialog, font as tkfont
 
-import requests
-import urllib3
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-
 BASE_DIR    = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.ini"
-QUEUE_FILE  = BASE_DIR / "pending_queue.json"
-LOG_FILE    = BASE_DIR / "kiosk.log"
-BASE_DIR.mkdir(parents=True, exist_ok=True)
+QUEUE_FILE  = _USER_DATA_DIR / "pending_queue.json"
+LOG_FILE    = _LOG_FILE_EARLY
 
 STRINGS = {
     "de": {
@@ -324,11 +308,18 @@ COMPANY_NAME = cfg.get("Company", "name",     fallback="Infosys - E.ON")
 # reachable. See kiosk-ng/broker.py for why.
 # ---------------------------------------------------------------------------
 import ngtransport as NGT
+NGT.set_logger(log)
 
 SERVER_URL   = cfg.get("Server",  "url",       fallback="http://localhost:8000")
 API_KEY      = cfg.get("Server",  "api_key",   fallback="")
 USERNAME = os.getlogin()
 HOSTNAME = socket.gethostname()
+try:
+    migrated = migrate_pending_queue(BASE_DIR / "pending_queue.json", QUEUE_FILE, USERNAME)
+    if migrated:
+        log(f"Migrated {migrated} pending event(s) to the user queue")
+except (OSError, ValueError) as exc:
+    log(f"Could not migrate old pending queue; source retained: {exc}")
 
 from theme import tok
 
@@ -487,7 +478,7 @@ def get_today_holiday():
 def send_status(status, note="", work_location="", wic_center_id=None):
     payload = {"agent_username": USERNAME, "agent_hostname": HOSTNAME,
                "status": status, "note": note, "work_location": work_location,
-               "timestamp": datetime.now().isoformat(), "client_version": "2.1.1",
+               "timestamp": datetime.now().isoformat(), "client_version": NGT.CLIENT_VERSION,
                "wic_center_id": wic_center_id}
     if http_health():
         ok, _ = http_post(payload)
@@ -822,7 +813,7 @@ def _start_auto_timer(callback, shift_start=None):
     global _auto_timer
     _cancel_auto_timer()
     if shift_start is not None:
-        elapsed = (datetime.now() - shift_start).total_seconds()
+        elapsed = elapsed_seconds(shift_start)
         remaining = max(0, AUTO_LOGOUT_SECONDS - elapsed)
     else:
         remaining = AUTO_LOGOUT_SECONDS
@@ -840,9 +831,12 @@ def get_shift_status():
         d = NGT.shift_status(USERNAME)
         if d is not None:
             if d.get("shift_start"):
-                d["shift_start"] = datetime.fromisoformat(d["shift_start"])
+                raw_start = d["shift_start"]
+                if datetime.fromisoformat(raw_start.replace("Z", "+00:00")).tzinfo is None:
+                    log(f"shift-status: naive agent_timestamp treated as local wall time: {raw_start}")
+                d["shift_start"] = parse_shift_start(raw_start)
             return d
-        log(f"shift-status: HTTP {r.status_code} for username={USERNAME}")
+        log(f"shift-status: no response for username={USERNAME}")
     except Exception as e:
         log(f"shift-status error: {e}")
     return None
@@ -1058,7 +1052,7 @@ class Phase1Kiosk:
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
         # GRC fix (2026-09-15): capture the ON_SHIFT timestamp so Phase2 can base the
         # AUTO_LOGOUT timer on the real shift start instead of Phase2's own construction time.
-        self._shift_start_now = datetime.now() if status == "ON_SHIFT" else None
+        self._shift_start_now = datetime.now().astimezone() if status == "ON_SHIFT" else None
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             tok("st-good-solid") if ok else tok("st-warn-solid"))
@@ -1124,8 +1118,8 @@ class Phase1Kiosk:
         # the data showed it. The hotkey is KEPT (support needs it) but it is no
         # longer invisible. Delivery failure must never block the exit.
         try:
-            send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
-            log("Supervisor exit: OFF event sent")
+            sent = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
+            log(f"Supervisor exit: OFF event {'accepted' if sent else 'queued locally'}")
         except Exception as e:
             log(f"Supervisor exit: could not send OFF event: {e}")
         _cancel_auto_timer(); self._exit()
@@ -1145,7 +1139,7 @@ class Phase2Widget:
     def __init__(self, shift_start=None):
         self.root = tk.Tk()
         self.shift_start = shift_start
-        self._shift_start_effective = shift_start or datetime.now()
+        self._shift_start_effective = shift_start or datetime.now().astimezone()
         self.buttons_visible = True
         self._drag_x = 0
         self._drag_y = 0
@@ -1260,12 +1254,13 @@ class Phase2Widget:
             return
         try:
             now = datetime.now()
-            elapsed_min = int((now - self._shift_start_effective).total_seconds() // 60)
+            elapsed_min = int(elapsed_seconds(self._shift_start_effective) // 60)
             elapsed_min = max(0, elapsed_min)
             self.clock_time_lbl.config(text=f"{elapsed_min // 60}h {elapsed_min % 60:02d}m")
             self.clock_date_lbl.config(text=now.strftime("%d.%m.%Y"))
             self._clock_after = self.root.after(60000, self.update_clock)
-        except Exception:
+        except Exception as exc:
+            log(f"Clock update failed: {exc}")
             self._clock_after = None
 
     def _start_auto_timer(self):
@@ -1285,8 +1280,8 @@ class Phase2Widget:
         """Schedule the 3h/6h/8h reminder popups against the real shift start
         (server-provided when known), so they fire once per shift and reminders
         already passed at process start (e.g. after a restart) are not re-shown."""
-        base = self.shift_start or datetime.now()
-        elapsed = (datetime.now() - base).total_seconds()
+        base = self.shift_start or datetime.now().astimezone()
+        elapsed = elapsed_seconds(base)
         for seconds, key in self.REMINDER_OFFSETS:
             remaining = seconds - elapsed
             if remaining <= 0:
@@ -1423,8 +1418,8 @@ class Phase2Widget:
         # the data showed it. The hotkey is KEPT (support needs it) but it is no
         # longer invisible. Delivery failure must never block the exit.
         try:
-            send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
-            log("Supervisor exit: OFF event sent")
+            sent = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
+            log(f"Supervisor exit: OFF event {'accepted' if sent else 'queued locally'}")
         except Exception as e:
             log(f"Supervisor exit: could not send OFF event: {e}")
         _cancel_auto_timer(); self._exit()
@@ -1444,10 +1439,10 @@ def start_phase2(shift_start=None):
     Phase2Widget(shift_start=shift_start).run()
 
 if __name__ == "__main__":
-    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "ShiftKioskMutex_v21")
+    mutex = ctypes.windll.kernel32.CreateMutexW(None, False, "ShiftKioskNGMutex_v3")
     if ctypes.windll.kernel32.GetLastError() == 183:
         log("Already running"); sys.exit(0)
-    log(f"Kiosk v2.1.1 started: {USERNAME} @ {HOSTNAME}")
+    log(f"Kiosk {NGT.CLIENT_VERSION} started: {USERNAME} @ {HOSTNAME}; log={LOG_FILE}")
     # GRC fix (2026-09-15): check the server for an already-open shift for this agent
     # today before showing Phase1. This is what makes the kiosk resume Phase2 (instead
     # of showing the ON_SHIFT/etc. buttons again and writing a duplicate ON_SHIFT) after

@@ -93,8 +93,8 @@ if (-not $production -and $database -ne 'ShiftKioskTest') {
     throw 'Only ShiftKioskTest or explicitly approved ShiftKioskDB enrollment is supported.'
 }
 
-$files = @('broker.py', 'main_kiosk.py', 'ngtransport.py', 'theme.py', 'config.ini',
-           'install_kiosk_ng.bat', 'uninstall_kiosk_ng.bat', 'collect_laptop_facts.ps1')
+$files = @('broker.py', 'main_kiosk.py', 'ngtransport.py', 'kiosk_runtime.py', 'kiosk_selfcheck.py', 'theme.py', 'config.ini',
+           'install_kiosk_ng.bat', 'install_kiosk_ng.ps1', 'uninstall_kiosk_ng.bat', 'collect_laptop_facts.ps1')
 $installer = Join-Path $client 'deploy\install_kiosk.bat'
 $pythonInstaller = 'C:\ShiftKiosk\deploy\Files\python-3.12.10-amd64.exe'
 foreach ($file in $files) {
@@ -151,7 +151,7 @@ Get-ChildItem -LiteralPath $out -Recurse -File |
 Write-Host 'Checks before rollout:'
 Write-Host '  Confirm hostname, server URL and TLS setting without displaying api_key or token.'
 Write-Host '  Transfer securely to Downloads, never OneDrive; run install_kiosk.bat from elevated cmd.'
-Write-Host '  Log/shortcut BAT changes still need a clean-machine test; inspect task and vendor ACL risks.'
+Write-Host '  Clean-machine acceptance is still required: UI Limited, code RX, per-user logs and NG shortcut.'
 Write-Host '  Verify ON_SHIFT/PAUSE/ON_SHIFT/OFF and device_token HTTP 200 in server logs.'
 Write-Host '  Delete transport token copies; retain installed device.token.json with SYSTEM/Admin ACL.'
 Write-Host '  Remove the old client only after acceptance; revoke obsolete devices, not the new one.'

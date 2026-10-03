@@ -172,12 +172,15 @@ def send_status(payload: dict) -> tuple[bool, bool]:
     payload.setdefault("client_version", CLIENT_VERSION)
     r = _broker_call({"op": "status", "payload": payload})
     if r is not None:
+        _log(f"[transport] status via={r.get('via', 'broker')} "
+             f"http={r.get('status')} queued={bool(r.get('queued'))}")
         if r.get("ok"):
             return True, False
         return False, bool(r.get("queued"))
     payload.setdefault("agent_username", USERNAME)
     payload.setdefault("agent_hostname", HOSTNAME)
     st, _ = _direct("POST", "/api/status", body=payload, timeout=5)
+    _log(f"[transport] status via=legacy-direct http={st} (no broker response)")
     return st == 200, False
 
 

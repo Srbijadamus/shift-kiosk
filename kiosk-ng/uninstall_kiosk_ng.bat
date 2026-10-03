@@ -44,6 +44,14 @@ powershell -NoProfile -Command ^
   "Get-CimInstance Win32_Process -Filter \"Name='python.exe' OR Name='pythonw.exe'\" | Where-Object { $_.CommandLine -like '*ShiftKioskNG*' } | ForEach-Object { try { Stop-Process -Id $_.ProcessId -Force } catch {} }" >nul 2>&1
 echo        done
 
+:: Remove only the NG shortcut, never the old ShiftKiosk.lnk.
+powershell -NoProfile -Command ^
+  "$p=Join-Path $env:PUBLIC 'Desktop\ShiftKioskNG.lnk'; if(Test-Path -LiteralPath $p){$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.Arguments -like '*C:\ShiftKioskNG\main_kiosk.py*'){Remove-Item -LiteralPath $p -Force}}"
+if errorlevel 1 (
+    echo ERROR: Could not remove the NG desktop shortcut.
+    exit /b 1
+)
+
 echo  [3/4] Removing %NG_DIR% ...
 if exist "%NG_DIR%" (
     rmdir /S /Q "%NG_DIR%" 2>nul
@@ -72,5 +80,6 @@ if exist "C:\ShiftKiosk\kiosk\main_kiosk.py" (
 
 echo.
 echo  Rollback complete.
+echo  Per-user logs/queues in LocalAppData are retained for diagnosis.
 echo.
 exit /b 0
