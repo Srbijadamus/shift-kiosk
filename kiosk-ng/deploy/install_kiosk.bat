@@ -6,10 +6,24 @@ set "PYTHONW=C:\Program Files\Python312\pythonw.exe"
 set "PY_INSTALLER=%~dp0Files\python-3.12.10-amd64.exe"
 set "TOKEN=%~dp0%COMPUTERNAME%.token.json"
 set "NG_INSTALLER=%~dp0kiosk-ng\install_kiosk_ng.bat"
+set "KIOSK_PACKAGE_ROOT=%~dp0."
 
 net session >nul 2>&1
 if errorlevel 1 (
     echo ERROR: Run from administrator cmd using the approved elevation account.
+    exit /b 1
+)
+:: Repair transferred package before reading its scripts/token; no icacls /T.
+takeown /F "%~dp0." /A >nul 2>&1
+if errorlevel 1 (
+    echo ERROR: Cannot take ownership of package directory.
+    exit /b 1
+)
+icacls "%~dp0." /grant:r "*S-1-5-32-544:(OI)(CI)(F)" >nul
+if errorlevel 1 exit /b 1
+powershell -NoProfile -ExecutionPolicy Bypass -Command "$ErrorActionPreference='Stop'; $root=[IO.Path]::GetFullPath($env:KIOSK_PACKAGE_ROOT); $q=New-Object 'Collections.Generic.Queue[string]'; $q.Enqueue($root); while($q.Count){$p=$q.Dequeue(); $item=Get-Item -LiteralPath $p -Force; if($item.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Package links are forbidden'}; & takeown /F $p /A >$null; if($LASTEXITCODE){throw 'Package ownership repair failed'}; $acl=New-Object Security.AccessControl.FileSecurity; $inherit=[Security.AccessControl.InheritanceFlags]::None; if($item.PSIsContainer){$acl=New-Object Security.AccessControl.DirectorySecurity; $inherit=[Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'}; $acl.SetAccessRuleProtection($true,$false); $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544'))); foreach($s in @('S-1-5-18','S-1-5-32-544')){$acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($s)),[Security.AccessControl.FileSystemRights]::FullControl,$inherit,[Security.AccessControl.PropagationFlags]::None,[Security.AccessControl.AccessControlType]::Allow)))}; Set-Acl -LiteralPath $p -AclObject $acl; if($item.PSIsContainer){foreach($child in Get-ChildItem -LiteralPath $p -Force){$q.Enqueue($child.FullName)}}}"
+if errorlevel 1 (
+    echo ERROR: Package ACL repair failed. Installation stopped.
     exit /b 1
 )
 if not exist "%TOKEN%" (
@@ -25,7 +39,7 @@ if not exist "%PYTHON%" (
         echo ERROR: Missing Python installer.
         exit /b 1
     )
-    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" PrependPath=0 Include_tcltk=1
+    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" PrependPath=0 Include_tcltk=1 Include_pip=0
     if errorlevel 3011 (
         echo ERROR: Python installation failed.
         exit /b 1
@@ -40,13 +54,15 @@ if not exist "%PYTHON%" (
     )
 )
 if not exist "%PYTHONW%" (
-    echo ERROR: pythonw.exe missing.
-    exit /b 1
+    start "" /wait "%PY_INSTALLER%" /repair /quiet
+    if errorlevel 1 exit /b 1
 )
 "%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
 if errorlevel 1 (
-    echo ERROR: Python/Tk prerequisites missing.
-    exit /b 1
+    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" Include_tcltk=1 Include_pip=0
+    if errorlevel 1 exit /b 1
+    "%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
+    if errorlevel 1 exit /b 1
 )
 call "%NG_INSTALLER%" "%TOKEN%"
 if errorlevel 1 (

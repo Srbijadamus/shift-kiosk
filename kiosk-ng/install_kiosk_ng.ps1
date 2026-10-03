@@ -37,6 +37,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Python/Tk prerequisite check failed.' }
 
 # Replace the entire DACL, including explicit write grants left by older installs.
 function Set-CodeAcl([string] $Path, [bool] $Directory) {
+    & takeown /F $Path /A | Out-Null
+    if ($LASTEXITCODE) { throw 'Cannot take ownership of installed code.' }
     if ($Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity }
     if (-not $Directory) { $acl = New-Object Security.AccessControl.FileSecurity }
     $acl.SetAccessRuleProtection($true, $false)
@@ -61,21 +63,30 @@ function Set-CodeAcl([string] $Path, [bool] $Directory) {
 }
 
 if (-not (Test-Path -LiteralPath $dir)) { New-Item -ItemType Directory -Path $dir | Out-Null }
-foreach ($item in @((Get-Item -LiteralPath $dir)) +
-                 @(Get-ChildItem -LiteralPath $dir -Recurse -Force)) {
-    if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Installation directory must not contain junctions or symbolic links.'
-    }
+if ((Get-Item -LiteralPath $dir).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+    throw 'Installation directory must not be a junction/link.'
 }
 foreach ($name in @('ShiftKioskNG-UI', 'ShiftKioskNG-Broker')) {
     $task = Get-ScheduledTask -TaskName $name -ErrorAction SilentlyContinue
     if ($task) { Stop-ScheduledTask -InputObject $task }
 }
+Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -in @('python.exe', 'pythonw.exe') -and
+    $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKioskNG\\(?:broker|main_kiosk)\.py(?:$|["\s])'
+} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
 Set-CodeAcl $dir $true
 # Include all old files/directories in the repair; never grant Users write on code.
-foreach ($item in Get-ChildItem -LiteralPath $dir -Recurse -Force) {
-    if ($item.Name -ne 'device.token.json') {
-        Set-CodeAcl $item.FullName $item.PSIsContainer
+$pending = New-Object 'Collections.Generic.Queue[string]'
+$pending.Enqueue($dir)
+while ($pending.Count) {
+    foreach ($item in Get-ChildItem -LiteralPath $pending.Dequeue() -Force) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Installed code contains a junction/link.'
+        }
+        if ($item.Name -ne 'device.token.json') {
+            Set-CodeAcl $item.FullName $item.PSIsContainer
+        }
+        if ($item.PSIsContainer) { $pending.Enqueue($item.FullName) }
     }
 }
 $token = Join-Path $dir 'device.token.json'
@@ -92,6 +103,8 @@ foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544')) {
         [Security.AccessControl.AccessControlType]::Allow)
     $tokenAcl.AddAccessRule($rule)
 }
+& takeown /F $token /A | Out-Null
+if ($LASTEXITCODE) { throw 'Cannot take ownership of installed token.' }
 Set-Acl -LiteralPath $token -AclObject $tokenAcl
 # Secure the destination before writing the bearer credential, including on reruns.
 Copy-Item -LiteralPath $TokenPath -Destination $token -Force
@@ -142,8 +155,56 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {
 if (-not $ready) {
     throw 'Broker did not start with a device token. Inspect C:\ShiftKioskNG\broker.log; installation not accepted.'
 }
+$oldTask = Get-ScheduledTask -TaskName 'ShiftKiosk' -ErrorAction SilentlyContinue
+if ($oldTask) {
+    Stop-ScheduledTask -InputObject $oldTask
+    Disable-ScheduledTask -InputObject $oldTask | Out-Null
+}
+Get-CimInstance Win32_Process | Where-Object {
+    $_.Name -in @('python.exe', 'pythonw.exe') -and
+    $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])'
+} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+$oldShortcut = Join-Path $env:PUBLIC 'Desktop\ShiftKiosk.lnk'
+if (Test-Path -LiteralPath $oldShortcut) {
+    $old = $shell.CreateShortcut($oldShortcut)
+    if (($old.TargetPath + ' ' + $old.Arguments) -match '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py') {
+        Remove-Item -LiteralPath $oldShortcut -Force
+    }
+}
+$shell = New-Object -ComObject WScript.Shell
+$profiles = @(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special })
+foreach ($profile in $profiles) {
+    foreach ($relative in @('Desktop', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')) {
+        $folder = Join-Path $profile.LocalPath $relative
+        if (Test-Path -LiteralPath $folder) {
+            foreach ($link in Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -File) {
+                $shortcut = $shell.CreateShortcut($link.FullName)
+                if (($shortcut.TargetPath + ' ' + $shortcut.Arguments) -match
+                    '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])') {
+                    Remove-Item -LiteralPath $link.FullName -Force
+                }
+            }
+        }
+    }
+}
+$runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
+             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') +
+    @(Get-ChildItem Registry::HKEY_USERS | Where-Object {
+        $_.PSChildName -match '^S-1-5-21-[\d-]+$'
+    } | ForEach-Object { 'Registry::' + $_.Name + '\Software\Microsoft\Windows\CurrentVersion\Run' })
+foreach ($path in $runKeys) {
+    if (Test-Path -LiteralPath $path) {
+        $key = Get-Item -LiteralPath $path
+        foreach ($name in $key.GetValueNames()) {
+            if ([Environment]::ExpandEnvironmentVariables([string]$key.GetValue($name)) -match
+                '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])') {
+                Remove-ItemProperty -LiteralPath $path -Name $name
+            }
+        }
+    }
+}
 Remove-Item -LiteralPath $TokenPath -Force
 Write-Host 'Installed: C:\ShiftKioskNG (SYSTEM/Admin write; Users read/execute).'
 Write-Host 'UI logs/queue: %LOCALAPPDATA%\ShiftKioskNG in the signed-in agent account.'
-Write-Host 'Shortcut: Public Desktop\ShiftKioskNG.lnk. Old ShiftKiosk task/shortcut unchanged.'
+Write-Host 'Shortcut: Public Desktop\ShiftKioskNG.lnk. Old client stopped/disabled on this laptop; old files retained.'
 Write-Host 'Transport token copy deleted. Verify normal-user logon and server credential_type before retirement.'

@@ -1,5 +1,87 @@
 # Kiosk NG rollout - 2026-10-03
 
+## CURRENT: ONE HOST / ONE FOLDER / ONE BATCH
+
+This workflow supersedes the manual cleanup/build/ACL steps in the historical
+**ČISTA INSTALACIJA**, **KORACI OPERATERA** and **HOTFIX NA LAPTOPU** sections below.
+Those sections retain evidence and rollback context, not the current installer
+procedure. No package/enrollment/install was executed for this workflow change.
+
+1. **Cloud PC, elevated pwsh 7**, one command (replace hostname for another kiosk):
+
+```powershell
+pwsh -NoProfile -File 'C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1' -Hostname DESKTOP-1302198 -Production
+```
+
+Output is **exclusively `C:\ShiftKiosk\PAKETI\DESKTOP-1302198`**.
+Builder deletes that exact existing host folder and recreates it; never creates
+transfer/retained/hotfix/backup folders. It refuses reparse points and different
+OutDir. It copies the **current secure working tree**, including commit
+**3c1045e** pipe retry/logging; no old ZIP/package is used. `-Production` selects
+the unchanged live config, known tunnel and TLS=true, and explicitly consents
+to one enrollment; builder is not run here. No token exists outside the new
+package in this workflow. Previously created token files are **not** removed
+by this builder. Replacement enrolls another device; it does not revoke any
+old device. Stop on enrollment error; never rerun blindly after partial success.
+Source/config/token ACLs allow only SYSTEM/Admin and the building Windows user
+(read for TeamViewer), not all Users.
+
+2. **TeamViewer file transfer / ordinary S69307**, copy the whole host folder to
+**`C:\Users\S69307\Downloads\DESKTOP-1302198`**, never OneDrive; do not merge an
+older local folder.
+
+3. **Laptop admin cmd / LAPSADMIN**, one command:
+
+```cmd
+call "C:\Users\S69307\Downloads\DESKTOP-1302198\install_kiosk.bat"
+```
+
+The entry BAT takes ownership/repairs the transferred package before loading
+its PowerShell helper: each DACL replaced with SYSTEM/Admin full control,
+no recursive `icacls /T` grants/removals and no transient all-Users token grant.
+Links/junctions stop installation. All helpers use built-in **Windows PowerShell
+5.1**, no laptop pwsh. Bundled Python 3.12.10 supplies machine-wide Python/Tk
+at the explicit path; missing components trigger installer repair/configuration.
+NG tasks and exact NG PIDs stop before replacement; existing log/queues/user
+data are retained, not deleted blindly. Code owner/DACL is repaired even for
+old explicit grants, Users RX only; installed token SYSTEM/Admin only.
+After broker local device-token readiness, old **ShiftKiosk** task on this
+laptop is stopped/disabled, its exact PID stopped and public old shortcut removed;
+old files/interpreter/data remain for rollback, not an active second installation.
+Other kiosks and the server are never altered by laptop installation.
+Transport token is deleted from the transferred folder on success. A separate
+cloud copy still exists until removed by the operator after acceptance: deletion
+on the laptop cannot remotely delete the cloud package's token.
+
+**Separate retirement command**, cloud pwsh 7, only after successful new-client
+cycle/observation acceptance; never part of installation/build:
+
+```powershell
+& 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ShiftKiosk\server\server_config.ini' --i-mean-production device revoke --device-id TsJLW-4YaebanYP5
+```
+
+For a different host replace the **verified superseded device ID**, not the
+hostname and never the new token ID; no automatic all-device revocation.
+The most recently working device on DESKTOP-1302198 is **TsJLW-4YaebanYP5** per
+later evidence; whether iNf8 is already revoked **nije utvrđeno**.
+
+**Limits / not yet proven:** real clean-laptop/TeamViewer ACL repair execution
+has not been tested for this revision. If Windows refuses to read/execute the
+entry BAT itself, its repair code cannot run; unrestricted success from an
+unreadable entry file is impossible. Python reboot-required/locked-file/invalid
+certificate/network conditions stop explicitly, not claimed as first-attempt
+success. Standard old desktop/Startup shortcuts and machine/loaded-user Run entries
+matching the exact old script are removed automatically; unloaded user hives
+and nonstandard launchers remain **nije utvrđeno**, not guessed/deleted.
+Normal S69307 UI starts at logon/NG shortcut,
+not under LAPSADMIN; device-token acceptance still requires the cycle evidence.
+Validation for this revision: syntax checks and one narrow offline temporary-ACL
+check **passed** using Windows PowerShell 5.1: empty child/file DACLs repaired,
+dummy content readable, only SYSTEM/Admin permitted, temporary fixture removed.
+No live enrollment/server/network/installation/full test suite. **No persistent
+output folder was created**; C:\ShiftKiosk\PAKETI\<host> is created only when the
+operator runs the builder.
+
 **Canonical source for NG installation, client findings and evidence status.**
 Canonical server/Pulse state and rollout order:
 `C:\GSDDashboard_secure\documentation\KIOSK_HARDENING_DEPLOY_NOTE.md` and
