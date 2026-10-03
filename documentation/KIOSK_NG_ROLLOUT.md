@@ -21,7 +21,7 @@ this client fix. Old v2.1.1 kiosks retain their legacy key and installation.
 | **PROVEN / DOKAZANO** | Operator's clean install on **DESKTOP-1302198**; **ON_SHIFT -> PAUSE -> ON_SHIFT -> OFF**, supplied `status_log` IDs **1920..1922**, `client_version=3.0.0-ng`, `device_id=iNf8-aq1u50U-KGH`; observation log `device_token`, HTTP **200** |
 | **ACTIVE** | `iNf8-aq1u50U-KGH` |
 | **REVOKED** | `AmSirLHoiQHsOsuY`, `VLOYZdA1vDIm3IIm` |
-| **CORRECTED, NOT CLEAN-MACHINE-TESTED** | Current installer/client: no requests/vendor dependency, protected code DACL/owner, UI Limited, per-user log/queue, separate NG shortcut |
+| **INSTALLED, ACCEPTANCE FAILED 20:00** | Latest clean laptop run supplied by operator: OFF device-token, ON_SHIFT/PAUSE/ON_SHIFT direct legacy, OFF device-token again; hotfix acceptance pending |
 | **FOCUSED TESTS PASSED (prior revisions)** | Offline runtime checks: writable user files/no third-party imports, one-time per-user queue migration, manifest and transport logging. No laptop install from this revision. Latest enrollment/package execution is recorded separately in STATUS |
 | **ENROLLED / PACKAGED 2026-10-03 17:32:56 +02:00** | TsJLW-4YaebanYP5, DESKTOP-1302198; one authorized ShiftKioskDB enrollment and existing-token production/TLS assembly complete. No acceptance/revocation executed |
 | **PROVEN TIMER SOURCE** | Operator-supplied live row 1906: S69307 ON_SHIFT at **11:33:37.952512 local**, received **09:33:35 UTC**, v2.1.1; row 1907 OFF **11:36:21 local**. MIN(agent_timestamp) still returns that first start after later OFF/ON cycles |
@@ -159,11 +159,12 @@ Receipt: `C:\ProgramData\ShiftKioskLiveRollout-1302198\receipt.json`.
 **Do not rerun enroll or (b-live): it is already complete.**
 Package inventory: **14 allow-listed files**, names/sizes inspected, no
 broker.log, device.token.json, queues, vendor, cache or other-device token.
-**Operator pending:** laptop cleanup (a), TeamViewer transfer to **S69307 Downloads**,
-laptop installation/normal-user cycle, cloud log acceptance, transport-token
-cleanup, old-device revocation and laptop recovery disposal.
-**Not proven:** this revision's clean-machine install, Limited UI/log/queue/ACL
-runtime acceptance, physical hotkey. No tunnel contact, live SQL verification,
+**Superseded by operator's 20:00 clean-laptop run:** installation completed,
+but cycle acceptance **FAILED** on three direct legacy POSTs. Do not redo
+enrollment/cleanup/build: use **HOTFIX NA LAPTOPU** below. Transport cleanup,
+old-device retirement/recovery disposal remain gated on successful acceptance.
+**Not proven:** hotfix cycle, full Limited UI/log/queue/ACL acceptance and physical
+hotkey. No tunnel contact, live SQL verification,
 old-device revocation, deploy, restart or profile change was executed here.
 The older manually supplied 2026-10-03 live cycle is not proof of this package.
 
@@ -583,6 +584,141 @@ remains untested; the requested validation is **syntax-only**, not acceptance.
 11. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: ako neuspešno, rollback (g) pre brisanja recovery.
 12. Cloud pwsh 7: pri rollback-u opozovi samo novi uređaj prema (g).
 
+## HOTFIX NA LAPTOPU
+
+**Prepared, not laptop-applied:** cloud folder contains exactly two matching
+secure-source files with normal inherited ACLs. One mocked local regression
+passed (busy -> missing gap -> device; persistent missing -> legacy at 3s;
+next call immediately device; connected empty response -> no legacy replay).
+Hotfix instructions parsed in Windows PowerShell 5.1 and pwsh 7; no live request,
+SQL, task/broker/server restart, enroll, token/config/package/recovery modification
+or full suite executed by this task.
+
+### Cause and supplied evidence (2026-10-03 20:00)
+
+Confirmed code defect in pre-hotfix `ngtransport.py:100-110`: one
+`FileNotFoundError` immediately selects legacy and sets a **30-second shared
+negative cache**; all calls during that period skip opening the pipe. Busy
+exhaustion also sets that cache. The log **does not prove the pipe was absent
+for 17 seconds**: no check occurs for cached calls.
+The supplied sequence is consistent with that exact defect: missing reported
+20:00:40, three legacy POSTs 20:00:40/50/57, device route again 20:01:14.
+
+`broker.py` creates **one** synchronous pipe instance per `_serve_one`, despite
+`PIPE_UNLIMITED_INSTANCES`; it processes upstream/read/write/FlushFileBuffers,
+disconnects/closes, and only then recreates the listener. There can be busy
+periods and a short no-instance window. Opening/closing without a request makes
+ReadFile return no data/broken pipe; the instance is closed and recreated.
+No separate pipe-presence probe is used by the UI. UI startup identity is a
+background thread (`main_kiosk.py:460,861`); the retry worker also calls health
+(`main_kiosk.py:738-747`), while foreground GETs and POSTs execute. Thus concurrent
+pipe attempts are possible; their precise interleaving at 20:00:40 **nije utvrđeno**.
+The broker PID stayed alive per operator evidence; this is not a proven crash.
+Exact triggering Win32 error/OS timing **nije utvrđeno** (old log omitted it).
+The older row **1919 / 11:47:57 UTC** may fit the same failure mode, but its
+route/trigger **nije utvrđeno**; it is not retroactively resolved.
+
+Hotfix: acquire the real connection with CreateFileW (retain Win32 busy vs
+missing codes; no open/close probe), retry busy/missing every 150ms for **at most
+3 seconds** using monotonic time, **no negative cache**. Each new call probes
+by connecting again. Legacy remains when acquisition cannot succeed in that
+window; NG client_version stays 3.0.0-ng. After a connection error following
+write, log delivery unknown and use the existing UI queue, not an immediate
+duplicate legacy POST. Read/write/upstream handling retains existing synchronous
+behavior; the 3-second bound applies to **connection acquisition**, not a new
+response timeout. A broker genuinely stuck/busy longer than the bound can still
+trigger the continuity fallback; no claim guarantees device-token delivery
+under arbitrary upstream stalls. Broker's existing 401/403 credential fallback
+is unchanged to avoid locking out deployed clients.
+UI logs distinguish **pipe busy/retry**, **pipe missing**, **broker error**;
+broker logs processed request timestamp (logging formatter), allow-listed
+path, HTTP/outcome/route/queue state and duration, never request body/key/token.
+Broker concurrency/protocol/identity binding and six server endpoints unchanged.
+
+Operator facts: kiosk.log OFF device 20:00:30; missing/legacy-direct 20:00:40,
+20:00:50, 20:00:57; OFF device 20:01:14. status_log **1924/1928 OFF** device
+**TsJLW-4YaebanYP5**, **1925 ON_SHIFT / 1926 PAUSE / 1927 ON_SHIFT** device NULL,
+version 3.0.0-ng; observation legacy POST IDs **9806/9812/9817**.
+Preceding broker GETs all device-token 200; continuous broker PID from 19:59:13,
+313-byte start-only log and empty broker queue. These facts were supplied,
+not queried/reproduced live by this task.
+
+### 1. TeamViewer transfer — laptop ordinary user S69307
+
+Cloud hotfix folder **`C:\ShiftKiosk\KIOSK_HOTFIX_20261003`** contains only
+**broker.py / ngtransport.py**, with ordinary inherited ACLs, no config/token.
+Copy with **TeamViewer** to
+**`C:\Users\S69307\Downloads\KIOSK_HOTFIX_20261003`**; never OneDrive.
+No old package/ZIP/token/recovery was modified to prepare this folder.
+
+### 2. Apply — laptop admin Windows PowerShell 5.1 / LAPSADMIN
+
+One line at a time, same session, STOP on any error. This restarts only the
+laptop NG tasks/processes, **not** any server. These commands are instructions,
+not executed on the laptop by this task. Keep backup until acceptance/rollback;
+do not run the clean-install cleanup or recovery disposal before acceptance.
+
+```powershell
+$ErrorActionPreference = 'Stop'; function Assert-TestLaptop { if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer.' }; if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator required.' } }; Assert-TestLaptop
+$Source = 'C:\Users\S69307\Downloads\KIOSK_HOTFIX_20261003'; $Target = 'C:\ShiftKioskNG'; $Backup = 'C:\ProgramData\ShiftKioskRecovery-1302198\hotfix-backup'; $Files = @('broker.py', 'ngtransport.py'); if (Test-Path -LiteralPath $Backup) { throw 'Backup already exists: stop, do not overwrite.' }; if (@(Compare-Object $Files @(Get-ChildItem -LiteralPath $Source -Force -File | Select-Object -ExpandProperty Name)).Count -or @(Get-ChildItem -LiteralPath $Source -Force -Directory).Count) { throw 'Hotfix must contain exactly broker.py and ngtransport.py.' }; foreach ($f in $Files) { if (-not (Test-Path -LiteralPath (Join-Path $Target $f) -PathType Leaf)) { throw 'Existing NG file missing.' } }
+Assert-TestLaptop; foreach ($p in @($Source, $Target, 'C:\ProgramData\ShiftKioskRecovery-1302198')) { if (Test-Path -LiteralPath $p) { $a = Get-Item -LiteralPath $p; while ($a) { if ($a.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Junction/link forbidden.' }; $a = $a.Parent }; if (@(Get-ChildItem -LiteralPath $p -Recurse -Force).Where({ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Reparse point found: stop.' } } }; if ($Source -match '(?i)OneDrive') { throw 'OneDrive forbidden.' }
+Assert-TestLaptop; foreach ($name in @('ShiftKioskNG-Broker', 'ShiftKioskNG-UI')) { $task = Get-ScheduledTask -TaskName $name; Stop-ScheduledTask -InputObject $task }; Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('python.exe', 'pythonw.exe') -and $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKioskNG\\(?:broker|main_kiosk)\.py(?:$|["\s])' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Assert-TestLaptop; New-Item -ItemType Directory -Path $Backup -Force | Out-Null; & icacls $Backup /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Backup ACL failed.' }; foreach ($f in $Files) { Copy-Item -LiteralPath (Join-Path $Target $f) -Destination (Join-Path $Backup $f) }; $SavedAcls = @($Files | ForEach-Object { @{ Name = $_; Sddl = (Get-Acl -LiteralPath (Join-Path $Target $_)).Sddl } }); ConvertTo-Json -InputObject $SavedAcls | Set-Content -LiteralPath (Join-Path $Backup 'acls.json') -Encoding Unicode
+Assert-TestLaptop; foreach ($f in $Files) { $p = Join-Path $Target $f; Copy-Item -LiteralPath (Join-Path $Source $f) -Destination $p -Force; $acl = New-Object Security.AccessControl.FileSecurity; $acl.SetAccessRuleProtection($true, $false); $acl.SetOwner((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544'))); foreach ($sid in @('S-1-5-18', 'S-1-5-32-544')) { $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier($sid)), [Security.AccessControl.FileSystemRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow))) }; $acl.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule((New-Object Security.Principal.SecurityIdentifier('S-1-5-32-545')), [Security.AccessControl.FileSystemRights]::ReadAndExecute, [Security.AccessControl.AccessControlType]::Allow))); Set-Acl -LiteralPath $p -AclObject $acl; if ((Get-FileHash -LiteralPath $p).Hash -ne (Get-FileHash -LiteralPath (Join-Path $Source $f)).Hash) { throw 'Hotfix copy hash mismatch.' } }
+Assert-TestLaptop; Start-ScheduledTask -TaskName 'ShiftKioskNG-Broker'; Start-Sleep -Seconds 3; $Broker = @(Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('python.exe', 'pythonw.exe') -and $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKioskNG\\broker\.py(?:$|["\s])' }); if ($Broker.Count -ne 1) { throw 'Expected one running broker.py: stop.' }; $Broker | Select-Object ProcessId, CreationDate; & 'C:\Program Files\Python312\python.exe' -E -s 'C:\ShiftKioskNG\kiosk_selfcheck.py' --broker; if ($LASTEXITCODE) { throw 'Broker pipe/device-token-mode check failed.' }
+```
+
+Only the two filenames are copied/ACL'd; **device.token.json and config.ini
+remain untouched**. Parent code ACL remains as installed (Users RX).
+Do not start the UI task from the LAPSADMIN session: it may bind the wrong user.
+Rollback if needed: in this same guarded 5.1 session stop the NG tasks/processes
+using the stop line above, then restore the two backed-up files and original ACLs:
+
+```powershell
+Assert-TestLaptop; foreach ($entry in @(Get-Content -LiteralPath (Join-Path $Backup 'acls.json') -Raw -Encoding Unicode | ConvertFrom-Json)) { if ($entry.Name -notin @('broker.py', 'ngtransport.py')) { throw 'Invalid backup manifest.' }; $p = Join-Path 'C:\ShiftKioskNG' $entry.Name; Copy-Item -LiteralPath (Join-Path $Backup $entry.Name) -Destination $p -Force; $acl = New-Object Security.AccessControl.FileSecurity; $acl.SetSecurityDescriptorSddlForm($entry.Sddl); Set-Acl -LiteralPath $p -AclObject $acl }; Start-ScheduledTask -TaskName 'ShiftKioskNG-Broker'
+```
+
+### 3. Cycle — laptop ordinary user S69307
+
+Log off/on as **S69307**, or use Public Desktop **ShiftKioskNG** shortcut.
+Record start/end of the new cycle, including UTC interval for server verification
+(run these in **S69307 Windows PowerShell 5.1**, before/after the cycle):
+
+```powershell
+if ($env:COMPUTERNAME -ine 'DESKTOP-1302198' -or $env:USERNAME -ine 'S69307') { throw 'Use S69307 on the test laptop.' }; [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss')
+```
+
+Perform **ON_SHIFT -> PAUSE -> ON_SHIFT -> OFF** once; require four
+`status via=device http=200` UI messages and corresponding broker path/outcome/
+duration logs. No legacy-direct or queued-only success is acceptance.
+Save the UTC bounds/rows; no new timer/shift-start semantics are implied.
+
+### 4. Server acceptance — cloud pwsh 7 operator, later authorized read only
+
+**Not executed by this task (SQL prohibited).** The command below selects the
+SQL instance from config without displaying keys. Queries cover the **hotfix cycle**,
+not the earlier enrollment interval. Prompted bounds must be those actually
+recorded on the laptop; none are guessed.
+
+```powershell
+$ErrorActionPreference = 'Stop'; $CycleStart = Read-Host 'Recorded cycle start UTC yyyy-MM-ddTHH:mm:ss'; $CycleEnd = Read-Host 'Recorded cycle end UTC yyyy-MM-ddTHH:mm:ss'; foreach ($v in @($CycleStart, $CycleEnd)) { if ($v -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$') { throw 'Invalid cycle UTC bound.' } }; if ([DateTime]$CycleEnd -le [DateTime]$CycleStart) { throw 'Invalid cycle interval.' }
+$Ini = Get-Content -LiteralPath 'C:\ShiftKiosk\server\server_config.ini' -Raw; $DbBlock = [regex]::Match($Ini, '(?ms)^\s*\[Database\]\s*\r?\n(.*?)(?=^\s*\[|\z)').Groups[1].Value; $SqlServer = [regex]::Match($DbBlock, '(?m)^\s*server\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); $Database = [regex]::Match($DbBlock, '(?m)^\s*database\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); if (-not $SqlServer -or $Database -ne 'ShiftKioskDB') { throw 'Unexpected database config.' }
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, status, client_version, device_id, agent_timestamp, server_received FROM dbo.status_log WHERE agent_hostname='DESKTOP-1302198' AND agent_username='S69307' AND server_received BETWEEN '$CycleStart' AND '$CycleEnd' ORDER BY id;"
+if ($LASTEXITCODE) { throw 'Cycle status read failed.' }
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, ts, credential_type, device_id, client_version, path, status_code FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND ts BETWEEN '$CycleStart' AND '$CycleEnd' ORDER BY id; IF EXISTS (SELECT 1 FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND credential_type='legacy_key' AND ts BETWEEN '$CycleStart' AND '$CycleEnd') THROW 50001, 'Legacy fallback during hotfix cycle', 1;"
+if ($LASTEXITCODE) { throw 'Cycle credential acceptance failed.' }
+```
+
+Require exactly the four ordered statuses **ON_SHIFT, PAUSE, ON_SHIFT, OFF**,
+all **device_id=TsJLW-4YaebanYP5**, **client_version=3.0.0-ng** in status_log.
+Correlate four successful POST `/api/status` observations with **device_token**,
+same device/version, HTTP **200**, and **ZERO legacy_key** observations for this
+laptop throughout the interval. Wait for buffered audit flush. Missing rows,
+extra/queued events or mismatched interval mean acceptance **not proven**, STOP;
+do not retire old devices or erase recovery before resolving.
+Historical server_received UTC meaning is operator-supplied; if actual row clock
+differs, correlate IDs/event timestamps explicitly rather than widening blindly.
+
 ## 3. Acceptance and token cleanup
 
 On a later authorized laptop run, verify normal-user logon, log creation,
@@ -694,6 +830,7 @@ an error; this is not a claim that the observed live 0 was caused by that code.
 | UI log/queue ACL | **Corrected in code** with per-user runtime files; clean-machine test pending |
 | Shortcut and RunLevel | **Corrected in installer**: separate NG shortcut, UI Limited, replaced protected code DACL/owner; clean-machine test pending |
 | Legacy POST 11:47:57 UTC | **Unexplained**. Code has two fallbacks: broker absent/unreachable -> direct legacy, device 401/403 -> broker legacy; these possibilities do not establish which occurred |
+| Three legacy POSTs 20:00:40/50/57 | Pre-hotfix immediate missing fallback + shared 30s negative cache proven in code; triggering pipe timing **nije utvrđeno**. Hotfix retries busy/missing up to 3s and never caches absence; one mocked local regression passed. Laptop acceptance pending |
 | Hotkey | Code calls OFF and now logs accepted vs queued locally truthfully; **physical hotkey/exit test not performed** |
 | Timer definition | Source proven by row 1906 and MIN(agent_timestamp); local first ON_SHIFT of day, no reset after OFF/ON. **Namera nepoznata**, intentionally no server change |
 | Pulse live count | **Not determined**; not an expected virtual-location exclusion in the global metric |

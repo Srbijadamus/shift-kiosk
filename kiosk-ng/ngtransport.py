@@ -9,8 +9,8 @@ calls these functions instead of `requests` directly. Each one:
   2. if the broker is not reachable, falls back to a DIRECT call with the legacy
      key, exactly as the old client does today.
 
-Rule 1 of the project is that an agent must never be blocked from starting a
-shift. So every failure path here degrades; none of them raises into the UI.
+Pipe acquisition retries before legacy fallback. Once connected, uncertain
+delivery is retained by the UI queue rather than duplicated through legacy.
 
 Drop-in signatures match the old client's helpers, so the UI diff stays tiny.
 """
@@ -18,6 +18,8 @@ Drop-in signatures match the old client's helpers, so the UI diff stays tiny.
 from __future__ import annotations
 
 import configparser
+import ctypes
+from ctypes import wintypes
 import json
 import os
 import socket
@@ -45,7 +47,6 @@ USERNAME = os.getlogin()
 HOSTNAME = socket.gethostname()
 
 _log_cb = None
-_broker_down_until = 0.0          # simple circuit breaker, avoids a stall per call
 
 
 def set_logger(cb):
@@ -65,53 +66,75 @@ def _log(msg):
 # Broker channel
 # --------------------------------------------------------------------------
 def broker_available() -> bool:
-    """Circuit-breaker state only.
+    """Availability is established by opening the pipe, never cached or probed."""
+    return True
 
-    The previous version also tested `Path(PIPE_NAME).exists() is not None`,
-    which is always True because .exists() returns a bool - a no-op check
-    (independent review, finding 11). A named pipe cannot be probed reliably
-    with Path.exists() anyway; the only honest test is to open it, which
-    _broker_call does.
-    """
-    return time.time() >= _broker_down_until
+
+def _open_broker_pipe():
+    # Preserve Win32 ERROR_PIPE_BUSY instead of the CRT's ambiguous file errno.
+    import msvcrt
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    create = kernel32.CreateFileW
+    create.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                       wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    create.restype = wintypes.HANDLE
+    handle = create(PIPE_NAME, 0xC0000000, 0, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        fd = msvcrt.open_osfhandle(handle, os.O_RDWR | os.O_BINARY)
+    except OSError:
+        kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+        kernel32.CloseHandle(handle)
+        raise
+    try:
+        return os.fdopen(fd, "r+b", buffering=0)
+    except OSError:
+        os.close(fd)
+        raise
 
 
 def _broker_call(req: dict, timeout: float | None = None) -> dict | None:
-    """One request/response over the named pipe. Returns None when unreachable."""
-    global _broker_down_until
-    if time.time() < _broker_down_until:
-        return None
-    deadline = time.time() + (timeout or BROKER_TIMEOUT)
+    """Retry connection acquisition only; never replay a possibly sent event."""
+    deadline = time.monotonic() + min(3.0, timeout or BROKER_TIMEOUT)
     while True:
         try:
-            # Opening the pipe as a file is enough for a byte-mode pipe.
-            with open(PIPE_NAME, "r+b", buffering=0) as pipe:
-                pipe.write((json.dumps(req) + "\n").encode("utf-8"))
-                pipe.flush()
-                buf = b""
-                while b"\n" not in buf:
-                    chunk = pipe.read(65536)
-                    if not chunk:
-                        break
-                    buf += chunk
-                if not buf:
-                    return None
-                return json.loads(buf.decode("utf-8", "replace").strip())
-        except FileNotFoundError:
-            _broker_down_until = time.time() + 30
-            _log("[transport] broker pipe not present - using the legacy path")
-            return None
+            pipe = _open_broker_pipe()
+            break
         except OSError as exc:
-            # ERROR_PIPE_BUSY: another instance is being served; retry briefly.
-            if getattr(exc, "winerror", None) == 231 and time.time() < deadline:
-                time.sleep(0.15)
+            missing = isinstance(exc, FileNotFoundError) or getattr(exc, "winerror", None) == 2
+            busy = getattr(exc, "winerror", None) == 231
+            remaining = deadline - time.monotonic()
+            if (missing or busy) and remaining > 0:
+                _log("[transport] pipe missing/retry" if missing else
+                     "[transport] pipe busy/retry")
+                time.sleep(min(0.15, remaining))
                 continue
-            _broker_down_until = time.time() + 30
-            _log(f"[transport] broker unavailable ({exc}) - using the legacy path")
+            _log("[transport] pipe missing after retry deadline - using legacy path" if missing else
+                 "[transport] pipe busy/retry deadline exhausted - using legacy path" if busy else
+                 f"[transport] broker error opening pipe winerror={getattr(exc, 'winerror', None)} - using legacy path")
             return None
-        except Exception as exc:
-            _log(f"[transport] broker error ({exc}) - using the legacy path")
-            return None
+    try:
+        with pipe:
+            pipe.write((json.dumps(req) + "\n").encode("utf-8"))
+            pipe.flush()
+            buf = b""
+            while b"\n" not in buf:
+                chunk = pipe.read(65536)
+                if not chunk:
+                    break
+                buf += chunk
+            if not buf:
+                raise ValueError("Empty broker response")
+            result = json.loads(buf.decode("utf-8", "replace").strip())
+            if not isinstance(result, dict):
+                raise ValueError("Invalid broker response")
+            return result
+    except (OSError, ValueError) as exc:
+        _log(f"[transport] broker error after connection type={type(exc).__name__}; delivery unknown")
+        # The broker may already have accepted this event. Do not duplicate it
+        # through legacy; the UI retains undelivered events in its existing queue.
+        return {"ok": False, "error": "delivery unknown", "queued": False}
 
 
 # --------------------------------------------------------------------------
@@ -206,8 +229,8 @@ def shift_status(username: str | None = None):
 
 def today_holiday():
     r = _broker_call({"op": "get", "path": "/api/today-holiday"}, timeout=5)
-    if r is not None and r.get("ok"):
-        b = r.get("body") or {}
+    if r is not None:
+        b = (r.get("body") or {}) if r.get("ok") else {}
         return b.get("holiday", False), b.get("name", "")
     st, body = _direct("GET", "/api/today-holiday", timeout=4)
     if st == 200 and isinstance(body, dict):

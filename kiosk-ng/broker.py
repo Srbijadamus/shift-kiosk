@@ -411,19 +411,33 @@ class Broker:
             # degrades to trusting the body -- exactly the bug this whole
             # exercise is about. Caught by tests/test_broker_identity.py.
             data = self._read_line(handle)
-            if data is None:
+            if not data:
+                log.info("pipe client disconnected without request")
                 return
             caller = _caller_username(handle)
+            started = time.monotonic()
             try:
                 req = json.loads(data)
-            except Exception:
+                if not isinstance(req, dict):
+                    raise ValueError("Request must be an object")
+            except ValueError:
+                log.warning("request path=invalid outcome=bad-json duration_ms=%.1f",
+                            (time.monotonic() - started) * 1000)
                 self._write(handle, {"ok": False, "error": "bad json"})
                 return
+            requested_path = req.get("path")
+            path = "/api/status" if req.get("op") == "status" else (
+                requested_path if isinstance(requested_path, str) and requested_path in ALLOWED_GET else
+                "ping" if req.get("op") == "ping" else "invalid")
             try:
                 resp = self.handle(req, caller)
             except Exception as exc:
-                log.error("handler error: %s", exc)
+                log.error("handler error type=%s", type(exc).__name__)
                 resp = {"ok": False, "error": "internal"}
+            log.info("request path=%s ok=%s http=%s via=%s queued=%s duration_ms=%.1f",
+                     path, bool(resp.get("ok")), resp.get("status"),
+                     resp.get("via", "broker"), bool(resp.get("queued")),
+                     (time.monotonic() - started) * 1000)
             self._write(handle, resp)
         finally:
             kernel32.FlushFileBuffers(handle)

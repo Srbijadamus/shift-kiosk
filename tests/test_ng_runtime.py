@@ -9,7 +9,7 @@ import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / "kiosk-ng"
@@ -19,6 +19,49 @@ import ngtransport
 
 
 class NgRuntimeTests(unittest.TestCase):
+    def test_pipe_retry_and_missing_fallback_without_network(self):
+        clock = [0.0]
+        def sleep(seconds):
+            clock[0] += seconds
+        response = MagicMock()
+        response.__enter__.return_value = response
+        response.read.return_value = b'{"ok":true,"status":200,"via":"device"}\n'
+        busy = OSError("busy")
+        busy.winerror = 231
+        with patch.object(ngtransport.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(ngtransport.time, "sleep", side_effect=sleep), \
+             patch.object(ngtransport, "_log") as logger, \
+             patch.object(ngtransport, "_direct", return_value=(200, {})) as direct, \
+             patch.object(ngtransport, "_open_broker_pipe",
+                          side_effect=[busy, FileNotFoundError(), response]) as opening:
+            self.assertEqual(ngtransport.send_status({"status": "ON_SHIFT"}), (True, False))
+            direct.assert_not_called()
+            self.assertEqual(opening.call_count, 3)
+            self.assertTrue(any("pipe busy/retry" in c.args[0] for c in logger.call_args_list))
+            self.assertTrue(any("pipe missing/retry" in c.args[0] for c in logger.call_args_list))
+        clock[0] = 0.0
+        with patch.object(ngtransport.time, "monotonic", side_effect=lambda: clock[0]), \
+             patch.object(ngtransport.time, "sleep", side_effect=sleep), \
+             patch.object(ngtransport, "_log"), \
+             patch.object(ngtransport, "_direct", return_value=(200, {})) as direct, \
+             patch.object(ngtransport, "_open_broker_pipe", side_effect=FileNotFoundError()):
+            self.assertEqual(ngtransport.send_status({"status": "PAUSE"}), (True, False))
+            self.assertAlmostEqual(clock[0], 3.0)
+            self.assertEqual(direct.call_args.kwargs["body"]["client_version"], "3.0.0-ng")
+        # No 30-second negative cache survives a transient failure.
+        with patch.object(ngtransport, "_open_broker_pipe", return_value=response), \
+             patch.object(ngtransport, "_direct") as direct, \
+             patch.object(ngtransport, "_log"):
+            self.assertEqual(ngtransport.send_status({"status": "OFF"}), (True, False))
+            direct.assert_not_called()
+        response.read.return_value = b""
+        with patch.object(ngtransport, "_open_broker_pipe", return_value=response), \
+             patch.object(ngtransport, "_direct") as direct, \
+             patch.object(ngtransport, "_log") as logger:
+            self.assertEqual(ngtransport.send_status({"status": "OFF"}), (False, False))
+            direct.assert_not_called()
+            self.assertTrue(any("broker error" in c.args[0] for c in logger.call_args_list))
+
     def test_shift_status_keeps_first_day_start_as_naive_local_time(self):
         tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
         function = next(node for node in tree.body
