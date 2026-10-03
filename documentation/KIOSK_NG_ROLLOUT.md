@@ -59,8 +59,9 @@ vendor or other runtime state is copied. Python installer source is
 tokens/packages must never be committed.
 
 The builder enrolls **one** device with `admin_cli.py device enroll --hostname
-... --out <package>\<HOSTNAME>.token.json`. Do not pre-enroll then run it again.
-Manual enrollment is an alternative workflow, not an additional step.
+... --out <package>\<HOSTNAME>.token.json` by default. Do not pre-enroll then
+run the default mode again. For explicit operator enrollment, pass **-TokenPath**
+to reuse that credential: assembly then performs **no enrollment/database access**.
 Record hostname/device ID, never token contents.
 
 Inputs are explicit environment variables:
@@ -81,7 +82,8 @@ HTTPS requires `verify_tls=true`; fix certificates rather than disabling TLS.
 Loopback is accepted only for a package addressed to the builder's own machine.
 Using this example's URL for a different laptop was a real packaging hole:
 localhost on that laptop is not the cloud PC. The builder now rejects it.
-The laptop procedure below uses a reachable cloud-PC test address instead.
+The optional test procedure below uses a reachable cloud-PC address; the main
+(b-live) procedure uses the operator-proven production tunnel with TLS.
 
 URL, verify_tls and api_key are written into package config; keys are never
 printed. Output must be a new directory outside the repository, OneDrive and
@@ -92,7 +94,9 @@ which could capture secret variables.
 **STOP** on missing prerequisite, ACL or enrollment error. Do not distribute a
 partial package. If enrollment committed before file/ACL failure, inspect/revoke
 the orphan in a separately authorized operation before retrying.
-The builder is syntax-checked, not executed/integration-tested.
+The builder, including the optional existing-token assembly path, is
+syntax-checked only, not executed/integration-tested. The default enroll path
+is unchanged; no enrollment is performed by this documentation delivery.
 
 ## 2. Transfer to Downloads and install through admin cmd
 
@@ -141,10 +145,12 @@ installer location. Installed-token-as-input is rejected before modifying tasks.
 
 ## ČISTA INSTALACIJA NA TEST LAPTOPU DESKTOP-1302198
 
-**Prepared procedure, NOT executed/clean-machine-proven for this revision.**
-It uses only **ShiftKioskTest / 8011**, not the live server/database or a tunnel.
-The old working production cycle remains the separate evidence in the ledger.
-The cloud-PC name, network route and test-agent availability are not established
+**Prepared commands, NOT executed for this documentation delivery.**
+**Main flow: (b-live)**, the production **dan1** server and the tunnel/TLS path
+manually proven on **2026-10-03**. This does not claim that the latest installer
+revision has passed clean-machine acceptance. **Optional flow: (b)**, isolated
+**ShiftKioskTest / 8011**, which does **not** prove tunnel, TLS or live-server behavior.
+For optional (b), cloud-PC name, network route and test-agent availability are not established
 by repository files (**nije utvrđeno**); commands derive the actual cloud name
 and explicitly stop if it is unreachable, rather than invent an IP/tunnel.
 Do not run this procedure on any of the 60 operational kiosks.
@@ -152,21 +158,17 @@ Do not run this procedure on any of the 60 operational kiosks.
 Commands in each block are separate, complete console lines: paste **one line
 at a time**, in the stated shell/session. No pasted multiline if/else or param
 blocks. **On any error, STOP; never paste the next destructive line.**
-Run cleanup only in an elevated **cmd**, then start **pwsh** below, using the
-same Windows account that owns any per-user Python installation. This laptop's
-user was reported to have admin rights; elevation by a different LAPS account
-does not uninstall another user's Python. The guards refuse that unsupported
-case. No uninstall product GUID or Python cache path is guessed.
+Laptop has **no pwsh** (operator verified): paste laptop lines into
+**Administrator: Windows PowerShell**, **Windows PowerShell 5.1 / LAPSADMIN**.
+Cloud-PC lines use **pwsh 7**. LAPSADMIN cannot uninstall another user's
+per-user Python merely by reading its own HKCU; the guard stops on that case.
+Removal under the original owner is **nije utvrđeno**, not silently simulated.
+No uninstall product GUID or Python cache path is guessed.
 
 ### (a) Laptop: archive rollback material, then remove old installations
 
-Open **cmd as administrator** on DESKTOP-1302198, then:
-
-```cmd
-pwsh -NoProfile
-```
-
-All following lines in this subsection are **pwsh**, same elevated session:
+Open **Administrator: Windows PowerShell** on DESKTOP-1302198 as **LAPSADMIN**.
+All following lines are **Windows PowerShell 5.1**, same elevated session:
 
 ```powershell
 $ErrorActionPreference = 'Stop'
@@ -206,7 +208,7 @@ Do not claim a complete wipe if another account/location is found; stop and
 inventory it under its owning account. Do not load/edit unrelated user hives.
 LocalAppData logs/queues are retained as evidence, not used to supply code,
 requests or permissions to the new installation.
-If uninstall returned 3010, reboot first. In a new elevated cmd/pwsh, paste the
+If uninstall returned 3010, reboot first. In a new admin Windows PowerShell 5.1, paste the
 guard definition from (a), then the following line; continue with the two guarded
 residual-directory removal lines and final check above, not with archive creation:
 
@@ -214,10 +216,13 @@ residual-directory removal lines and final check above, not with archive creatio
 Assert-TestLaptop; $Recovery = 'C:\ProgramData\ShiftKioskRecovery-1302198'; $PythonDirs = @(Get-Content -LiteralPath "$Recovery\python-files.json" -Raw | ConvertFrom-Json | ForEach-Object { $_.Original }); if (@($PythonDirs | Where-Object { $_ -notin @('C:\Program Files\Python312', 'C:\Program Files (x86)\Python312-32', "$env:LOCALAPPDATA\Programs\Python\Python312", "$env:LOCALAPPDATA\Programs\Python\Python312-32") }).Count) { throw 'Unexpected Python cleanup path.' }
 ```
 
-### (b) Cloud PC: test configuration, one enrollment, package
+### (b) OPTIONAL Cloud PC: test configuration, one enrollment, package
 
 Use elevated **cmd**, then `pwsh -NoProfile`. These are later operator commands,
 not operations performed for this delivery. No live config is read/changed:
+This option needs a cloud-PC **test server on 8011**; startup is shown below
+from `server.py` and its `SHIFTKIOSK_CONFIG` selection. Reachability from the
+laptop is **nije utvrđeno**. It does not exercise tunnel/TLS/the live server.
 
 ```powershell
 $ErrorActionPreference = 'Stop'; if ($env:COMPUTERNAME -ieq 'DESKTOP-1302198') { throw 'This block belongs on the cloud PC.' }
@@ -248,26 +253,84 @@ No firewall/VPN configuration or test-agent creation is inferred here. Approved
 network access and an existing agent in ShiftKioskTest are prerequisites.
 Do not weaken a firewall, use a tunnel, or point the package to 8000/5000.
 
+### (b-live) MAIN Cloud PC: explicit production enrollment, tunnel/TLS package
+
+**Operator-only commands for later approved live operation; do not execute as
+part of this delivery.** Server stays on **dan1**; no restart/profile change.
+Manually proven 2026-10-03: `https://ssr7tm2l-8000.euw.devtunnels.ms`,
+**verify_tls=true**, version **3.0.0-ng**, `device_token` observations.
+Clean-laptop acceptance of the new installer remains outstanding.
+Use an elevated **pwsh 7** cloud-PC session, not the laptop console.
+
+The builder does **not** reject this tunnel URL. Its deliberate production
+gate is **`SHIFTKIOSK_PACKAGE_PRODUCTION=1`**, based on database **ShiftKioskDB**
+in the selected config, not the URL. `admin_cli.py` independently requires
+**`--i-mean-production`**. The explicit enroll below is the **only** enroll:
+builder **`-TokenPath`** assembles using that existing token without another
+database operation. Without `-TokenPath` the builder would enroll a second device.
+
+```powershell
+$ErrorActionPreference = 'Stop'; if ($env:COMPUTERNAME -ieq 'DESKTOP-1302198') { throw 'Use the cloud PC, not the laptop.' }
+$Python = 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe'; $LiveConfig = 'C:\ShiftKiosk\server\server_config.ini'; foreach ($p in @($Python, $LiveConfig, 'C:\ShiftKiosk\deploy\Files\python-3.12.10-amd64.exe')) { if (-not (Test-Path -LiteralPath $p -PathType Leaf)) { throw 'Live packaging prerequisite missing: stop.' } }
+$LiveWork = 'C:\ProgramData\ShiftKioskLiveRollout-1302198'; if (Test-Path -LiteralPath $LiveWork) { throw 'Existing enrollment workspace: inspect receipt, do not enroll twice.' }; New-Item -ItemType Directory -Path $LiveWork | Out-Null; & icacls $LiveWork /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect credential workspace.' }
+$Out = 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM'; if (Test-Path -LiteralPath $Out) { Move-Item -LiteralPath $Out -Destination ($Out + '.retained-' + (Get-Date -Format 'yyyyMMdd-HHmmss')) }; $Since = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss'); $EnrollToken = "$LiveWork\DESKTOP-1302198.token.json"
+& $Python 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ShiftKiosk\server\server_config.ini' --i-mean-production device enroll --hostname DESKTOP-1302198 --out $EnrollToken
+if ($LASTEXITCODE -ne 0) { throw 'Enrollment failed: inspect device record before retry; do not enroll again blindly.' }; $DeviceId = (Get-Content -LiteralPath $EnrollToken -Raw | ConvertFrom-Json).device_id; if ($DeviceId -notmatch '^[A-Za-z0-9_-]+$') { throw 'Invalid device ID.' }; @{ device_id = $DeviceId; since = $Since; url = 'https://ssr7tm2l-8000.euw.devtunnels.ms'; database = 'ShiftKioskDB' } | ConvertTo-Json | Set-Content -LiteralPath "$LiveWork\receipt.json" -Encoding utf8
+$env:SHIFTKIOSK_CONFIG = $LiveConfig; $env:SHIFTKIOSK_PACKAGE_PYTHON = $Python; $env:SHIFTKIOSK_PACKAGE_URL = 'https://ssr7tm2l-8000.euw.devtunnels.ms'; $env:SHIFTKIOSK_PACKAGE_VERIFY_TLS = 'true'; $env:SHIFTKIOSK_PACKAGE_PRODUCTION = '1'
+pwsh -NoProfile -File 'C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1' -Hostname DESKTOP-1302198 -OutDir 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM' -TokenPath 'C:\ProgramData\ShiftKioskLiveRollout-1302198\DESKTOP-1302198.token.json'
+if ($LASTEXITCODE -ne 0) { throw 'Assembly failed: retain original token/receipt for diagnosis, do not re-enroll.' }; Remove-Item Env:\SHIFTKIOSK_PACKAGE_PRODUCTION; Write-Host "Package ready; device_id=$DeviceId"
+```
+
+`--out` saves the token without displaying it. The builder reads **api_key**
+from `[Server]` in `C:\ShiftKiosk\server\server_config.ini`, writes only the
+packaged client config, and prints **neither key nor token**. Never display
+config/token contents or run a transcript/debug trace. The database associated
+with a token cannot be inferred from token JSON: the explicit enroll/config
+and retained receipt establish which flow issued it.
+Transfer/install via **(c)/(d)**; use **(e-live)**, not test log verification.
+Never change the fallback legacy key or revoke all devices: 60 old kiosks remain.
+
 ### (c) Transfer to the laptop's Downloads
 
 Using approved secure transfer, copy the **whole new folder**
-`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM` into the signed-in laptop account's
+`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM` into the **LAPSADMIN** laptop account's
 **Downloads\KIOSK NOVI SA ZASTITOM**. Do not merge an old folder. The transport
 path/tool is not established (**nije utvrđeno**), so no share/drive is invented.
-On the laptop, in its same guarded admin **pwsh** session:
+On the laptop, in its same guarded admin **Windows PowerShell 5.1** session:
 
 ```powershell
 Assert-TestLaptop; $Package = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM'; if (-not (Test-Path -LiteralPath "$Package\DESKTOP-1302198.token.json") -or -not (Test-Path -LiteralPath "$Package\Files\python-3.12.10-amd64.exe")) { throw 'Incomplete Downloads package.' }; if ($Package -match '(?i)OneDrive') { throw 'Synced path forbidden.' }; & icacls $Package /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' /T | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect transferred package.' }
-$ClientConfig = Get-Content -LiteralPath "$Package\kiosk-ng\config.ini"; $Url = [Uri](($ClientConfig | Select-String '^\s*url\s*=').Line -replace '^\s*url\s*=\s*', ''); if ($Url.Scheme -ne 'http' -or $Url.Port -ne 8011 -or $Url.IsLoopback -or $Url.Host -like '*.devtunnels.ms') { throw 'Expected direct remote test server on 8011.' }; if (-not (Test-NetConnection -ComputerName $Url.Host -Port 8011 -InformationLevel Quiet)) { throw 'Test server unreachable: stop, do not install against live server.' }
-Write-Host "Admin cmd install path: $Package"; exit
+$ClientConfig = Get-Content -LiteralPath "$Package\kiosk-ng\config.ini"; $Url = [Uri](($ClientConfig | Select-String '^\s*url\s*=').Line -replace '^\s*url\s*=\s*', ''); $Tls = (($ClientConfig | Select-String '^\s*verify_tls\s*=').Line -replace '^\s*verify_tls\s*=\s*', '').Trim(); if ($Url.IsLoopback) { throw 'Laptop loopback forbidden.' }
 ```
 
-HTTP here is only the isolated approved test network; production requires
-proper HTTPS/TLS. The package remains sensitive because of the fallback key.
+Paste **only ONE** of these endpoint guards in the laptop **5.1** session.
+For main **(b-live)**:
+
+```powershell
+if ($Url.AbsoluteUri.TrimEnd('/') -ne 'https://ssr7tm2l-8000.euw.devtunnels.ms' -or $Tls -ine 'true') { throw 'Wrong live URL/TLS setting.' }; if (-not (Test-NetConnection -ComputerName $Url.Host -Port 443 -InformationLevel Quiet)) { throw 'Tunnel HTTPS unreachable: stop.' }
+```
+
+For optional **(b)**:
+
+```powershell
+if ($Url.Scheme -ne 'http' -or $Url.Port -ne 8011 -or $Url.Host -like '*.devtunnels.ms' -or $Tls -ine 'false') { throw 'Expected isolated test server on 8011.' }; if (-not (Test-NetConnection -ComputerName $Url.Host -Port 8011 -InformationLevel Quiet)) { throw 'Test server unreachable: stop.' }
+```
+
+TCP connectivity is not certificate/authentication proof; acceptance requires
+the real UI requests and correlated logs. Never bypass certificate validation.
+HTTP applies only to the isolated optional test network.
+The package remains sensitive because of the fallback key.
 
 ### (d) Install from elevated cmd, then accept as the normal user
 
-Back in the original elevated **cmd** (same user, hence same Downloads):
+From laptop admin **Windows PowerShell 5.1 / LAPSADMIN**, launch admin cmd
+(inherits elevation); no pwsh or Windows Terminal is needed:
+
+```powershell
+Assert-TestLaptop; Start-Process -FilePath $env:ComSpec -ArgumentList '/d /k'
+```
+
+In that **cmd** (same LAPSADMIN user, hence same Downloads):
 
 ```cmd
 if /I not "%COMPUTERNAME%"=="DESKTOP-1302198" exit /b 1
@@ -279,13 +342,16 @@ Require exit code zero; on reboot-required result reboot and rerun the installer
 from this folder. It bundles Python/Tk, needs no pip/requests/vendor, creates its
 own NG shortcut, code ACL and token ACL. Broker readiness alone is not server
 acceptance. Log off/on as the **normal test-agent account**, not LAPSADMIN, and
-use the NG shortcut if needed. Confirm actual `%LOCALAPPDATA%\ShiftKioskNG\kiosk.log`
+use the NG shortcut if needed. For (b-live) use the authorized existing agent;
+for (b), the existing test identity. Confirm `%LOCALAPPDATA%\ShiftKioskNG\kiosk.log`
 is created, UI task is Limited, broker SYSTEM, code/config Users RX and token
 SYSTEM/Admin-only. Use **ON_SHIFT -> PAUSE -> ON_SHIFT -> OFF** only for that
-existing test identity. Physical shortcut/hotkey and this revision's installation
+chosen identity/database. Physical shortcut/hotkey and this revision's installation
 are not marked proven until the laptop run records its results.
 
 ### (e) Cloud PC: read-only test-log verification
+
+**Optional (b) only**, not acceptance of (b-live).
 
 In a **second cloud-PC pwsh** session (not the foreground server console):
 
@@ -304,10 +370,47 @@ successes: legacy_key fallback is **not acceptance**. Allow the buffered audit
 flush to complete before concluding there is no observation. Do not use
 `device list.last_seen` as proof; no live database query is required.
 
+### (e-live) MAIN Cloud PC: verify production observations, then retire old device
+
+In cloud-PC **pwsh 7**, operator-only **read** commands after (b-live)/(c)/(d).
+The actual SQL instance is taken from the live config, not guessed.
+These commands are documented, **not executed for this delivery**:
+
+```powershell
+$ErrorActionPreference = 'Stop'; $Receipt = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskLiveRollout-1302198\receipt.json' -Raw | ConvertFrom-Json; $DeviceId = $Receipt.device_id; $Since = $Receipt.since; if ($DeviceId -notmatch '^[A-Za-z0-9_-]+$' -or $Since -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$' -or $Receipt.database -ne 'ShiftKioskDB') { throw 'Invalid live receipt.' }
+$Ini = Get-Content -LiteralPath 'C:\ShiftKiosk\server\server_config.ini' -Raw; $DbBlock = [regex]::Match($Ini, '(?ms)^\s*\[Database\]\s*\r?\n(.*?)(?=^\s*\[|\z)').Groups[1].Value; $SqlServer = [regex]::Match($DbBlock, '(?m)^\s*server\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); $Database = [regex]::Match($DbBlock, '(?m)^\s*database\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); if (-not $SqlServer -or $Database -ne 'ShiftKioskDB') { throw 'Unexpected live database config.' }
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, agent_username, agent_hostname, status, agent_timestamp, server_received, client_version, device_id FROM dbo.status_log WHERE device_id='$DeviceId' AND agent_hostname='DESKTOP-1302198' AND client_version='3.0.0-ng' ORDER BY id;"
+if ($LASTEXITCODE) { throw 'Live status_log read failed: stop.' }
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, ts, hostname, agent_username, credential_type, client_version, device_id, method, path, status_code, decision FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND ts>='$Since' ORDER BY id;"
+if ($LASTEXITCODE) { throw 'Live observation read failed: stop.' }
+```
+
+Require version **3.0.0-ng**, the **new device_id** and intended agent/status
+cycle in status_log, matching `device_token / 200 / allow` POST `/api/status`
+in sec_observation_log. Inspect legacy_key observations too: fallback is not
+success. Audit flushing is buffered; `last_seen` is not proof.
+Windows integrated SQL read access is required; if denied, authorization under
+the operator's account is **nije utvrđeno**; do not improvise credentials.
+
+After both checks **PASS**, perform (f) and retire **only** the superseded device.
+For this laptop the prior active ID recorded on 2026-10-03 is
+**iNf8-aq1u50U-KGH**; confirm it is the old laptop device, not the new receipt ID.
+In the same cloud-PC **pwsh 7** session, after that operator confirmation:
+
+```powershell
+$OldDeviceId = 'iNf8-aq1u50U-KGH'; if ($OldDeviceId -eq $DeviceId) { throw 'Do not revoke the accepted new device.' }; & 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ShiftKiosk\server\server_config.ini' --i-mean-production device revoke --device-id $OldDeviceId
+if ($LASTEXITCODE) { throw 'Old-device retirement failed.' }
+```
+
+Revocation does not shut down a legacy-key kiosk or stop a scheduled task.
+Retire the old **laptop** task separately; cleanup (a) already removes it here.
+Do not apply this laptop cleanup to the 60 operating legacy kiosks.
+
 ### (f) Delete transport tokens, not the installed credential
 
 Installer success already removes the laptop transport token. In elevated
-laptop **pwsh**, keep installed `C:\ShiftKioskNG\device.token.json`:
+laptop **Windows PowerShell 5.1 / LAPSADMIN**, keep installed
+`C:\ShiftKioskNG\device.token.json`:
 
 ```powershell
 if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer.' }; $p = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
@@ -319,15 +422,26 @@ Cloud-PC **pwsh**, only after acceptance:
 $p = 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
 ```
 
+For **(b-live)** also delete the explicit enrollment transport file in cloud
+**pwsh 7** (retain its nonsecret receipt):
+
+```powershell
+$p = 'C:\ProgramData\ShiftKioskLiveRollout-1302198\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+```
+
 Delete any **specifically identified** additional transport copy through its
 approved transfer tool; no broad token search/deletion. Retain the guarded
 recovery and receipt until rollback is no longer needed; config still makes
 the package sensitive. A later reinstall needs a separate transport copy.
+**No token file may remain in OneDrive, including synced Desktop, even AFTER
+installation.** Remove any individually identified accidental copy and its
+sync/recycle-bin residue under the approved corporate procedure; that procedure
+is **nije utvrđeno** here. Never use OneDrive to transport the token in the first place.
 
 ### (g) Rollback: restore what cleanup removed, not just uninstall NG
 
 The side-by-side uninstaller alone cannot restore a wiped old client/Python.
-Use elevated laptop **cmd**, then `pwsh -NoProfile`; redefine the guard (same
+Use laptop **Administrator: Windows PowerShell 5.1 / LAPSADMIN**; redefine the guard (same
 single-line function from (a)) and set `$Recovery` to the same fixed path:
 
 ```powershell
@@ -348,13 +462,62 @@ actions and logoff/logon behavior before starting restored clients. Do not
 start both old and NG UI tasks as steady state. This file-based rollback and
 the cleanup are **not laptop-tested**; restored historical RunLevel/vendor
 permissions are not represented as newly hardened.
-On the cloud PC, retire **only this newly enrolled test device**, using the
+For optional **(b)**, on the cloud PC retire **only this newly enrolled test device**, using the
 retained receipt and test config (not the previously active production device):
 
 ```powershell
 $r = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskTestRollout\receipt.json' -Raw | ConvertFrom-Json; & 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ProgramData\ShiftKioskTestRollout\server_config.test.ini' device revoke --device-id $r.device_id
 if ($LASTEXITCODE) { throw 'Test-device revocation failed.' }
 ```
+
+For **(b-live) rollback**, cloud-PC **pwsh 7**, retire only the NEW receipt
+device after restoring the old installation; do not confuse with (e-live)'s old ID:
+
+```powershell
+$r = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskLiveRollout-1302198\receipt.json' -Raw | ConvertFrom-Json; & 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ShiftKiosk\server\server_config.ini' --i-mean-production device revoke --device-id $r.device_id
+if ($LASTEXITCODE) { throw 'New live-device rollback revocation failed.' }
+```
+
+If the old device was already revoked, restoring its token does **not** reactivate
+it; legacy fallback is not renewed device-token proof. Recovery of its
+device-token acceptance is **nije utvrđeno** by these rollback commands.
+
+### Recovery disposal and Windows PowerShell 5.1 compatibility
+
+`C:\ProgramData\ShiftKioskRecovery-1302198` contains **old credentials: legacy
+key AND device token**, plus Python/task/shortcut backups. Keep admin/SYSTEM ACLs
+only while testing/rollback is needed. **Delete it after the test is finished
+and acceptance or rollback is signed off**. In laptop admin **Windows PowerShell 5.1**,
+redefine `Assert-TestLaptop` from (a) if this is a new session, then:
+
+```powershell
+Assert-TestLaptop; $Recovery = 'C:\ProgramData\ShiftKioskRecovery-1302198'; if (Test-Path -LiteralPath $Recovery) { if (@(Get-Item -LiteralPath $Recovery; Get-ChildItem -LiteralPath $Recovery -Recurse -Force).Where({ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Unexpected recovery reparse point: stop.' }; Remove-Item -LiteralPath 'C:\ProgramData\ShiftKioskRecovery-1302198' -Recurse -Force }
+```
+
+All laptop lines in (a), (c), (d), (f), (g) and disposal are 5.1-compatible:
+`.Where()` exists since PowerShell 4; `ConvertTo-Json -InputObject`, `Get-Content
+-Raw`, `$ErrorActionPreference='Stop'`, `Start-Process -ArgumentList` and
+`Set-Content -Encoding Unicode` exist in 5.1. No laptop line uses `utf8NoBOM`,
+`ConvertTo-Json -AsArray`, pwsh, or PowerShell 7-only syntax. UTF-16LE task XML
+is read by `Get-Content -Raw`; JSON metadata is written/read in the same 5.1
+environment. Native command exit codes need explicit `$LASTEXITCODE` checks;
+`$ErrorActionPreference` alone does not handle them. Full laptop execution
+remains untested; the requested validation is **syntax-only**, not acceptance.
+
+### KORACI OPERATERA
+
+1. Laptop: admin Windows PowerShell 5.1 / LAPSADMIN, proveri hostname.
+2. Laptop: sačuvaj recovery i ukloni stare instalacije prema (a).
+3. Cloud PC: pwsh 7, izaberi (b-live) ili opciono (b).
+4. Cloud PC: enroll jednom, sklopi paket u C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM.
+5. Prenesi ceo paket u LAPSADMIN Downloads, nikad OneDrive.
+6. Laptop: proveri URL/TLS prema izabranom toku, instaliraj iz admin cmd.
+7. Laptop: normalni agent, proveri UI/log/ACL i ON_SHIFT/PAUSE/ON_SHIFT/OFF.
+8. Cloud PC: proveri status_log i sec_observation_log prema (e-live) ili (e).
+9. Obriši transport tokene na laptopu, cloud PC-u i mestu prenosa.
+10. Cloud PC: posle prihvatanja opozovi samo prethodni uređaj prema (e-live).
+11. Ako prihvatanje nije uspelo, rollback prema (g).
+12. Po zatvaranju testa obriši recovery sa starim kredencijalima.
 
 ## 3. Acceptance and token cleanup
 
@@ -488,3 +651,8 @@ Latest correction: one mocked local-naive shift-status regression and one
 offline PowerShell endpoint guard test passed; current PowerShell sources and
 documented pwsh command blocks parsed. No clean-laptop, enrollment, SQL, network
 or server run was performed. The installed-token input guard is checked offline.
+Live-flow documentation update: every standalone PowerShell command line and
+the builder parsed using **Windows PowerShell 5.1.26100.9444**, without execution.
+Only syntax was checked; no tests, enrollment, SQL, TLS/tunnel contact, server
+operation or deployment occurred. The explicit-token assembly path remains
+unexecuted; the 2026-10-03 manual proof applies to the supplied production flow.

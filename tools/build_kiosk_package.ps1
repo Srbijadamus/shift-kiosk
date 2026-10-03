@@ -1,11 +1,12 @@
 <#
 .SYNOPSIS
-    Assemble a per-host kiosk package and enroll ONE device. This is not a dry run.
+    Assemble a per-host kiosk package; enroll once unless -TokenPath is supplied.
 .DESCRIPTION
     Never run for syntax verification. Configuration is explicit through environment:
     SHIFTKIOSK_CONFIG, SHIFTKIOSK_PACKAGE_URL, SHIFTKIOSK_PACKAGE_VERIFY_TLS (true/false),
     SHIFTKIOSK_PACKAGE_PYTHON (optional). Live enrollment also requires
-    SHIFTKIOSK_PACKAGE_PRODUCTION=1. No key or token contents are printed.
+    SHIFTKIOSK_PACKAGE_PRODUCTION=1. -TokenPath reuses an operator-enrolled
+    credential without database access. No key or token contents are printed.
 #>
 [CmdletBinding()]
 param(
@@ -13,7 +14,8 @@ param(
     [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')]
     [string] $Hostname,
     [Parameter(Mandatory)]
-    [string] $OutDir
+    [string] $OutDir,
+    [string] $TokenPath
 )
 
 $ErrorActionPreference = 'Stop'
@@ -99,6 +101,18 @@ if ($production -and $env:SHIFTKIOSK_PACKAGE_PRODUCTION -ne '1') {
 if (-not $production -and $database -ne 'ShiftKioskTest') {
     throw 'Only ShiftKioskTest or explicitly approved ShiftKioskDB enrollment is supported.'
 }
+if ($TokenPath) {
+    if (-not (Test-Path -LiteralPath $TokenPath -PathType Leaf)) {
+        throw 'Operator-enrolled token file not found.'
+    }
+    $enrolled = Get-Content -LiteralPath $TokenPath -Raw | ConvertFrom-Json
+    if ($enrolled.hostname -ine $Hostname -or
+        $enrolled.device_id -notmatch '^[A-Za-z0-9_-]+$' -or
+        $enrolled.device_token -isnot [string] -or
+        [string]::IsNullOrWhiteSpace($enrolled.device_token)) {
+        throw 'Operator-enrolled token must contain a device ID/token and match Hostname.'
+    }
+}
 
 $files = @('broker.py', 'main_kiosk.py', 'ngtransport.py', 'kiosk_runtime.py', 'kiosk_selfcheck.py', 'theme.py', 'config.ini',
            'install_kiosk_ng.bat', 'install_kiosk_ng.ps1', 'uninstall_kiosk_ng.bat', 'collect_laptop_facts.ps1')
@@ -142,12 +156,16 @@ foreach ($setting in @(
 }
 [IO.File]::WriteAllText($packageConfig, $text, [Text.UTF8Encoding]::new($false))
 $tokenFile = Join-Path $out "$Hostname.token.json"
-$arguments = @((Join-Path $PSScriptRoot 'admin_cli.py'), '--config', $config)
-if ($production) { $arguments += '--i-mean-production' }
-$arguments += @('device', 'enroll', '--hostname', $Hostname, '--out', $tokenFile)
-& $python @arguments
-if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
-    throw 'Enrollment failed. Package is incomplete; inspect device records before retrying. Do not distribute.'
+if ($TokenPath) {
+    Copy-Item -LiteralPath $TokenPath -Destination $tokenFile
+} else {
+    $arguments = @((Join-Path $PSScriptRoot 'admin_cli.py'), '--config', $config)
+    if ($production) { $arguments += '--i-mean-production' }
+    $arguments += @('device', 'enroll', '--hostname', $Hostname, '--out', $tokenFile)
+    & $python @arguments
+    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
+        throw 'Enrollment failed. Package is incomplete; inspect device records before retrying. Do not distribute.'
+    }
 }
 & icacls $tokenFile /inheritance:r /grant:r '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' | Out-Null
 if ($LASTEXITCODE -ne 0) { throw 'Token ACL failed. Do not distribute; secure the package and revoke the enrolled device.' }
