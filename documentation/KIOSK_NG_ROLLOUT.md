@@ -22,7 +22,8 @@ this client fix. Old v2.1.1 kiosks retain their legacy key and installation.
 | **ACTIVE** | `iNf8-aq1u50U-KGH` |
 | **REVOKED** | `AmSirLHoiQHsOsuY`, `VLOYZdA1vDIm3IIm` |
 | **CORRECTED, NOT CLEAN-MACHINE-TESTED** | Current installer/client: no requests/vendor dependency, protected code DACL/owner, UI Limited, per-user log/queue, separate NG shortcut |
-| **FOCUSED TESTS PASSED** | Offline runtime checks: writable user files/no third-party imports, one-time per-user queue migration, manifest and transport logging. Installer/builder parser checks passed. No actual install/enrollment run |
+| **FOCUSED TESTS PASSED (prior revisions)** | Offline runtime checks: writable user files/no third-party imports, one-time per-user queue migration, manifest and transport logging. No laptop install from this revision. Latest enrollment/package execution is recorded separately in STATUS |
+| **ENROLLED / PACKAGED 2026-10-03 17:32:56 +02:00** | TsJLW-4YaebanYP5, DESKTOP-1302198; one authorized ShiftKioskDB enrollment and existing-token production/TLS assembly complete. No acceptance/revocation executed |
 | **PROVEN TIMER SOURCE** | Operator-supplied live row 1906: S69307 ON_SHIFT at **11:33:37.952512 local**, received **09:33:35 UTC**, v2.1.1; row 1907 OFF **11:36:21 local**. MIN(agent_timestamp) still returns that first start after later OFF/ON cycles |
 | **UNEXPLAINED / NIJE UTVRDJENO** | Legacy-key `POST /api/status` at **11:47:57 UTC**; intention of first-start-of-day shift definition (**namera nepoznata**) |
 | **NOT TESTED** | Physical clean-machine acceptance of this revision and `Ctrl+Shift+Alt+A` |
@@ -94,9 +95,10 @@ which could capture secret variables.
 **STOP** on missing prerequisite, ACL or enrollment error. Do not distribute a
 partial package. If enrollment committed before file/ACL failure, inspect/revoke
 the orphan in a separately authorized operation before retrying.
-The builder, including the optional existing-token assembly path, is
-syntax-checked only, not executed/integration-tested. The default enroll path
-is unchanged; no enrollment is performed by this documentation delivery.
+The existing-token production assembly path was executed once for
+**TsJLW-4YaebanYP5**, following explicit enrollment: see STATUS.
+The default builder-enroll path was not run in this delivery. Packaging proves
+file assembly/configuration, **not** clean-laptop UI/ACL/TLS runtime acceptance.
 
 ## 2. Transfer to Downloads and install through admin cmd
 
@@ -145,7 +147,50 @@ installer location. Installed-token-as-input is rejected before modifying tasks.
 
 ## ČISTA INSTALACIJA NA TEST LAPTOPU DESKTOP-1302198
 
-**Prepared commands, NOT executed for this documentation delivery.**
+### STATUS — 2026-10-03
+
+**Cloud-PC (b-live) EXECUTED:** one production enrollment at
+**2026-10-03 17:32:56 +02:00**, new **device_id=TsJLW-4YaebanYP5**.
+Package built with the same token, production consent, tunnel URL and
+**verify_tls=true** at **`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM`**.
+Old package retained as
+`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM.retained-20261003-173254`.
+Receipt: `C:\ProgramData\ShiftKioskLiveRollout-1302198\receipt.json`.
+**Do not rerun enroll or (b-live): it is already complete.**
+Package inventory: **14 allow-listed files**, names/sizes inspected, no
+broker.log, device.token.json, queues, vendor, cache or other-device token.
+**Operator pending:** laptop cleanup (a), TeamViewer transfer to **S69307 Downloads**,
+laptop installation/normal-user cycle, cloud log acceptance, transport-token
+cleanup, old-device revocation and laptop recovery disposal.
+**Not proven:** this revision's clean-machine install, Limited UI/log/queue/ACL
+runtime acceptance, physical hotkey. No tunnel contact, live SQL verification,
+old-device revocation, deploy, restart or profile change was executed here.
+The older manually supplied 2026-10-03 live cycle is not proof of this package.
+
+Package file inventory inspected on the cloud PC (relative names, bytes):
+
+| File | Bytes |
+|---|---:|
+| DESKTOP-1302198.token.json | 139 |
+| Files\python-3.12.10-amd64.exe | 26964224 |
+| install_kiosk.bat | 1750 |
+| kiosk-ng\broker.py | 19657 |
+| kiosk-ng\collect_laptop_facts.ps1 | 6578 |
+| kiosk-ng\config.ini | 683 |
+| kiosk-ng\install_kiosk_ng.bat | 252 |
+| kiosk-ng\install_kiosk_ng.ps1 | 7736 |
+| kiosk-ng\kiosk_runtime.py | 958 |
+| kiosk-ng\kiosk_selfcheck.py | 646 |
+| kiosk-ng\main_kiosk.py | 65681 |
+| kiosk-ng\ngtransport.py | 9317 |
+| kiosk-ng\theme.py | 2902 |
+| kiosk-ng\uninstall_kiosk_ng.bat | 3058 |
+
+Copied client helpers match secure sources; config URL/TLS and unchanged
+fallback key compared in memory without displaying secrets. Only the token
+bound to the new device/hostname is packaged; installed `device.token.json`
+is created later by the installer. No network or SQL was used for this inventory.
+
 **Main flow: (b-live)**, the production **dan1** server and the tunnel/TLS path
 manually proven on **2026-10-03**. This does not claim that the latest installer
 revision has passed clean-machine acceptance. **Optional flow: (b)**, isolated
@@ -255,8 +300,8 @@ Do not weaken a firewall, use a tunnel, or point the package to 8000/5000.
 
 ### (b-live) MAIN Cloud PC: explicit production enrollment, tunnel/TLS package
 
-**Operator-only commands for later approved live operation; do not execute as
-part of this delivery.** Server stays on **dan1**; no restart/profile change.
+**Already executed once: see STATUS; commands retained for audit, NOT for
+rerunning enrollment.** Server stays on **dan1**; no restart/profile change.
 Manually proven 2026-10-03: `https://ssr7tm2l-8000.euw.devtunnels.ms`,
 **verify_tls=true**, version **3.0.0-ng**, `device_token` observations.
 Clean-laptop acceptance of the new installer remains outstanding.
@@ -292,14 +337,19 @@ Never change the fallback legacy key or revoke all devices: 60 old kiosks remain
 
 ### (c) Transfer to the laptop's Downloads
 
-Using approved secure transfer, copy the **whole new folder**
-`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM` into the **LAPSADMIN** laptop account's
-**Downloads\KIOSK NOVI SA ZASTITOM**. Do not merge an old folder. The transport
-path/tool is not established (**nije utvrđeno**), so no share/drive is invented.
+**Responsible session: laptop ordinary user S69307 / TeamViewer transfer.**
+Using **TeamViewer**, copy the **whole new folder**
+`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM` into
+**`C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM`**.
+Do not merge an old folder; if this exact target exists, stop and retain the
+old copy separately through TeamViewer before transfer.
+Then switch responsibility to **laptop admin Windows PowerShell 5.1 / LAPSADMIN**.
+Its `$env:USERPROFILE` is LAPSADMIN, **not S69307**: do not derive the package
+path from that environment variable.
 On the laptop, in its same guarded admin **Windows PowerShell 5.1** session:
 
 ```powershell
-Assert-TestLaptop; $Package = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM'; if (-not (Test-Path -LiteralPath "$Package\DESKTOP-1302198.token.json") -or -not (Test-Path -LiteralPath "$Package\Files\python-3.12.10-amd64.exe")) { throw 'Incomplete Downloads package.' }; if ($Package -match '(?i)OneDrive') { throw 'Synced path forbidden.' }; & icacls $Package /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' /T | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect transferred package.' }
+Assert-TestLaptop; $Package = 'C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM'; if (-not (Test-Path -LiteralPath "$Package\DESKTOP-1302198.token.json") -or -not (Test-Path -LiteralPath "$Package\Files\python-3.12.10-amd64.exe")) { throw 'Incomplete S69307 Downloads package.' }; if ($Package -match '(?i)OneDrive') { throw 'Synced path forbidden.' }; $ancestor = Get-Item -LiteralPath $Package; while ($ancestor) { if ($ancestor.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Package path traverses a junction/link: stop.' }; $ancestor = $ancestor.Parent }; if (@(Get-ChildItem -LiteralPath $Package -Recurse -Force).Where({ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Package contains a junction/link: stop.' }; & icacls $Package /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' /T | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect transferred package.' }
 $ClientConfig = Get-Content -LiteralPath "$Package\kiosk-ng\config.ini"; $Url = [Uri](($ClientConfig | Select-String '^\s*url\s*=').Line -replace '^\s*url\s*=\s*', ''); $Tls = (($ClientConfig | Select-String '^\s*verify_tls\s*=').Line -replace '^\s*verify_tls\s*=\s*', '').Trim(); if ($Url.IsLoopback) { throw 'Laptop loopback forbidden.' }
 ```
 
@@ -330,18 +380,22 @@ From laptop admin **Windows PowerShell 5.1 / LAPSADMIN**, launch admin cmd
 Assert-TestLaptop; Start-Process -FilePath $env:ComSpec -ArgumentList '/d /k'
 ```
 
-In that **cmd** (same LAPSADMIN user, hence same Downloads):
+**Responsible session: laptop admin cmd / LAPSADMIN.**
+Use the explicit **S69307 Downloads** path despite running as LAPSADMIN:
 
 ```cmd
 if /I not "%COMPUTERNAME%"=="DESKTOP-1302198" exit /b 1
-cd /d "%USERPROFILE%\Downloads\KIOSK NOVI SA ZASTITOM"
-call install_kiosk.bat
+cd /d "C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM"
+if not exist "C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM\install_kiosk.bat" exit /b 1
+call "C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM\install_kiosk.bat"
+echo Installer exit code: %ERRORLEVEL%
 ```
 
 Require exit code zero; on reboot-required result reboot and rerun the installer
 from this folder. It bundles Python/Tk, needs no pip/requests/vendor, creates its
 own NG shortcut, code ACL and token ACL. Broker readiness alone is not server
-acceptance. Log off/on as the **normal test-agent account**, not LAPSADMIN, and
+acceptance. **Responsible session switches to laptop ordinary user S69307**:
+log off/on as **S69307**, not LAPSADMIN, and
 use the NG shortcut if needed. For (b-live) use the authorized existing agent;
 for (b), the existing test identity. Confirm `%LOCALAPPDATA%\ShiftKioskNG\kiosk.log`
 is created, UI task is Limited, broker SYSTEM, code/config Users RX and token
@@ -372,16 +426,17 @@ flush to complete before concluding there is no observation. Do not use
 
 ### (e-live) MAIN Cloud PC: verify production observations, then retire old device
 
-In cloud-PC **pwsh 7**, operator-only **read** commands after (b-live)/(c)/(d).
+**Responsible session: cloud pwsh 7**, operator-only **read** commands after
+the laptop S69307 cycle. These reads are not authorized/executed by this delivery.
 The actual SQL instance is taken from the live config, not guessed.
 These commands are documented, **not executed for this delivery**:
 
 ```powershell
 $ErrorActionPreference = 'Stop'; $Receipt = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskLiveRollout-1302198\receipt.json' -Raw | ConvertFrom-Json; $DeviceId = $Receipt.device_id; $Since = $Receipt.since; if ($DeviceId -notmatch '^[A-Za-z0-9_-]+$' -or $Since -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$' -or $Receipt.database -ne 'ShiftKioskDB') { throw 'Invalid live receipt.' }
 $Ini = Get-Content -LiteralPath 'C:\ShiftKiosk\server\server_config.ini' -Raw; $DbBlock = [regex]::Match($Ini, '(?ms)^\s*\[Database\]\s*\r?\n(.*?)(?=^\s*\[|\z)').Groups[1].Value; $SqlServer = [regex]::Match($DbBlock, '(?m)^\s*server\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); $Database = [regex]::Match($DbBlock, '(?m)^\s*database\s*=\s*([^\r\n]+)').Groups[1].Value.Trim(); if (-not $SqlServer -or $Database -ne 'ShiftKioskDB') { throw 'Unexpected live database config.' }
-sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, agent_username, agent_hostname, status, agent_timestamp, server_received, client_version, device_id FROM dbo.status_log WHERE device_id='$DeviceId' AND agent_hostname='DESKTOP-1302198' AND client_version='3.0.0-ng' ORDER BY id;"
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; IF NOT EXISTS (SELECT 1 FROM dbo.status_log WHERE device_id='$DeviceId' AND agent_hostname='DESKTOP-1302198' AND agent_username='S69307' AND client_version='3.0.0-ng') THROW 50001, 'New device/version evidence absent', 1; SELECT id, agent_username, agent_hostname, status, agent_timestamp, server_received, client_version, device_id FROM dbo.status_log WHERE device_id='$DeviceId' AND agent_hostname='DESKTOP-1302198' AND client_version='3.0.0-ng' ORDER BY id;"
 if ($LASTEXITCODE) { throw 'Live status_log read failed: stop.' }
-sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; SELECT id, ts, hostname, agent_username, credential_type, client_version, device_id, method, path, status_code, decision FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND ts>='$Since' ORDER BY id;"
+sqlcmd -S $SqlServer -d ShiftKioskDB -E -b -Q "IF DB_NAME() <> 'ShiftKioskDB' THROW 50000, 'Wrong database', 1; IF NOT EXISTS (SELECT 1 FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND device_id='$DeviceId' AND agent_username='S69307' AND client_version='3.0.0-ng' AND credential_type='device_token' AND method='POST' AND path='/api/status' AND status_code=200 AND ts>='$Since') THROW 50002, 'Device-token HTTP 200 evidence absent', 1; SELECT id, ts, hostname, agent_username, credential_type, client_version, device_id, method, path, status_code, decision FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND ts>='$Since' ORDER BY id;"
 if ($LASTEXITCODE) { throw 'Live observation read failed: stop.' }
 ```
 
@@ -392,12 +447,17 @@ success. Audit flushing is buffered; `last_seen` is not proof.
 Windows integrated SQL read access is required; if denied, authorization under
 the operator's account is **nije utvrđeno**; do not improvise credentials.
 
-After both checks **PASS**, perform (f) and retire **only** the superseded device.
+After both queries succeed, inspect the returned intended S69307 status cycle
+and absence of fallback during that cycle. **Only after acceptance PASS**,
+the same **cloud pwsh 7** operator deletes the two new transport copies, retains
+the receipt, and retires **only** the superseded device. No automatic success is
+claimed by listing rows; incomplete cycle/legacy fallback means STOP.
 For this laptop the prior active ID recorded on 2026-10-03 is
 **iNf8-aq1u50U-KGH**; confirm it is the old laptop device, not the new receipt ID.
 In the same cloud-PC **pwsh 7** session, after that operator confirmation:
 
 ```powershell
+$p = 'C:\ProgramData\ShiftKioskLiveRollout-1302198\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }; $p = 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
 $OldDeviceId = 'iNf8-aq1u50U-KGH'; if ($OldDeviceId -eq $DeviceId) { throw 'Do not revoke the accepted new device.' }; & 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ShiftKiosk\server\server_config.ini' --i-mean-production device revoke --device-id $OldDeviceId
 if ($LASTEXITCODE) { throw 'Old-device retirement failed.' }
 ```
@@ -405,6 +465,10 @@ if ($LASTEXITCODE) { throw 'Old-device retirement failed.' }
 Revocation does not shut down a legacy-key kiosk or stop a scheduled task.
 Retire the old **laptop** task separately; cleanup (a) already removes it here.
 Do not apply this laptop cleanup to the 60 operating legacy kiosks.
+Then responsibility switches to **laptop admin Windows PowerShell 5.1 / LAPSADMIN**:
+perform (f)'s laptop transport cleanup and **Recovery disposal** below,
+deleting `C:\ProgramData\ShiftKioskRecovery-1302198` only after acceptance/sign-off.
+It contains old key/token and must not be retained after the test is closed.
 
 ### (f) Delete transport tokens, not the installed credential
 
@@ -413,7 +477,7 @@ laptop **Windows PowerShell 5.1 / LAPSADMIN**, keep installed
 `C:\ShiftKioskNG\device.token.json`:
 
 ```powershell
-if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer.' }; $p = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+Assert-TestLaptop; $p = 'C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
 ```
 
 Cloud-PC **pwsh**, only after acceptance:
@@ -452,7 +516,7 @@ Assert-TestLaptop; foreach ($p in @(Get-Content -LiteralPath "$Recovery\python-f
 Assert-TestLaptop; foreach ($p in @(Get-Content -LiteralPath "$Recovery\folders.json" -Raw | ConvertFrom-Json)) { if ($p -notin @('C:\ShiftKiosk', 'C:\ShiftKioskNG') -or (Test-Path -LiteralPath $p)) { throw 'Unexpected/existing restore target.' }; New-Item -ItemType Directory -Path $p | Out-Null; & icacls $p /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect restored credentials before copying.' }; Copy-Item -Path (Join-Path (Join-Path $Recovery (Split-Path $p -Leaf)) '*') -Destination $p -Recurse -Force }
 Assert-TestLaptop; if (Test-Path -LiteralPath 'C:\ShiftKioskNG\device.token.json') { & icacls 'C:\ShiftKioskNG\device.token.json' /inheritance:r /grant:r '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Restored token ACL failed.' } }
 Assert-TestLaptop; foreach ($a in @(Get-Content -LiteralPath "$Recovery\acls.json" -Raw | ConvertFrom-Json)) { if ($a.Path -eq 'C:\ShiftKiosk' -or $a.Path.StartsWith('C:\ShiftKiosk\', [StringComparison]::OrdinalIgnoreCase)) { $acl = New-Object Security.AccessControl.FileSecurity; if ($a.Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity }; $acl.SetSecurityDescriptorSddlForm($a.Sddl); Set-Acl -LiteralPath $a.Path -AclObject $acl } }
-Assert-TestLaptop; $Installer = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM\kiosk-ng\install_kiosk_ng.ps1'; $tokens = $null; $errors = $null; $ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$errors); if ($errors.Count) { throw 'Cannot read ACL helper.' }; $f = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Set-CodeAcl' }, $true); if (-not $f) { throw 'ACL helper missing.' }; . ([scriptblock]::Create($f.Extent.Text)); if (Test-Path -LiteralPath 'C:\ShiftKioskNG') { Set-CodeAcl 'C:\ShiftKioskNG' $true; foreach ($item in Get-ChildItem -LiteralPath 'C:\ShiftKioskNG' -Recurse -Force) { if ($item.Name -ne 'device.token.json') { Set-CodeAcl $item.FullName $item.PSIsContainer } } }
+Assert-TestLaptop; $Installer = 'C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM\kiosk-ng\install_kiosk_ng.ps1'; $tokens = $null; $errors = $null; $ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$errors); if ($errors.Count) { throw 'Cannot read ACL helper.' }; $f = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Set-CodeAcl' }, $true); if (-not $f) { throw 'ACL helper missing.' }; . ([scriptblock]::Create($f.Extent.Text)); if (Test-Path -LiteralPath 'C:\ShiftKioskNG') { Set-CodeAcl 'C:\ShiftKioskNG' $true; foreach ($item in Get-ChildItem -LiteralPath 'C:\ShiftKioskNG' -Recurse -Force) { if ($item.Name -ne 'device.token.json') { Set-CodeAcl $item.FullName $item.PSIsContainer } } }
 Assert-TestLaptop; foreach ($s in @(Get-Content -LiteralPath "$Recovery\shortcuts.json" -Raw | ConvertFrom-Json)) { Copy-Item -LiteralPath $s.Saved -Destination $s.Original -Force }; foreach ($r in @(Get-Content -LiteralPath "$Recovery\run.json" -Raw | ConvertFrom-Json)) { New-ItemProperty -LiteralPath $r.Path -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
 Assert-TestLaptop; foreach ($t in @(Get-Content -LiteralPath "$Recovery\tasks.json" -Raw | ConvertFrom-Json)) { Register-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Xml (Get-Content -LiteralPath "$Recovery\Tasks\$($t.TaskName).xml" -Raw) -Force | Out-Null }
 ```
@@ -506,18 +570,18 @@ remains untested; the requested validation is **syntax-only**, not acceptance.
 
 ### KORACI OPERATERA
 
-1. Laptop: admin Windows PowerShell 5.1 / LAPSADMIN, proveri hostname.
-2. Laptop: sačuvaj recovery i ukloni stare instalacije prema (a).
-3. Cloud PC: pwsh 7, izaberi (b-live) ili opciono (b).
-4. Cloud PC: enroll jednom, sklopi paket u C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM.
-5. Prenesi ceo paket u LAPSADMIN Downloads, nikad OneDrive.
-6. Laptop: proveri URL/TLS prema izabranom toku, instaliraj iz admin cmd.
-7. Laptop: normalni agent, proveri UI/log/ACL i ON_SHIFT/PAUSE/ON_SHIFT/OFF.
-8. Cloud PC: proveri status_log i sec_observation_log prema (e-live) ili (e).
-9. Obriši transport tokene na laptopu, cloud PC-u i mestu prenosa.
-10. Cloud PC: posle prihvatanja opozovi samo prethodni uređaj prema (e-live).
-11. Ako prihvatanje nije uspelo, rollback prema (g).
-12. Po zatvaranju testa obriši recovery sa starim kredencijalima.
+1. Cloud pwsh 7: (b-live) već izvršen, TsJLW-4YaebanYP5; ne ponavljaj enroll.
+2. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: hostname, recovery, čišćenje (a).
+3. Laptop običan korisnik S69307: TeamViewer prenos u C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM.
+4. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: provera putanje, ACL, URL/TLS (c).
+5. Laptop admin cmd / LAPSADMIN: instalater iz C:\Users\S69307\Downloads\KIOSK NOVI SA ZASTITOM (d).
+6. Laptop običan korisnik S69307: UI/log i ON_SHIFT/PAUSE/ON_SHIFT/OFF.
+7. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: provera Limited UI, SYSTEM brokera i ACL.
+8. Cloud pwsh 7: novi device_id/3.0.0-ng u status_log i device_token u sec_observation_log (e-live).
+9. Cloud pwsh 7: posle PASS obriši transport tokene i opozovi samo iNf8-aq1u50U-KGH.
+10. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: ukloni transport token; po zatvaranju testa obriši recovery.
+11. Laptop admin Windows PowerShell 5.1 / LAPSADMIN: ako neuspešno, rollback (g) pre brisanja recovery.
+12. Cloud pwsh 7: pri rollback-u opozovi samo novi uređaj prema (g).
 
 ## 3. Acceptance and token cleanup
 
@@ -647,12 +711,18 @@ deployment, restart, profile change or push occurred.
 The speculative offset/DST test has since been removed with its implementation;
 its prior pass is not evidence for the observed timer. Proven installation and
 transport scenarios are not rerun for this documentation correction.
-Latest correction: one mocked local-naive shift-status regression and one
+Previous timer correction: one mocked local-naive shift-status regression and one
 offline PowerShell endpoint guard test passed; current PowerShell sources and
 documented pwsh command blocks parsed. No clean-laptop, enrollment, SQL, network
 or server run was performed. The installed-token input guard is checked offline.
-Live-flow documentation update: every standalone PowerShell command line and
+Previous live-flow documentation update: every standalone PowerShell command line and
 the builder parsed using **Windows PowerShell 5.1.26100.9444**, without execution.
 Only syntax was checked; no tests, enrollment, SQL, TLS/tunnel contact, server
 operation or deployment occurred. The explicit-token assembly path remains
 unexecuted; the 2026-10-03 manual proof applies to the supplied production flow.
+Latest execution supersedes that historical unexecuted status: exactly **one**
+authorized live `admin_cli device enroll`, then builder **-TokenPath** assembly,
+completed for **TsJLW-4YaebanYP5**; inventory/configuration inspected with secrets
+withheld. Current command checks are syntax-only in Windows PowerShell 5.1
+and pwsh 7; no tests or acceptance SQL queries were run. Existing old device
+**iNf8-aq1u50U-KGH** remains untouched until the operator's successful acceptance.
