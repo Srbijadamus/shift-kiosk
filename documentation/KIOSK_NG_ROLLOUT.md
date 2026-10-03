@@ -2,6 +2,43 @@
 
 ## Attendance identity fix - 2026-10-03 21:23 investigation
 
+### Live SELECT evidence - duplicate row at 22:05
+
+Read-only SELECTs on ShiftKioskDB on 2026-10-03 established:
+`agents` contains exactly one matching agent, id **258**, S69307,
+Stojnic Nebojsa, employee_id 9074466, active=1.
+Daily status events all use username S69307 and agent_id 258: row **1906**
+is first ON_SHIFT at 11:33:37.952512 on DESKTOP-1302198; **1948** is OFF
+at 21:51:36.442974 on that laptop; **1949** is ON_SHIFT at
+21:53:59.490884 on CPCS69307-BQT8Y. Thus ACTIVE after the laptop OFF is a
+real later check-in from the cloud PC, not evidence of a failed OFF.
+
+The actual `vw_shift_summary` definition groups by username, **hostname**, day.
+Its two S69307 rows for 2026-10-03 were DESKTOP-1302198 (449 minutes,
+closed 21:51:36) and CPCS69307-BQT8Y (open, -104 minutes when read).
+The attendance join used only username/day. Executing both the pre-103617c
+SELECT and the 103617c SELECT against these real rows returned **two**
+identical ACTIVE attendance identities/status_log_id 1949, differing only in
+minutes_on_shift. This proves summary-join multiplication, not two agents
+or the alias case fixed by 103617c.
+
+The additional secure fix groups the summary by username/day and sums its
+existing per-host durations before joining. The response remains agent-based,
+not one row per device; no status events, view definitions or databases are
+changed. The offline regression now contains two summary host rows and requires
+one attendance row and their summed duration. Negative open-host duration is
+already present in the live view; this duplicate-row fix does not alter the
+view's time basis or clamp/obscure that separate issue.
+
+Operator: promote the current secure `server\server.py` containing **both**
+103617c and this follow-up during an authorized server maintenance window,
+using the existing controlled deployment procedure, then refresh Anwesenheit.
+Expect one Stojnic row and Im Dienst=1 while event 1949 remains latest.
+Do not delete/deactivate agent 258 or erase legitimate status history.
+If the cloud check-in was only a test, end it with ordinary OFF on
+CPCS69307-BQT8Y; the laptop OFF does not close a later cloud check-in.
+No deploy/restart or database writes were performed in this investigation.
+
 The dashboard takes `attendance_status` from `db_get_attendance`; ACTIVE uses
 elapsed time to now, DONE uses `vw_shift_summary.duration_minutes`.
 Previously the latest-event query ranked per username and then joined by

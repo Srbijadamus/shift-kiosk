@@ -462,7 +462,12 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              FROM daily_events WHERE status IN ('OFF','AUTO_LOGOUT')
              GROUP BY resolved_agent_id
            ) last_off ON a.id=last_off.resolved_agent_id
-           LEFT JOIN vw_shift_summary vws
+           LEFT JOIN (
+             -- The view has one row per username/hostname/day, not per agent/day.
+             SELECT agent_username, work_date, SUM(duration_minutes) AS duration_minutes
+             FROM vw_shift_summary
+             GROUP BY agent_username, work_date
+           ) vws
              ON vws.agent_username = a.windows_username AND vws.work_date = {d}
            WHERE a.active=1""".format(d=d)
     p = dp[:]
@@ -3790,8 +3795,6 @@ if __name__ == "__main__":
     port = cfg["Server"].getint("port",8000)
     log.info(f"Starting Shift Kiosk Server v2.0 on {host}:{port}")
     uvicorn.run("server:app", host=host, port=port, reload=False)
-
-
 
 
 

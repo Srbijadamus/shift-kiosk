@@ -29,7 +29,7 @@ class AttendanceIdentityTests(unittest.TestCase):
                 emergency_acked_by TEXT, work_location TEXT
             );
             CREATE TABLE vw_shift_summary (
-                agent_username TEXT, work_date TEXT, duration_minutes INTEGER
+                agent_username TEXT, agent_hostname TEXT, work_date TEXT, duration_minutes INTEGER
             );
             INSERT INTO agents VALUES
                 (1, 'Agent', 'TL', 'S69307', 'E1', 'Virtueller WIC-Support', 1),
@@ -37,7 +37,9 @@ class AttendanceIdentityTests(unittest.TestCase):
             INSERT INTO status_log VALUES
                 (1, NULL, 'S69307', 'ON_SHIFT', '2026-10-03 11:33:37', '', 0, NULL, ''),
                 (2, 1, 'DOMAIN\\S69307', 'OFF', '2026-10-03 21:07:00', '', 0, NULL, '');
-            INSERT INTO vw_shift_summary VALUES ('S69307', '2026-10-03', 573);
+            INSERT INTO vw_shift_summary VALUES
+                ('S69307', 'DESKTOP-1302198', '2026-10-03', 573),
+                ('S69307', 'CPCS69307-BQT8Y', '2026-10-03', 7);
         """)
 
         class Connection:
@@ -67,7 +69,7 @@ class AttendanceIdentityTests(unittest.TestCase):
         self.assertEqual(agent["status_log_id"], 2)
         self.assertEqual(agent["checkin_time"], "2026-10-03 11:33:37")
         self.assertEqual(agent["checkout_time"], "2026-10-03 21:07:00")
-        self.assertEqual(agent["minutes_on_shift"], 573)
+        self.assertEqual(agent["minutes_on_shift"], 580)
 
         db.execute("INSERT INTO status_log VALUES (3,1,'S69307','ON_SHIFT','2026-10-03 21:08:00','',0,NULL,'')")
         rows = attendance("2026-10-03", "TL")
