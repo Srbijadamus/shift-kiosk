@@ -21,9 +21,10 @@ this client fix. Old v2.1.1 kiosks retain their legacy key and installation.
 | **PROVEN / DOKAZANO** | Operator's clean install on **DESKTOP-1302198**; **ON_SHIFT -> PAUSE -> ON_SHIFT -> OFF**, supplied `status_log` IDs **1920..1922**, `client_version=3.0.0-ng`, `device_id=iNf8-aq1u50U-KGH`; observation log `device_token`, HTTP **200** |
 | **ACTIVE** | `iNf8-aq1u50U-KGH` |
 | **REVOKED** | `AmSirLHoiQHsOsuY`, `VLOYZdA1vDIm3IIm` |
-| **CORRECTED, NOT CLEAN-MACHINE-TESTED** | Current installer/client: no requests/vendor dependency, protected code DACL/owner, UI Limited, per-user log/queue, separate NG shortcut, explicit-offset timers |
-| **FOCUSED TESTS PASSED** | Offline runtime checks: UTC/offset/DST elapsed time, naive legacy wall time, writable user files/no third-party imports, one-time per-user queue migration. Installer/builder parser checks passed. No actual install/enrollment run |
-| **UNEXPLAINED / NIJE UTVRDJENO** | Legacy-key `POST /api/status` at **11:47:57 UTC**, and source of observed naive `shift_start=2026-10-03 11:33:37.952512` |
+| **CORRECTED, NOT CLEAN-MACHINE-TESTED** | Current installer/client: no requests/vendor dependency, protected code DACL/owner, UI Limited, per-user log/queue, separate NG shortcut |
+| **FOCUSED TESTS PASSED** | Offline runtime checks: writable user files/no third-party imports, one-time per-user queue migration, manifest and transport logging. Installer/builder parser checks passed. No actual install/enrollment run |
+| **PROVEN TIMER SOURCE** | Operator-supplied live row 1906: S69307 ON_SHIFT at **11:33:37.952512 local**, received **09:33:35 UTC**, v2.1.1; row 1907 OFF **11:36:21 local**. MIN(agent_timestamp) still returns that first start after later OFF/ON cycles |
+| **UNEXPLAINED / NIJE UTVRDJENO** | Legacy-key `POST /api/status` at **11:47:57 UTC**; intention of first-start-of-day shift definition (**namera nepoznata**) |
 | **NOT TESTED** | Physical clean-machine acceptance of this revision and `Ctrl+Shift+Alt+A` |
 
 The supplied 1920..1922 range is recorded as received, not expanded to an
@@ -68,7 +69,7 @@ Inputs are explicit environment variables:
 $env:SHIFTKIOSK_CONFIG = 'C:\ShiftKiosk_secure\server\server_config.test.ini'
 $env:SHIFTKIOSK_PACKAGE_URL = 'http://127.0.0.1:8011'
 $env:SHIFTKIOSK_PACKAGE_VERIFY_TLS = 'false'
-pwsh -NoProfile -File C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1 -Hostname TEST-LAPTOP -OutDir C:\KioskPackages\TEST-LAPTOP
+pwsh -NoProfile -File C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1 -Hostname $env:COMPUTERNAME -OutDir C:\KioskPackages\LOCAL-TEST
 ```
 
 This enrollment example was **not executed** for the fix. For later authorized
@@ -77,6 +78,10 @@ and correct config. `ShiftKioskDB` requires explicit
 `SHIFTKIOSK_PACKAGE_PRODUCTION=1`; otherwise only `ShiftKioskTest` is accepted.
 `SHIFTKIOSK_PACKAGE_PYTHON` can override the server Python executable.
 HTTPS requires `verify_tls=true`; fix certificates rather than disabling TLS.
+Loopback is accepted only for a package addressed to the builder's own machine.
+Using this example's URL for a different laptop was a real packaging hole:
+localhost on that laptop is not the cloud PC. The builder now rejects it.
+The laptop procedure below uses a reachable cloud-PC test address instead.
 
 URL, verify_tls and api_key are written into package config; keys are never
 printed. Output must be a new directory outside the repository, OneDrive and
@@ -113,6 +118,8 @@ The builder is syntax-checked, not executed/integration-tested.
    Python quote passing from Windows PowerShell), polls broker readiness and requires device-token mode before
    declaring success; this is local readiness, not proof that the server accepts
    the token. It deletes the transport token only after success.
+   It rejects the installed token as input to avoid deleting the working
+   credential when rerunning the installer; use a separate transport copy.
 
 UI log and fallback queue are created by the **signed-in agent** under
 **`%LOCALAPPDATA%\ShiftKioskNG\kiosk.log`** and `pending_queue.json`, not the
@@ -128,7 +135,226 @@ resolving them. A preexisting user queue is never overwritten.
 Users cannot write code/config or the device token. No change touches
 `C:\ShiftKiosk\vendor` or old prerequisites. The old vendor remains a legacy
 installation risk, but is not imported or modified by NG.
-Clean-machine task/ACL/UI acceptance remains required.
+Clean-machine task/ACL/UI acceptance remains required. Python's install target
+is now explicit (`TargetDir=C:\Program Files\Python312`), not a remembered/default
+installer location. Installed-token-as-input is rejected before modifying tasks.
+
+## ČISTA INSTALACIJA NA TEST LAPTOPU DESKTOP-1302198
+
+**Prepared procedure, NOT executed/clean-machine-proven for this revision.**
+It uses only **ShiftKioskTest / 8011**, not the live server/database or a tunnel.
+The old working production cycle remains the separate evidence in the ledger.
+The cloud-PC name, network route and test-agent availability are not established
+by repository files (**nije utvrđeno**); commands derive the actual cloud name
+and explicitly stop if it is unreachable, rather than invent an IP/tunnel.
+Do not run this procedure on any of the 60 operational kiosks.
+
+Commands in each block are separate, complete console lines: paste **one line
+at a time**, in the stated shell/session. No pasted multiline if/else or param
+blocks. **On any error, STOP; never paste the next destructive line.**
+Run cleanup only in an elevated **cmd**, then start **pwsh** below, using the
+same Windows account that owns any per-user Python installation. This laptop's
+user was reported to have admin rights; elevation by a different LAPS account
+does not uninstall another user's Python. The guards refuse that unsupported
+case. No uninstall product GUID or Python cache path is guessed.
+
+### (a) Laptop: archive rollback material, then remove old installations
+
+Open **cmd as administrator** on DESKTOP-1302198, then:
+
+```cmd
+pwsh -NoProfile
+```
+
+All following lines in this subsection are **pwsh**, same elevated session:
+
+```powershell
+$ErrorActionPreference = 'Stop'
+function Assert-TestLaptop { if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer: cleanup/rollback is forbidden.' }; if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator required.' } }
+Assert-TestLaptop
+$Recovery = 'C:\ProgramData\ShiftKioskRecovery-1302198'; if (Test-Path -LiteralPath $Recovery) { throw 'Recovery already exists: retain it; do not overwrite or delete it.' }
+foreach ($p in @('C:\ShiftKiosk', 'C:\ShiftKioskNG')) { if ((Test-Path -LiteralPath "$p\.git") -or (Test-Path -LiteralPath "$p\server")) { throw 'Server/repository found: this is not an installed-client cleanup.' }; if (Test-Path -LiteralPath $p) { if (@(Get-Item -LiteralPath $p; Get-ChildItem -LiteralPath $p -Recurse -Force).Where({ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Reparse point found: stop.' } } }
+$Profiles = @(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special -and (Test-Path -LiteralPath $_.LocalPath) }); $OtherPython = @($Profiles | Where-Object { $_.LocalPath -ine $env:USERPROFILE } | ForEach-Object { Get-ChildItem -LiteralPath (Join-Path $_.LocalPath 'AppData\Local\Programs\Python') -Filter 'Python312*' -Directory -ErrorAction SilentlyContinue }); if ($OtherPython.Count) { throw 'Another account has Python 3.12: stop; original owner must uninstall it, not LAPSADMIN.' }
+$UninstallRoots = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall', 'HKCU:\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall'); $PythonBundles = @($UninstallRoots | ForEach-Object { Get-ItemProperty -Path "$_\*" -ErrorAction SilentlyContinue } | Where-Object { $_.DisplayName -match '^Python 3\.12\.\d+ \((32|64)-bit\)$' }); foreach ($b in $PythonBundles) { if (-not $b.QuietUninstallString -or -not $b.BundleCachePath -or -not (Test-Path -LiteralPath $b.BundleCachePath -PathType Leaf)) { throw 'Original Python cached installer/uninstall command missing: no safe rollback, stop.' } }
+$PythonDirs = @(@('C:\Program Files\Python312', 'C:\Program Files (x86)\Python312-32', "$env:LOCALAPPDATA\Programs\Python\Python312", "$env:LOCALAPPDATA\Programs\Python\Python312-32") | Where-Object { Test-Path -LiteralPath $_ }); if ($PythonDirs.Count -and -not $PythonBundles.Count) { throw 'Unregistered Python 3.12: stop, do not delete manually.' }; foreach ($p in $PythonDirs) { if (@(Get-Item -LiteralPath $p; Get-ChildItem -LiteralPath $p -Recurse -Force).Where({ $_.Attributes -band [IO.FileAttributes]::ReparsePoint }).Count) { throw 'Python contains a reparse point: stop.' } }
+$Tasks = @(Get-ScheduledTask | Where-Object { $_.TaskName -in @('ShiftKiosk', 'ShiftKioskNG-Broker', 'ShiftKioskNG-UI') }); if (@($Tasks | Where-Object { $_.Principal.LogonType -eq 'Password' }).Count) { throw 'Password task needs separately saved credentials before cleanup: stop.' }
+Assert-TestLaptop; New-Item -ItemType Directory -Path $Recovery | Out-Null; & icacls $Recovery /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect recovery directory: stop.' }
+New-Item -ItemType Directory -Path "$Recovery\Tasks", "$Recovery\Shortcuts", "$Recovery\PythonInstallers", "$Recovery\PythonFiles" | Out-Null; ConvertTo-Json -InputObject @($Tasks | Select-Object TaskName, TaskPath) | Set-Content -LiteralPath "$Recovery\tasks.json"; foreach ($t in $Tasks) { Export-ScheduledTask -InputObject $t | Set-Content -LiteralPath "$Recovery\Tasks\$($t.TaskName).xml" -Encoding Unicode }
+Assert-TestLaptop; foreach ($t in $Tasks) { Stop-ScheduledTask -InputObject $t }; Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('python.exe', 'pythonw.exe') -and $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKiosk(?:NG\\(?:broker|main_kiosk)\.py|\\kiosk\\main_kiosk\.py)(?:$|["\s])' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+$OriginalFolders = @(@('C:\ShiftKiosk', 'C:\ShiftKioskNG') | Where-Object { Test-Path -LiteralPath $_ }); ConvertTo-Json -InputObject $OriginalFolders | Set-Content -LiteralPath "$Recovery\folders.json"; foreach ($p in $OriginalFolders) { Copy-Item -LiteralPath $p -Destination $Recovery -Recurse -Force }
+$OriginalAcls = @($OriginalFolders | ForEach-Object { Get-Item -LiteralPath $_; Get-ChildItem -LiteralPath $_ -Recurse -Force } | ForEach-Object { [pscustomobject]@{ Path = $_.FullName; Directory = $_.PSIsContainer; Sddl = (Get-Acl -LiteralPath $_.FullName).Sddl } }); ConvertTo-Json -InputObject $OriginalAcls | Set-Content -LiteralPath "$Recovery\acls.json"
+$PythonRestore = @(); for ($i = 0; $i -lt $PythonBundles.Count; $i++) { $b = $PythonBundles[$i]; $scope = [int]($b.PSPath -like '*HKEY_LOCAL_MACHINE*'); $exe = "$Recovery\PythonInstallers\$i.exe"; Copy-Item -LiteralPath $b.BundleCachePath -Destination $exe; $PythonRestore += [pscustomobject]@{ Installer = $exe; AllUsers = $scope; Uninstall = $b.QuietUninstallString } }; ConvertTo-Json -InputObject $PythonRestore | Set-Content -LiteralPath "$Recovery\python.json"
+$PythonFiles = @(); for ($i = 0; $i -lt $PythonDirs.Count; $i++) { $p = $PythonDirs[$i]; $saved = "$Recovery\PythonFiles\$i"; Copy-Item -LiteralPath $p -Destination $saved -Recurse -Force; $PythonFiles += [pscustomobject]@{ Original = $p; Saved = $saved } }; ConvertTo-Json -InputObject $PythonFiles | Set-Content -LiteralPath "$Recovery\python-files.json"
+$Shell = New-Object -ComObject WScript.Shell; $ShortcutDirs = @("$env:PUBLIC\Desktop") + @($Profiles | ForEach-Object { Join-Path $_.LocalPath 'Desktop'; Join-Path $_.LocalPath 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup'; Get-ChildItem -LiteralPath $_.LocalPath -Filter 'OneDrive*' -Directory -ErrorAction SilentlyContinue | ForEach-Object { Join-Path $_.FullName 'Desktop' } }); $Shortcuts = @($ShortcutDirs | Select-Object -Unique | ForEach-Object { Get-ChildItem -LiteralPath $_ -Filter '*.lnk' -File -ErrorAction SilentlyContinue } | Where-Object { $s = $Shell.CreateShortcut($_.FullName); ($s.TargetPath + ' ' + $s.Arguments) -match '(?i)C:\\ShiftKiosk(?:NG\\main_kiosk\.py|\\kiosk\\main_kiosk\.py)(?:$|["\s])' })
+$ShortcutRestore = @(); for ($i = 0; $i -lt $Shortcuts.Count; $i++) { $saved = "$Recovery\Shortcuts\$i.lnk"; Copy-Item -LiteralPath $Shortcuts[$i].FullName -Destination $saved; $ShortcutRestore += [pscustomobject]@{ Original = $Shortcuts[$i].FullName; Saved = $saved } }; ConvertTo-Json -InputObject $ShortcutRestore | Set-Content -LiteralPath "$Recovery\shortcuts.json"
+$RunKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run', 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') + @(Get-ChildItem Registry::HKEY_USERS | Where-Object { $_.PSChildName -match '^S-1-5-21-[\d-]+$' } | ForEach-Object { 'Registry::' + $_.Name + '\Software\Microsoft\Windows\CurrentVersion\Run' }); $RunEntries = @(); foreach ($path in $RunKeys) { if (Test-Path -LiteralPath $path) { $key = Get-Item -LiteralPath $path; foreach ($name in $key.GetValueNames()) { $value = $key.GetValue($name, $null, [Microsoft.Win32.RegistryValueOptions]::DoNotExpandEnvironmentNames); if ([Environment]::ExpandEnvironmentVariables([string]$value) -match '(?i)C:\\ShiftKiosk(?:NG\\main_kiosk\.py|\\kiosk\\main_kiosk\.py)(?:$|["\s])') { $RunEntries += [pscustomobject]@{ Path = $path; Name = $name; Value = $value; Kind = [string]$key.GetValueKind($name) } } } } }; ConvertTo-Json -InputObject $RunEntries | Set-Content -LiteralPath "$Recovery\run.json"
+Assert-TestLaptop; foreach ($t in $Tasks) { Stop-ScheduledTask -InputObject $t; Unregister-ScheduledTask -InputObject $t -Confirm:$false }
+Assert-TestLaptop; Get-CimInstance Win32_Process | Where-Object { $_.Name -in @('python.exe', 'pythonw.exe') -and $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKiosk(?:NG\\(?:broker|main_kiosk)\.py|\\kiosk\\main_kiosk\.py)(?:$|["\s])' } | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
+Assert-TestLaptop; foreach ($s in $Shortcuts) { Remove-Item -LiteralPath $s.FullName -Force }; foreach ($r in $RunEntries) { Remove-ItemProperty -LiteralPath $r.Path -Name $r.Name }
+Assert-TestLaptop; $PythonReboot = $false; foreach ($b in $PythonBundles) { $p = Start-Process -FilePath $env:ComSpec -ArgumentList ('/d /s /c "' + $b.QuietUninstallString + '"') -Wait -PassThru; if ($p.ExitCode -notin @(0, 3010)) { throw "Python uninstall failed: $($p.ExitCode). Stop." }; if ($p.ExitCode -eq 3010) { $PythonReboot = $true } }; if ($PythonReboot) { throw 'All uninstallers finished; reboot before the remaining cleanup lines.' }
+Assert-TestLaptop; foreach ($p in $PythonDirs) { if (Test-Path -LiteralPath (Join-Path $p 'python.exe')) { throw 'Python still installed: stop before deleting residual files.' }; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force } }
+Assert-TestLaptop; if (Test-Path -LiteralPath 'C:\ShiftKioskNG') { Remove-Item -LiteralPath 'C:\ShiftKioskNG' -Recurse -Force }; if (Test-Path -LiteralPath 'C:\ShiftKiosk') { Remove-Item -LiteralPath 'C:\ShiftKiosk' -Recurse -Force }
+Get-ScheduledTask | Where-Object { $_.TaskName -in @('ShiftKiosk', 'ShiftKioskNG-Broker', 'ShiftKioskNG-UI') }; Get-Item -LiteralPath 'C:\ShiftKiosk', 'C:\ShiftKioskNG', 'C:\Program Files\Python312' -ErrorAction SilentlyContinue
+```
+
+The final line must return nothing. Preserve the **protected** recovery directory:
+it contains old credentials and the original Python/site-packages/task/shortcut
+state, so rollback does not depend on manually reinstalling requests.
+The Run check covers machine and **loaded** user hives; unloaded user hives and
+nonstandard shortcut/interpreter locations cannot be established from source.
+Do not claim a complete wipe if another account/location is found; stop and
+inventory it under its owning account. Do not load/edit unrelated user hives.
+LocalAppData logs/queues are retained as evidence, not used to supply code,
+requests or permissions to the new installation.
+If uninstall returned 3010, reboot first. In a new elevated cmd/pwsh, paste the
+guard definition from (a), then the following line; continue with the two guarded
+residual-directory removal lines and final check above, not with archive creation:
+
+```powershell
+Assert-TestLaptop; $Recovery = 'C:\ProgramData\ShiftKioskRecovery-1302198'; $PythonDirs = @(Get-Content -LiteralPath "$Recovery\python-files.json" -Raw | ConvertFrom-Json | ForEach-Object { $_.Original }); if (@($PythonDirs | Where-Object { $_ -notin @('C:\Program Files\Python312', 'C:\Program Files (x86)\Python312-32', "$env:LOCALAPPDATA\Programs\Python\Python312", "$env:LOCALAPPDATA\Programs\Python\Python312-32") }).Count) { throw 'Unexpected Python cleanup path.' }
+```
+
+### (b) Cloud PC: test configuration, one enrollment, package
+
+Use elevated **cmd**, then `pwsh -NoProfile`. These are later operator commands,
+not operations performed for this delivery. No live config is read/changed:
+
+```powershell
+$ErrorActionPreference = 'Stop'; if ($env:COMPUTERNAME -ieq 'DESKTOP-1302198') { throw 'This block belongs on the cloud PC.' }
+$env:SHIFTKIOSK_PACKAGE_PYTHON = 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe'; if (-not (Test-Path -LiteralPath $env:SHIFTKIOSK_PACKAGE_PYTHON)) { throw 'Known cloud Python is missing: stop.' }
+$CloudName = [Net.Dns]::GetHostEntry($env:COMPUTERNAME).HostName; $env:SHIFTKIOSK_PACKAGE_URL = 'http://' + $CloudName + ':8011'; $env:SHIFTKIOSK_PACKAGE_VERIFY_TLS = 'false'; Remove-Item Env:\SHIFTKIOSK_PACKAGE_PRODUCTION -ErrorAction SilentlyContinue
+$CloudWork = 'C:\ProgramData\ShiftKioskTestRollout'; if (-not (Test-Path -LiteralPath $CloudWork)) { New-Item -ItemType Directory -Path $CloudWork | Out-Null }; & icacls $CloudWork /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect test rollout files.' }
+$env:SHIFTKIOSK_CONFIG = "$CloudWork\server_config.test.ini"; $text = Get-Content -LiteralPath 'C:\ShiftKiosk_secure\server\server_config.test.ini' -Raw; if ($text -notmatch '(?m)^database\s*=\s*ShiftKioskTest\s*$') { throw 'Not the test database.' }; $text = $text -replace '(?m)^host\s*=\s*127\.0\.0\.1\s*$', 'host = 0.0.0.0'; Set-Content -LiteralPath $env:SHIFTKIOSK_CONFIG -Value $text -Encoding utf8
+$Out = 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM'; if (Test-Path -LiteralPath $Out) { $Archive = $Out + '.retained-' + (Get-Date -Format 'yyyyMMdd-HHmmss'); Move-Item -LiteralPath $Out -Destination $Archive }; $Since = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ss')
+pwsh -NoProfile -File 'C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1' -Hostname DESKTOP-1302198 -OutDir 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM'
+if ($LASTEXITCODE -ne 0) { throw 'Package build failed: stop; inspect enrollment before retry.' }; $DeviceId = (Get-Content -LiteralPath "$Out\DESKTOP-1302198.token.json" -Raw | ConvertFrom-Json).device_id; if ($DeviceId -notmatch '^[A-Za-z0-9_-]+$') { throw 'Invalid device ID.' }; @{ device_id = $DeviceId; since = $Since; url = $env:SHIFTKIOSK_PACKAGE_URL } | ConvertTo-Json | Set-Content -LiteralPath "$CloudWork\receipt.json"; Write-Host "Test URL: $env:SHIFTKIOSK_PACKAGE_URL; device_id: $DeviceId"
+```
+
+Do **not** run a separate `device enroll`: the builder just performed it once,
+against ShiftKioskTest. Prior package archives remain secrets/admin-only and
+are not the new package. Missing bundled Python at
+`C:\ShiftKiosk\deploy\Files\python-3.12.10-amd64.exe` stops before enrollment.
+
+The test instance must be reachable at this URL on **8011**. If no authorized
+test instance is running, the following foreground command uses only the test
+config in this same pwsh session (leave it open; Ctrl+C later stops only this
+test process). If 8011 is occupied, **STOP**, do not kill/restart its owner:
+
+```powershell
+if (Get-NetTCPConnection -LocalPort 8011 -State Listen -ErrorAction SilentlyContinue) { throw '8011 occupied: identify/approve its test instance separately.' }; Set-Location -LiteralPath 'C:\ShiftKiosk_secure'; & $env:SHIFTKIOSK_PACKAGE_PYTHON 'C:\ShiftKiosk_secure\server\server.py'
+```
+
+No firewall/VPN configuration or test-agent creation is inferred here. Approved
+network access and an existing agent in ShiftKioskTest are prerequisites.
+Do not weaken a firewall, use a tunnel, or point the package to 8000/5000.
+
+### (c) Transfer to the laptop's Downloads
+
+Using approved secure transfer, copy the **whole new folder**
+`C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM` into the signed-in laptop account's
+**Downloads\KIOSK NOVI SA ZASTITOM**. Do not merge an old folder. The transport
+path/tool is not established (**nije utvrđeno**), so no share/drive is invented.
+On the laptop, in its same guarded admin **pwsh** session:
+
+```powershell
+Assert-TestLaptop; $Package = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM'; if (-not (Test-Path -LiteralPath "$Package\DESKTOP-1302198.token.json") -or -not (Test-Path -LiteralPath "$Package\Files\python-3.12.10-amd64.exe")) { throw 'Incomplete Downloads package.' }; if ($Package -match '(?i)OneDrive') { throw 'Synced path forbidden.' }; & icacls $Package /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' /T | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect transferred package.' }
+$ClientConfig = Get-Content -LiteralPath "$Package\kiosk-ng\config.ini"; $Url = [Uri](($ClientConfig | Select-String '^\s*url\s*=').Line -replace '^\s*url\s*=\s*', ''); if ($Url.Scheme -ne 'http' -or $Url.Port -ne 8011 -or $Url.IsLoopback -or $Url.Host -like '*.devtunnels.ms') { throw 'Expected direct remote test server on 8011.' }; if (-not (Test-NetConnection -ComputerName $Url.Host -Port 8011 -InformationLevel Quiet)) { throw 'Test server unreachable: stop, do not install against live server.' }
+Write-Host "Admin cmd install path: $Package"; exit
+```
+
+HTTP here is only the isolated approved test network; production requires
+proper HTTPS/TLS. The package remains sensitive because of the fallback key.
+
+### (d) Install from elevated cmd, then accept as the normal user
+
+Back in the original elevated **cmd** (same user, hence same Downloads):
+
+```cmd
+if /I not "%COMPUTERNAME%"=="DESKTOP-1302198" exit /b 1
+cd /d "%USERPROFILE%\Downloads\KIOSK NOVI SA ZASTITOM"
+call install_kiosk.bat
+```
+
+Require exit code zero; on reboot-required result reboot and rerun the installer
+from this folder. It bundles Python/Tk, needs no pip/requests/vendor, creates its
+own NG shortcut, code ACL and token ACL. Broker readiness alone is not server
+acceptance. Log off/on as the **normal test-agent account**, not LAPSADMIN, and
+use the NG shortcut if needed. Confirm actual `%LOCALAPPDATA%\ShiftKioskNG\kiosk.log`
+is created, UI task is Limited, broker SYSTEM, code/config Users RX and token
+SYSTEM/Admin-only. Use **ON_SHIFT -> PAUSE -> ON_SHIFT -> OFF** only for that
+existing test identity. Physical shortcut/hotkey and this revision's installation
+are not marked proven until the laptop run records its results.
+
+### (e) Cloud PC: read-only test-log verification
+
+In a **second cloud-PC pwsh** session (not the foreground server console):
+
+```powershell
+$ErrorActionPreference = 'Stop'; $Receipt = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskTestRollout\receipt.json' -Raw | ConvertFrom-Json; $DeviceId = $Receipt.device_id; $Since = $Receipt.since; if ($DeviceId -notmatch '^[A-Za-z0-9_-]+$' -or $Since -notmatch '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d$') { throw 'Invalid receipt.' }
+sqlcmd -S 'localhost\SQLEXPRESS' -d ShiftKioskTest -E -b -Q "IF DB_NAME() <> 'ShiftKioskTest' THROW 50000, 'Wrong database', 1; SELECT id, agent_username, agent_hostname, status, agent_timestamp, server_received, client_version, device_id FROM dbo.status_log WHERE device_id='$DeviceId' AND agent_hostname='DESKTOP-1302198' AND client_version='3.0.0-ng' ORDER BY id;"
+if ($LASTEXITCODE) { throw 'status_log query failed: stop.' }
+sqlcmd -S 'localhost\SQLEXPRESS' -d ShiftKioskTest -E -b -Q "IF DB_NAME() <> 'ShiftKioskTest' THROW 50000, 'Wrong database', 1; SELECT id, ts, hostname, agent_username, credential_type, client_version, device_id, method, path, status_code, decision FROM dbo.sec_observation_log WHERE hostname='DESKTOP-1302198' AND ts>='$Since' ORDER BY id;"
+if ($LASTEXITCODE) { throw 'Observation query failed: stop.' }
+```
+
+Require the intended cycle/agent/new device ID and version **3.0.0-ng** in
+status_log, and matching POST `/api/status` **device_token / 200 / allow** in
+sec_observation_log. Inspect **all** hostname observations, not just device-token
+successes: legacy_key fallback is **not acceptance**. Allow the buffered audit
+flush to complete before concluding there is no observation. Do not use
+`device list.last_seen` as proof; no live database query is required.
+
+### (f) Delete transport tokens, not the installed credential
+
+Installer success already removes the laptop transport token. In elevated
+laptop **pwsh**, keep installed `C:\ShiftKioskNG\device.token.json`:
+
+```powershell
+if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer.' }; $p = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+```
+
+Cloud-PC **pwsh**, only after acceptance:
+
+```powershell
+$p = 'C:\ShiftKiosk\KIOSK NOVI SA ZASTITOM\DESKTOP-1302198.token.json'; if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Force }
+```
+
+Delete any **specifically identified** additional transport copy through its
+approved transfer tool; no broad token search/deletion. Retain the guarded
+recovery and receipt until rollback is no longer needed; config still makes
+the package sensitive. A later reinstall needs a separate transport copy.
+
+### (g) Rollback: restore what cleanup removed, not just uninstall NG
+
+The side-by-side uninstaller alone cannot restore a wiped old client/Python.
+Use elevated laptop **cmd**, then `pwsh -NoProfile`; redefine the guard (same
+single-line function from (a)) and set `$Recovery` to the same fixed path:
+
+```powershell
+$ErrorActionPreference = 'Stop'; function Assert-TestLaptop { if ($env:COMPUTERNAME -ine 'DESKTOP-1302198') { throw 'Wrong computer.' }; if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Administrator required.' } }; Assert-TestLaptop; $Recovery = 'C:\ProgramData\ShiftKioskRecovery-1302198'; if (-not (Test-Path -LiteralPath "$Recovery\tasks.json")) { throw 'No rollback archive: stop.' }
+Assert-TestLaptop; if (Test-Path -LiteralPath 'C:\ShiftKioskNG\uninstall_kiosk_ng.bat') { Set-Location -LiteralPath $env:TEMP; & $env:ComSpec /d /c 'C:\ShiftKioskNG\uninstall_kiosk_ng.bat'; if ($LASTEXITCODE) { throw 'NG uninstall failed.' } }; if (Test-Path -LiteralPath 'C:\ShiftKioskNG') { throw 'NG remains: stop before restore.' }
+Assert-TestLaptop; foreach ($b in @(Get-Content -LiteralPath "$Recovery\python.json" -Raw | ConvertFrom-Json)) { $p = Start-Process -FilePath $b.Installer -ArgumentList "/quiet InstallAllUsers=$($b.AllUsers)" -Wait -PassThru; if ($p.ExitCode -notin @(0, 3010)) { throw "Original Python reinstall failed: $($p.ExitCode)" }; if ($p.ExitCode -eq 3010) { throw 'Reboot required before restoring tasks.' } }
+Assert-TestLaptop; foreach ($p in @(Get-Content -LiteralPath "$Recovery\python-files.json" -Raw | ConvertFrom-Json)) { if (-not (Test-Path -LiteralPath (Join-Path $p.Original 'python.exe'))) { throw 'Original interpreter path not restored: stop; do not guess task paths.' }; Copy-Item -Path (Join-Path $p.Saved '*') -Destination $p.Original -Recurse -Force }
+Assert-TestLaptop; foreach ($p in @(Get-Content -LiteralPath "$Recovery\folders.json" -Raw | ConvertFrom-Json)) { if ($p -notin @('C:\ShiftKiosk', 'C:\ShiftKioskNG') -or (Test-Path -LiteralPath $p)) { throw 'Unexpected/existing restore target.' }; New-Item -ItemType Directory -Path $p | Out-Null; & icacls $p /inheritance:r /grant:r '*S-1-5-32-544:(OI)(CI)(F)' '*S-1-5-18:(OI)(CI)(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Cannot protect restored credentials before copying.' }; Copy-Item -Path (Join-Path (Join-Path $Recovery (Split-Path $p -Leaf)) '*') -Destination $p -Recurse -Force }
+Assert-TestLaptop; if (Test-Path -LiteralPath 'C:\ShiftKioskNG\device.token.json') { & icacls 'C:\ShiftKioskNG\device.token.json' /inheritance:r /grant:r '*S-1-5-32-544:(F)' '*S-1-5-18:(F)' | Out-Null; if ($LASTEXITCODE) { throw 'Restored token ACL failed.' } }
+Assert-TestLaptop; foreach ($a in @(Get-Content -LiteralPath "$Recovery\acls.json" -Raw | ConvertFrom-Json)) { if ($a.Path -eq 'C:\ShiftKiosk' -or $a.Path.StartsWith('C:\ShiftKiosk\', [StringComparison]::OrdinalIgnoreCase)) { $acl = New-Object Security.AccessControl.FileSecurity; if ($a.Directory) { $acl = New-Object Security.AccessControl.DirectorySecurity }; $acl.SetSecurityDescriptorSddlForm($a.Sddl); Set-Acl -LiteralPath $a.Path -AclObject $acl } }
+Assert-TestLaptop; $Installer = Join-Path $env:USERPROFILE 'Downloads\KIOSK NOVI SA ZASTITOM\kiosk-ng\install_kiosk_ng.ps1'; $tokens = $null; $errors = $null; $ast = [Management.Automation.Language.Parser]::ParseFile($Installer, [ref]$tokens, [ref]$errors); if ($errors.Count) { throw 'Cannot read ACL helper.' }; $f = $ast.Find({ $args[0] -is [Management.Automation.Language.FunctionDefinitionAst] -and $args[0].Name -eq 'Set-CodeAcl' }, $true); if (-not $f) { throw 'ACL helper missing.' }; . ([scriptblock]::Create($f.Extent.Text)); if (Test-Path -LiteralPath 'C:\ShiftKioskNG') { Set-CodeAcl 'C:\ShiftKioskNG' $true; foreach ($item in Get-ChildItem -LiteralPath 'C:\ShiftKioskNG' -Recurse -Force) { if ($item.Name -ne 'device.token.json') { Set-CodeAcl $item.FullName $item.PSIsContainer } } }
+Assert-TestLaptop; foreach ($s in @(Get-Content -LiteralPath "$Recovery\shortcuts.json" -Raw | ConvertFrom-Json)) { Copy-Item -LiteralPath $s.Saved -Destination $s.Original -Force }; foreach ($r in @(Get-Content -LiteralPath "$Recovery\run.json" -Raw | ConvertFrom-Json)) { New-ItemProperty -LiteralPath $r.Path -Name $r.Name -Value $r.Value -PropertyType $r.Kind -Force | Out-Null }
+Assert-TestLaptop; foreach ($t in @(Get-Content -LiteralPath "$Recovery\tasks.json" -Raw | ConvertFrom-Json)) { Register-ScheduledTask -TaskName $t.TaskName -TaskPath $t.TaskPath -Xml (Get-Content -LiteralPath "$Recovery\Tasks\$($t.TaskName).xml" -Raw) -Force | Out-Null }
+```
+
+Stop on missing original interpreter path/credentials. Verify original task
+actions and logoff/logon behavior before starting restored clients. Do not
+start both old and NG UI tasks as steady state. This file-based rollback and
+the cleanup are **not laptop-tested**; restored historical RunLevel/vendor
+permissions are not represented as newly hardened.
+On the cloud PC, retire **only this newly enrolled test device**, using the
+retained receipt and test config (not the previously active production device):
+
+```powershell
+$r = Get-Content -LiteralPath 'C:\ProgramData\ShiftKioskTestRollout\receipt.json' -Raw | ConvertFrom-Json; & 'C:\Users\S69307\AppData\Local\Programs\Python\Python312-32\python.exe' 'C:\ShiftKiosk_secure\tools\admin_cli.py' --config 'C:\ProgramData\ShiftKioskTestRollout\server_config.test.ini' device revoke --device-id $r.device_id
+if ($LASTEXITCODE) { throw 'Test-device revocation failed.' }
+```
 
 ## 3. Acceptance and token cleanup
 
@@ -180,34 +406,40 @@ under an approved operation. Python remains installed.
 Code changes can be reverted with their git commit; that does not undo a
 future installed package until the prior client is reinstalled.
 
-## Timestamp investigation: code evidence vs observed values
+## Timer and dashboard: first start of the day, not a timezone defect
 
 `server\server.py:494-498` takes **MIN(agent_timestamp)** for ON_SHIFT of the
 same day/username and returns `str(row[0])`. It does **not** read `server_received`,
 convert to UTC, or synthesize a start timestamp. This is the first ON_SHIFT of
 the day, not necessarily the current segment after an OFF.
 `db_insert_status` stores the client timestamp unchanged; kiosk sends
-`datetime.now().isoformat()` (naive local time). Manual check-in uses server
-`datetime.now()`, also naive. Different machine zones can therefore produce
-ambiguous wall times; code alone does not identify the zone of an existing row.
+`datetime.now().isoformat()` (local wall time). The operator's read-only live
+evidence resolves the previously missing source: row **1906**, username
+**S69307**, ON_SHIFT, `agent_timestamp=2026-10-03 11:33:37.9525120` **LOCAL**,
+`server_received=09:33:35 UTC`, `client_version=2.1.1`. Row **1907** is OFF at
+**11:36:21 local**. These facts were supplied, not queried again for this update.
 
-Observed facts: timer 2h19m versus about 20m; dashboard check-out 13:57 local,
-check-in 11:33:37 UTC-looking; rows 1918 OFF 11:08 and 1919 ON_SHIFT 11:47 UTC,
-no stated row at 11:33:37 UTC. **Source/zone of that exact start is not determined.**
-Compare `agent_timestamp` (local) separately from `server_received` (UTC);
-searching receipt time cannot establish absence of an event-time value.
-No arbitrary +2h correction, DB rewrite or use of receipt time as event time
-was applied.
+Thus the observed server-resumed kiosk timer and dashboard Check-in
+**11:33:37 / Im Dienst 2h47m** are based on the first ON_SHIFT of the day,
+even after OFF and a later ON_SHIFT.
+`db_get_attendance` similarly selects the day's MIN(agent_timestamp) for
+checkin_time and MAX for checkout_time; the dashboard computes current elapsed
+wall time from that check-in. This display is not necessarily worked duration
+or duration of the current contiguous segment. It is **not a UTC timestamp
+mistakenly read as local**. **Namera nepoznata**: source shows the first-day-start
+definition, but does not establish whether product intent is cumulative day
+presence or a fresh segment per OFF/ON cycle.
+Code-path distinction: NG's fresh in-process ON_SHIFT captures local `now`
+(`main_kiosk.py:1052,1077`), while startup resume uses the server start
+(`main_kiosk.py:1451`). The observed resumed duration is not proof that every
+fresh NG process segment always starts from MIN; both existing paths are retained.
 
-The definite client bug is subtraction of a parsed naive/offset timestamp
-from naive `datetime.now()`. NG now converts explicit Z/offset timestamps to
-aware local times and calculates durations, reminders and auto-logout in UTC,
-including DST transitions. Naive legacy strings retain **local wall-time**
-interpretation, with a diagnostic log. This fixes explicit-offset handling;
-it does **not** claim to fix unidentified naive UTC rows or the older client.
-Full resolution of the observed value remains open without event provenance.
-Dashboard `new Date(checkin_time)` and `new Date(checkout_time)` likewise treat
-naive strings as local; no selective UTC conversion was found there.
+Server behavior, API shape, old client and shift-start definition are unchanged.
+The speculative offset/DST timer change and its test were removed; the current
+endpoint sends local naive strings and no demonstrated client problem requires
+that conversion. NG uses the original `datetime.fromisoformat` and local
+subtraction. `kiosk_runtime.py` remains **only** for required per-user writable
+files and one-time own-user queue migration, not time conversion.
 
 ## Pulse WIC 0 versus kiosk Im Dienst 1
 
@@ -236,11 +468,11 @@ an error; this is not a claim that the observed live 0 was caused by that code.
 | Shortcut and RunLevel | **Corrected in installer**: separate NG shortcut, UI Limited, replaced protected code DACL/owner; clean-machine test pending |
 | Legacy POST 11:47:57 UTC | **Unexplained**. Code has two fallbacks: broker absent/unreachable -> direct legacy, device 401/403 -> broker legacy; these possibilities do not establish which occurred |
 | Hotkey | Code calls OFF and now logs accepted vs queued locally truthfully; **physical hotkey/exit test not performed** |
-| Timer value provenance | **Not determined**; aware-offset conversion tested, naive historical source remains open |
+| Timer definition | Source proven by row 1906 and MIN(agent_timestamp); local first ON_SHIFT of day, no reset after OFF/ON. **Namera nepoznata**, intentionally no server change |
 | Pulse live count | **Not determined**; not an expected virtual-location exclusion in the global metric |
 | Operations | Profile tool: pwsh -NoProfile -File with absolute path; wait ~20s after authorized server restart before verify_live; avoid pasted multiline if/else fragments; no OneDrive tokens; observation log for activity |
 
-Focused results for this revision: **5 new offline tests passed** in
+Historical focused results before the operator clarified the timer: **5 new offline tests passed** in
 `tests\test_ng_runtime.py` (initial runtime pair, then only the newly added
 queue/manifest/diagnostic selectors); parser/ACL-constructor checks for installer
 and parser check for builder; standard-library self-check passed (no GUI/network);
@@ -249,3 +481,10 @@ Pulse's new
 connection/database). Existing proven scenarios/full suites were not rerun.
 No clean-machine install, server/broker launch, live port/tunnel, SQL,
 deployment, restart, profile change or push occurred.
+The speculative offset/DST test has since been removed with its implementation;
+its prior pass is not evidence for the observed timer. Proven installation and
+transport scenarios are not rerun for this documentation correction.
+Latest correction: one mocked local-naive shift-status regression and one
+offline PowerShell endpoint guard test passed; current PowerShell sources and
+documented pwsh command blocks parsed. No clean-laptop, enrollment, SQL, network
+or server run was performed. The installed-token input guard is checked offline.

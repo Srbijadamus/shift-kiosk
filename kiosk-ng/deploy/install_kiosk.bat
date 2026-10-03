@@ -25,7 +25,7 @@ if not exist "%PYTHON%" (
         echo ERROR: Missing Python installer.
         exit /b 1
     )
-    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 PrependPath=0 Include_tcltk=1
+    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" PrependPath=0 Include_tcltk=1
     if errorlevel 3011 (
         echo ERROR: Python installation failed.
         exit /b 1

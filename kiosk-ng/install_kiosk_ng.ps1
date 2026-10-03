@@ -15,6 +15,13 @@ if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administra
 foreach ($path in @($python, $pythonw, $TokenPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file missing: $path" }
 }
+function Assert-TransportTokenPath([string] $Source, [string] $Destination) {
+    if ([IO.Path]::GetFullPath($Source).Equals($Destination, [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Use a transport token copy, not the installed token; success deletes the input file.'
+    }
+}
+Assert-TransportTokenPath (Resolve-Path -LiteralPath $TokenPath).ProviderPath `
+    (Join-Path $dir 'device.token.json')
 $device = Get-Content -LiteralPath $TokenPath -Raw | ConvertFrom-Json
 if (-not $device.device_id -or -not $device.device_token -or
     $device.hostname -ine $env:COMPUTERNAME) {

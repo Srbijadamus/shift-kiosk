@@ -7,18 +7,37 @@ import re
 import sys
 import tempfile
 import unittest
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 CLIENT = ROOT / "kiosk-ng"
 sys.path.insert(0, str(CLIENT))
-from kiosk_runtime import elapsed_seconds, migrate_pending_queue, parse_shift_start, user_data_dir
+from kiosk_runtime import migrate_pending_queue, user_data_dir
 import ngtransport
 
 
 class NgRuntimeTests(unittest.TestCase):
+    def test_shift_status_keeps_first_day_start_as_naive_local_time(self):
+        tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef) and node.name == "get_shift_status")
+        payload = {"open": True, "status": "ON_SHIFT",
+                   "shift_start": "2026-10-03 11:33:37.952512"}
+        with patch.object(ngtransport, "shift_status", return_value=payload):
+            namespace = {"datetime": datetime, "NGT": ngtransport,
+                         "USERNAME": "test-only", "log": lambda message: self.fail(message)}
+            exec(compile(ast.Module(body=[function], type_ignores=[]), "<get_shift_status>", "exec"),
+                 namespace)
+            result = namespace["get_shift_status"]()
+        self.assertEqual(result["shift_start"], datetime(2026, 10, 3, 11, 33, 37, 952512))
+        self.assertIsNone(result["shift_start"].tzinfo)
+        self.assertEqual((datetime(2026, 10, 3, 14, 20, 37, 952512)
+                          - result["shift_start"]).total_seconds(), 167 * 60)
+        self.assertTrue(result["open"])
+        self.assertEqual(result["status"], "ON_SHIFT")
+
     def test_new_transport_diagnostics_preserve_delivery_results_without_network(self):
         with patch.object(ngtransport, "_broker_call", return_value=None), \
              patch.object(ngtransport, "_direct", return_value=(200, {"success": True})), \
@@ -61,18 +80,6 @@ class NgRuntimeTests(unittest.TestCase):
             self.assertEqual(json.loads(target.read_text()), [own])
             self.assertTrue(legacy.exists())
             self.assertEqual(migrate_pending_queue(legacy, target, "test.user"), 0)
-
-    def test_explicit_utc_offset_and_dst_elapsed(self):
-        now = datetime(2026, 10, 3, 13, 53, 37, tzinfo=timezone(timedelta(hours=2)))
-        for value in ("2026-10-03T11:33:37Z", "2026-10-03T13:33:37+02:00"):
-            self.assertEqual(elapsed_seconds(parse_shift_start(value), now), 20 * 60)
-        # A rollback of the wall clock must not subtract one hour of actual work.
-        start = datetime.fromisoformat("2026-10-25T02:30:00+02:00")
-        end = datetime.fromisoformat("2026-10-25T02:30:00+01:00")
-        self.assertEqual(elapsed_seconds(start, end), 3600)
-        naive = "2026-10-03 11:33:37.952512"
-        self.assertEqual(parse_shift_start(naive).replace(tzinfo=None),
-                         datetime.fromisoformat(naive))
 
     def test_log_and_queue_outside_code_directory_without_vendor_imports(self):
         with tempfile.TemporaryDirectory() as temporary:

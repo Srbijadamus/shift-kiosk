@@ -16,7 +16,7 @@ import threading
 import time
 from datetime import datetime
 from pathlib import Path
-from kiosk_runtime import elapsed_seconds, migrate_pending_queue, parse_shift_start, user_data_dir
+from kiosk_runtime import migrate_pending_queue, user_data_dir
 
 sys.dont_write_bytecode = True
 
@@ -813,7 +813,7 @@ def _start_auto_timer(callback, shift_start=None):
     global _auto_timer
     _cancel_auto_timer()
     if shift_start is not None:
-        elapsed = elapsed_seconds(shift_start)
+        elapsed = (datetime.now() - shift_start).total_seconds()
         remaining = max(0, AUTO_LOGOUT_SECONDS - elapsed)
     else:
         remaining = AUTO_LOGOUT_SECONDS
@@ -831,10 +831,7 @@ def get_shift_status():
         d = NGT.shift_status(USERNAME)
         if d is not None:
             if d.get("shift_start"):
-                raw_start = d["shift_start"]
-                if datetime.fromisoformat(raw_start.replace("Z", "+00:00")).tzinfo is None:
-                    log(f"shift-status: naive agent_timestamp treated as local wall time: {raw_start}")
-                d["shift_start"] = parse_shift_start(raw_start)
+                d["shift_start"] = datetime.fromisoformat(d["shift_start"])
             return d
         log(f"shift-status: no response for username={USERNAME}")
     except Exception as e:
@@ -1052,7 +1049,7 @@ class Phase1Kiosk:
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
         # GRC fix (2026-09-15): capture the ON_SHIFT timestamp so Phase2 can base the
         # AUTO_LOGOUT timer on the real shift start instead of Phase2's own construction time.
-        self._shift_start_now = datetime.now().astimezone() if status == "ON_SHIFT" else None
+        self._shift_start_now = datetime.now() if status == "ON_SHIFT" else None
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             tok("st-good-solid") if ok else tok("st-warn-solid"))
@@ -1139,7 +1136,7 @@ class Phase2Widget:
     def __init__(self, shift_start=None):
         self.root = tk.Tk()
         self.shift_start = shift_start
-        self._shift_start_effective = shift_start or datetime.now().astimezone()
+        self._shift_start_effective = shift_start or datetime.now()
         self.buttons_visible = True
         self._drag_x = 0
         self._drag_y = 0
@@ -1254,7 +1251,7 @@ class Phase2Widget:
             return
         try:
             now = datetime.now()
-            elapsed_min = int(elapsed_seconds(self._shift_start_effective) // 60)
+            elapsed_min = int((now - self._shift_start_effective).total_seconds() // 60)
             elapsed_min = max(0, elapsed_min)
             self.clock_time_lbl.config(text=f"{elapsed_min // 60}h {elapsed_min % 60:02d}m")
             self.clock_date_lbl.config(text=now.strftime("%d.%m.%Y"))
@@ -1280,8 +1277,8 @@ class Phase2Widget:
         """Schedule the 3h/6h/8h reminder popups against the real shift start
         (server-provided when known), so they fire once per shift and reminders
         already passed at process start (e.g. after a restart) are not re-shown."""
-        base = self.shift_start or datetime.now().astimezone()
-        elapsed = elapsed_seconds(base)
+        base = self.shift_start or datetime.now()
+        elapsed = (datetime.now() - base).total_seconds()
         for seconds, key in self.REMINDER_OFFSETS:
             remaining = seconds - elapsed
             if remaining <= 0:

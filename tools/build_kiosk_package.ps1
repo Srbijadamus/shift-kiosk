@@ -63,6 +63,12 @@ function Read-IniValue([string] $Text, [string] $Section, [string] $Key) {
     return $value.Groups[1].Value.Trim()
 }
 
+function Assert-ClientEndpoint([Uri] $Endpoint, [string] $ClientHostname) {
+    if ($Endpoint.IsLoopback -and $ClientHostname -ine $env:COMPUTERNAME) {
+        throw 'A remote laptop cannot use the cloud PC loopback URL. Supply its reachable test/server address.'
+    }
+}
+
 if (-not $config -or -not (Test-Path -LiteralPath $config -PathType Leaf)) {
     throw 'Set SHIFTKIOSK_CONFIG to an explicit server config file.'
 }
@@ -76,6 +82,7 @@ if (-not [Uri]::TryCreate($url, [UriKind]::Absolute, [ref] $uri) -or
 if ($uri.Scheme -eq 'https' -and $tls -ne 'true') {
     throw 'HTTPS packages must use verify_tls=true.'
 }
+Assert-ClientEndpoint $uri $Hostname
 $out = [IO.Path]::GetFullPath($OutDir).TrimEnd('\')
 Assert-SafeOutputPath $out
 if (Test-Path -LiteralPath $out) { throw 'OutDir must be new; packages cannot be overwritten or merged.' }
