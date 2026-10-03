@@ -1,5 +1,35 @@
 # Kiosk NG rollout - 2026-10-03
 
+## Attendance identity fix - 2026-10-03 21:23 investigation
+
+The dashboard takes `attendance_status` from `db_get_attendance`; ACTIVE uses
+elapsed time to now, DONE uses `vw_shift_summary.duration_minutes`.
+Previously the latest-event query ranked per username and then joined by
+username **or agent ID**. With aliases for one agent it returned conflicting
+ACTIVE/DONE rows, and check-in/checkout aggregates could multiply them further.
+The query now resolves daily events to each agent before ranking and grouping,
+returning one current event and one first-on/last-off aggregate per agent.
+First daily local ON_SHIFT, client timestamp ordering, summary duration and
+the attendance response shape are unchanged; no kiosk-write protocol changes.
+
+One offline in-memory regression (`tests\test_attendance_identity.py`) covers
+legacy username-only ON_SHIFT followed by alias+agent-ID OFF, then reopen and
+another alias OFF. It proves one DONE row after OFF and legitimate ACTIVE after
+reopening. It does not establish which events produced the observed live row:
+that cause remains **nije utvrdjeno** without the actual feed/event chronology.
+Historical checkout plus ACTIVE is not by itself an error after a newer ON_SHIFT.
+Do not freeze an actually reopened shift merely because checkout is populated.
+
+The Pulse zero count is not explained by virtual-support location or no roster:
+its global set includes every ACTIVE/DONE employee ID in the proxy feed.
+Failed-feed counts were misleadingly zero; the secure Pulse source now shows
+the existing offline warning instead. Proxy deployment/configuration and the
+actual live browser response remain to be verified by the operator under a
+separately authorized maintenance window; see Pulse `LIVE_DEPLOY_RUNBOOK.md`.
+No live requests, SQL, deployment, restart, enrollment, profile, key or tunnel
+changes were made here. This server fix must be promoted separately; it is not
+part of the laptop package and does not require reinstalling the 60 old kiosks.
+
 ## CURRENT: ONE HOST / ONE FOLDER / ONE BATCH
 
 This workflow supersedes the manual cleanup/build/ACL steps in the historical

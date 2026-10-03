@@ -410,15 +410,24 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
 def db_get_attendance(filter_date=None, filter_tl=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     # d is the SQL date expression; when a specific date is given, use a ? parameter
-    # (appears 6 times in subqueries so dp has 6 copies of filter_date -- the 6th is
-    # the vw_shift_summary join added for the GRC fix below)
+    # The daily events, output work_date and summary join each use the date.
     if filter_date:
         d = "CAST(? AS DATE)"
-        dp = [filter_date] * 6
+        dp = [filter_date] * 3
     else:
         d = "CAST(GETDATE() AS DATE)"
         dp = []
-    q = """SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
+    q = """WITH daily_events AS (
+             SELECT a.id AS resolved_agent_id, s.status, s.agent_timestamp, s.note,
+                    s.emergency_acked, s.emergency_acked_by, s.id, s.work_location,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY a.id ORDER BY s.agent_timestamp DESC, s.id DESC
+                    ) AS rn
+             FROM agents a
+             JOIN status_log s ON (a.windows_username=s.agent_username OR a.id=s.agent_id)
+             WHERE CAST(s.agent_timestamp AS DATE)={d}
+           )
+           SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
            a.employee_id, a.location,
            {d} AS work_date,
            sl.status AS current_status, sl.agent_timestamp AS last_event_time,
@@ -442,31 +451,17 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            sl.emergency_acked_by, sl.id AS status_log_id,
            ISNULL(sl.work_location, '') AS work_location
            FROM agents a
+           LEFT JOIN daily_events sl ON a.id=sl.resolved_agent_id AND sl.rn=1
            LEFT JOIN (
-             SELECT agent_username, agent_id, status, agent_timestamp, note,
-                    emergency_acked, emergency_acked_by, id, work_location,
-                    ROW_NUMBER() OVER (PARTITION BY agent_username ORDER BY agent_timestamp DESC, id DESC) AS rn
-             FROM status_log
-             WHERE CAST(agent_timestamp AS DATE) = {d}
-           ) sl ON (a.windows_username=sl.agent_username OR a.id=sl.agent_id) AND sl.rn=1
+             SELECT resolved_agent_id, MIN(agent_timestamp) AS agent_timestamp
+             FROM daily_events WHERE status='ON_SHIFT'
+             GROUP BY resolved_agent_id
+           ) first_on ON a.id=first_on.resolved_agent_id
            LEFT JOIN (
-             SELECT agent_username, agent_id, MIN(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) first_on ON (a.windows_username=first_on.agent_username OR a.id=first_on.agent_id)
-           LEFT JOIN (
-             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) last_off ON (a.windows_username=last_off.agent_username OR a.id=last_off.agent_id)
-           LEFT JOIN (
-             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) last_on ON (a.windows_username=last_on.agent_username OR a.id=last_on.agent_id)
+             SELECT resolved_agent_id, MAX(agent_timestamp) AS agent_timestamp
+             FROM daily_events WHERE status IN ('OFF','AUTO_LOGOUT')
+             GROUP BY resolved_agent_id
+           ) last_off ON a.id=last_off.resolved_agent_id
            LEFT JOIN vw_shift_summary vws
              ON vws.agent_username = a.windows_username AND vws.work_date = {d}
            WHERE a.active=1""".format(d=d)
@@ -3795,8 +3790,6 @@ if __name__ == "__main__":
     port = cfg["Server"].getint("port",8000)
     log.info(f"Starting Shift Kiosk Server v2.0 on {host}:{port}")
     uvicorn.run("server:app", host=host, port=port, reload=False)
-
-
 
 
 
