@@ -1,5 +1,55 @@
 # Kiosk NG rollout - 2026-10-03
 
+## AUTO_LOGOUT investigation - 2026-10-04
+
+Read-only ShiftKioskDB SELECTs found 59 AUTO_LOGOUT events, all with
+`client_version IS NULL`; none were tagged 2.1.1 or 3.0.0-ng.
+This does not identify their exact installed binary versions. For Onder
+Arslan (agent 268, O9045, DESKTOP-BO1O1SI), event 1844 is ON_SHIFT at
+2026-10-02 10:28:01.872445 and event 1900 is AUTO_LOGOUT at
+21:28:34.223661, note `Auto-logout: agent did not sign out`.
+The interval is 11h 00m 32.351216s, consistent with the client 11h timer
+plus a 30-second warning and execution/delivery overhead, not exactly 11h.
+
+Both legacy `kiosk\main_kiosk.py` and NG `kiosk-ng\main_kiosk.py` contain
+the 11h timer, start it from Phase2 initialization, schedule the warning,
+and send AUTO_LOGOUT through their ordinary status transport.
+NG has not omitted the timer; the broker relays/queues requests but is not
+an independent shift-deadline scheduler. The server status endpoint inserts
+the status received from the client; the inspected server code has no
+11h AUTO_LOGOUT producer. This does not rule out unrelated external jobs
+outside the inspected repository.
+
+S69307/CPCS69307-BQT8Y event 1949 is ON_SHIFT at 2026-10-03
+21:53:59.490884 (3.0.0-ng). No AUTO_LOGOUT followed it.
+Event 1953 is ordinary OFF at 2026-10-04 19:50:46.821114 and
+1954 is another ON_SHIFT at 19:53:19.075493, both NG on that host.
+The old open shift therefore had no AUTO_LOGOUT but was subsequently
+explicitly closed. Nominal warning/send times were 08:53:59/08:54:29
+on 2026-10-04 while an uninterrupted UI process remained running.
+
+The precise reason the installed UI did not emit/deliver AUTO_LOGOUT is
+**nije utvrdjeno**. Database rows cannot prove process continuity, sleep,
+Tk callback execution, installed-file revision or queued delivery.
+No installed NG file or user log was available at the checked local standard
+paths. Do not label a process stop or Tk callback failure as established.
+The repository installer sets unlimited task execution time. The timer is
+in-memory/UI-dependent, not a durable SYSTEM-service timer.
+Additionally the server's shift-status resume query looks only at today's
+events: a restart after midnight cannot restore the previous day's shift
+through that query. This is an existing legacy-compatible limitation;
+no proof of such a restart was available here.
+
+Operator evidence needed on CPCS69307-BQT8Y: the affected user's
+`%LOCALAPPDATA%\ShiftKioskNG\kiosk.log` (timer-start/cancel, warning/errors,
+process start and queued AUTO_LOGOUT lines), installed `main_kiosk.py`
+revision and Task Scheduler history around 08:54 on 2026-10-04.
+Do not export config.ini, device.token.json, cookies or credential-bearing logs.
+Without that evidence no client-code patch, enrollment or reinstall is
+justified. A new token-bearing package is not needed merely to diagnose this.
+No runtime changes, database writes, deployment, restart or live HTTP requests
+were performed; legacy source and the 60 installed legacy kiosks are untouched.
+
 ## Attendance identity fix - 2026-10-03 21:23 investigation
 
 ### Live SELECT evidence - duplicate row at 22:05
