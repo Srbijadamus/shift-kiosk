@@ -26,10 +26,6 @@ if errorlevel 1 (
     echo ERROR: Package ACL repair failed. Installation stopped.
     exit /b 1
 )
-if not exist "%TOKEN%" (
-    echo ERROR: Missing this computer's token file.
-    exit /b 1
-)
 if not exist "%NG_INSTALLER%" (
     echo ERROR: Incomplete kiosk package.
     exit /b 1
@@ -66,8 +62,13 @@ if errorlevel 1 (
 )
 call "%NG_INSTALLER%" "%TOKEN%"
 if errorlevel 1 (
-    echo ERROR: NG installation failed. Keep package for diagnosis; do not retire the old client.
+    echo ERROR: NG installation failed. Old kiosk was not touched.
     exit /b 1
 )
-echo DONE. No requests, pip, or shared vendor directory required.
+powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0kiosk-ng\remove_old_kiosk.ps1" -CleanupManifest "%~dp0cleanup.json"
+if errorlevel 1 (
+    echo ERROR: NG is installed, but some old-kiosk items could not be removed. See the list above.
+    exit /b 2
+)
+echo DONE. ShiftKiosk NG installed; old kiosk and local legacy-key copies removed.
 exit /b 0

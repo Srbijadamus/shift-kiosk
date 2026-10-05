@@ -4,11 +4,13 @@ import ast
 import json
 import os
 import re
+import runpy
 import sys
 import tempfile
 import unittest
 from datetime import datetime
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -19,6 +21,68 @@ import ngtransport
 
 
 class NgRuntimeTests(unittest.TestCase):
+    def test_one_command_package_installs_ng_before_removing_old_kiosk(self):
+        bat = (CLIENT / "deploy" / "install_kiosk.bat").read_text()
+        builder = (ROOT / "tools" / "build_kiosk_package.ps1").read_text(encoding="utf-8-sig")
+        remover = (CLIENT / "remove_old_kiosk.ps1").read_text(encoding="utf-8")
+        self.assertLess(bat.index('call "%NG_INSTALLER%"'), bat.index("remove_old_kiosk.ps1"))
+        self.assertNotIn("Missing this computer's token", bat)
+        for marker in ("legacy_fallback = false", "cleanup.json", "LegacyKeyFingerprints",
+                       "Legacy key found in package file", "[switch] $NoEnroll"):
+            self.assertIn(marker, builder)
+        self.assertNotRegex(builder, r"pilot_host|verify_pilot|pilot\.json")
+        self.assertIn("Prop $_ 'Execute'", remover)
+        self.assertIn("-ine 'ShiftKioskNG'", remover)
+        self.assertTrue(remover.isascii())
+        self.assertTrue((CLIENT / "install_kiosk_ng.ps1").read_text(encoding="utf-8").isascii())
+
+    def test_device_only_never_uses_direct_network_when_pipe_is_unavailable(self):
+        with patch.object(ngtransport, "LEGACY_FALLBACK", False), \
+             patch.object(ngtransport, "_broker_call", return_value=None), \
+             patch.object(ngtransport.urllib.request, "urlopen") as network, \
+             patch.object(ngtransport, "_log") as logger:
+            self.assertEqual(ngtransport.send_status({"status": "ON_SHIFT"}), (False, False))
+            self.assertFalse(ngtransport.health())
+            self.assertIsNone(ngtransport.agent_lookup())
+            self.assertIsNone(ngtransport.shift_status())
+            self.assertIsNone(ngtransport.location_options(1))
+            self.assertEqual(ngtransport.today_holiday(), (False, ""))
+            self.assertEqual(ngtransport.diagnostics()["mode"], "device-only-unavailable")
+            network.assert_not_called()
+            self.assertTrue(any("refused direct" in call.args[0] for call in logger.call_args_list))
+
+    def test_device_only_auth_failure_and_queue_results_preserved(self):
+        for status in (401, 403, 503):
+            with self.subTest(status=status), \
+                 patch.object(ngtransport, "LEGACY_FALLBACK", False), \
+                 patch.object(ngtransport, "_broker_call",
+                              return_value={"ok": False, "status": status, "queued": True}), \
+                 patch.object(ngtransport.urllib.request, "urlopen") as network:
+                self.assertEqual(ngtransport.send_status({"status": "OFF"}), (False, True))
+                network.assert_not_called()
+
+    def test_upstream_device_only_and_default_retry_policy(self):
+        tree = ast.parse((CLIENT / "broker.py").read_text(encoding="utf-8"))
+        upstream = next(node for node in tree.body
+                        if isinstance(node, ast.ClassDef) and node.name == "Upstream")
+        namespace = {"Settings": object, "log": MagicMock(), "CLIENT_VERSION": "test"}
+        exec(compile(ast.Module(body=[upstream], type_ignores=[]), "<Upstream>", "exec"), namespace)
+        settings = SimpleNamespace(verify_tls=True, legacy_fallback=False, api_key="")
+        broker = namespace["Upstream"](settings, {"device_id": "test", "device_token": "not-a-token"})
+        for status in (401, 403):
+            with patch.object(broker, "_once", return_value=(status, None)) as once:
+                self.assertEqual(broker.call("POST", "/api/status"), (status, None, "device"))
+                once.assert_called_once_with("POST", "/api/status", None, None, True)
+        broker.device = {}
+        with patch.object(broker, "_once") as once:
+            self.assertEqual(broker.call("GET", "/health"), (0, None, "device-unavailable"))
+            once.assert_not_called()
+        settings.legacy_fallback = True
+        broker.device = {"device_id": "test", "device_token": "not-a-token"}
+        with patch.object(broker, "_once", side_effect=[(403, None), (200, {})]) as once:
+            self.assertEqual(broker.call("POST", "/api/status"), (200, {}, "legacy"))
+            self.assertEqual([call.args[-1] for call in once.call_args_list], [True, False])
+
     def test_pipe_retry_and_missing_fallback_without_network(self):
         clock = [0.0]
         def sleep(seconds):
@@ -80,6 +144,41 @@ class NgRuntimeTests(unittest.TestCase):
                           - result["shift_start"]).total_seconds(), 167 * 60)
         self.assertTrue(result["open"])
         self.assertEqual(result["status"], "ON_SHIFT")
+
+    def test_auto_logout_deadline_uses_wall_clock_across_host_suspend(self):
+        tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
+        wanted = {"_WallClockDeadline", "_cancel_auto_timer", "_start_auto_timer"}
+        nodes = [node for node in tree.body
+                 if isinstance(node, (ast.ClassDef, ast.FunctionDef)) and node.name in wanted]
+        self.assertEqual({node.name for node in nodes}, wanted)
+        import threading
+        from datetime import timedelta
+        logs = []
+        namespace = {"threading": threading, "datetime": datetime, "timedelta": timedelta,
+                     "AUTO_LOGOUT_SECONDS": 11 * 3600, "AUTO_LOGOUT_POLL_SECONDS": 0.01,
+                     "_auto_timer": None, "log": logs.append}
+        exec(compile(ast.Module(body=nodes, type_ignores=[]), "<auto_timer>", "exec"), namespace)
+        Deadline = namespace["_WallClockDeadline"]
+        # BQT8Y: ON_SHIFT 21:53:59, host not executing 02:16-17:59, still open at 19:50.
+        start = datetime(2026, 10, 3, 21, 53, 59)
+        clock = {"now": datetime(2026, 10, 4, 2, 16, 7)}
+        fired = threading.Event()
+        timer = Deadline(start + timedelta(hours=11), fired.set, poll_seconds=0.01,
+                         now=lambda: clock["now"])
+        timer.start()
+        self.assertFalse(fired.wait(0.1))
+        clock["now"] = datetime(2026, 10, 4, 17, 59, 22)  # resume: wall clock jumped
+        self.assertTrue(fired.wait(2))
+        timer.join(2)
+        self.assertFalse(timer.is_alive())
+        cancelled = threading.Event()
+        timer = Deadline(datetime.now() + timedelta(hours=1), cancelled.set, poll_seconds=0.01)
+        timer.start(); timer.cancel(); timer.join(2)
+        self.assertFalse(cancelled.is_set())
+        immediate = threading.Event()
+        namespace["_start_auto_timer"](immediate.set, shift_start=datetime.now() - timedelta(hours=12))
+        self.assertTrue(immediate.wait(2))
+        self.assertIn("deadline=", logs[-1])
 
     def test_new_transport_diagnostics_preserve_delivery_results_without_network(self):
         with patch.object(ngtransport, "_broker_call", return_value=None), \

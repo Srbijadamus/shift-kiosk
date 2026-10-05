@@ -93,10 +93,11 @@ class Settings:
         cfg.read(CONFIG_FILE, encoding="utf-8")
         self.server_url = cfg.get("Server", "url",
                                   fallback="https://ssr7tm2l-8000.euw.devtunnels.ms").rstrip("/")
-        # The legacy key stays in the config as the FALLBACK credential. Without
-        # it a revoked or missing device token would stop an agent from starting
-        # a shift, which the fail-safe rule forbids.
+        # Existing packages retain fallback; device-only pilots explicitly opt out.
         self.api_key = cfg.get("Server", "api_key", fallback="")
+        self.legacy_fallback = cfg.getboolean("Server", "legacy_fallback", fallback=True)
+        if not self.legacy_fallback and self.api_key:
+            raise ValueError("Device-only configuration must not contain a legacy key")
         self.verify_tls = cfg.getboolean("Server", "verify_tls", fallback=True)
         self.timeout = cfg.getint("Server", "timeout", fallback=8)
 
@@ -107,7 +108,8 @@ def load_device() -> dict:
         if d.get("device_token") and d.get("device_id"):
             return d
     except Exception as exc:
-        log.warning("no usable device token (%s) - running in LEGACY mode", exc)
+        log.warning("no usable device token (type=%s); startup policy determines whether legacy is allowed",
+                    type(exc).__name__)
     return {}
 
 
@@ -134,19 +136,23 @@ class Upstream:
         return h
 
     def call(self, method: str, path: str, *, params=None, body=None):
-        """Try the device token first, fall back to the legacy key on 401/403.
-
-        Falling back is deliberate: a revoked device token must degrade to the
-        old behaviour, never lock an agent out of starting a shift.
-        """
-        attempts = [True, False] if self.device else [False]
+        """Try the device token; legacy retry requires explicit fallback policy."""
+        if not self.s.legacy_fallback:
+            if not self.device:
+                log.error("Device-only broker has no device token; upstream request refused")
+                return 0, None, "device-unavailable"
+            attempts = [True]
+        else:
+            attempts = [True, False] if self.device else [False]
         last = (0, None)
         for use_device in attempts:
             st, data = self._once(method, path, params, body, use_device)
-            if st in (401, 403) and use_device:
+            if st in (401, 403) and use_device and self.s.legacy_fallback:
                 log.warning("device token refused on %s (HTTP %s) - falling back "
                             "to the legacy credential", path, st)
                 continue
+            if st in (401, 403) and not self.s.legacy_fallback:
+                log.error("device-only request refused on %s (HTTP %s); legacy transport disabled", path, st)
             return st, data, ("device" if use_device else "legacy")
         return last[0], last[1], "legacy"
 
@@ -330,6 +336,8 @@ class Broker:
     def __init__(self):
         self.settings = Settings()
         self.device = load_device()
+        if not self.settings.legacy_fallback and not self.device:
+            raise RuntimeError("Device-only broker requires an installed device token")
         self.up = Upstream(self.settings, self.device)
         self.queue = EventQueue(self.up)
         self.hostname = socket.gethostname()
@@ -344,6 +352,7 @@ class Broker:
         if op == "ping":
             return {"ok": True, "identity": caller,
                     "mode": "device-token" if self.device else "legacy",
+                    "device_id": self.device.get("device_id"),
                     "queued": len(self.queue.items), "version": CLIENT_VERSION}
 
         if op == "status":

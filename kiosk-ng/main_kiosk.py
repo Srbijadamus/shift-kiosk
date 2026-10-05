@@ -14,7 +14,7 @@ import subprocess
 import sys
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from kiosk_runtime import migrate_pending_queue, user_data_dir
 
@@ -796,7 +796,35 @@ def _unhook():
 
 AUTO_LOGOUT_SECONDS = 11 * 3600
 WARNING_SECONDS     = 30
+AUTO_LOGOUT_POLL_SECONDS = 15
 _auto_timer = None
+
+class _WallClockDeadline(threading.Thread):
+    """Fires callback once when the local wall clock reaches deadline.
+
+    A single long threading.Timer wait does not count time the host spends
+    suspended/hibernated (Windows 8+ wait semantics), so a Cloud PC that slept
+    overnight never reached the 11h deadline (CPCS69307-BQT8Y, 2026-10-04).
+    Short waits compared against the wall clock fire at most one poll after
+    the deadline or after resume."""
+    def __init__(self, deadline, callback, poll_seconds=AUTO_LOGOUT_POLL_SECONDS, now=datetime.now):
+        super().__init__(daemon=True)
+        self.deadline = deadline
+        self._callback = callback
+        self._poll = poll_seconds
+        self._now = now
+        self._stopped = threading.Event()
+
+    def run(self):
+        while not self._stopped.is_set():
+            if self._now() >= self.deadline:
+                if not self._stopped.is_set():
+                    self._callback()
+                return
+            self._stopped.wait(self._poll)
+
+    def cancel(self):
+        self._stopped.set()
 
 def _cancel_auto_timer():
     global _auto_timer
@@ -812,15 +840,13 @@ def _start_auto_timer(callback, shift_start=None):
     silently extends the effective auto-logout point by the restart's downtime."""
     global _auto_timer
     _cancel_auto_timer()
-    if shift_start is not None:
-        elapsed = (datetime.now() - shift_start).total_seconds()
-        remaining = max(0, AUTO_LOGOUT_SECONDS - elapsed)
-    else:
-        remaining = AUTO_LOGOUT_SECONDS
-    _auto_timer = threading.Timer(remaining, callback)
-    _auto_timer.daemon = True
+    now = datetime.now()
+    deadline = (shift_start or now) + timedelta(seconds=AUTO_LOGOUT_SECONDS)
+    remaining = max(0, (deadline - now).total_seconds())
+    _auto_timer = _WallClockDeadline(deadline, callback)
     _auto_timer.start()
-    log(f"Auto-logout timer started (remaining={remaining:.0f}s, shift_start={shift_start})")
+    log(f"Auto-logout timer started (remaining={remaining:.0f}s, deadline={deadline}, "
+        f"shift_start={shift_start}, wall-clock poll={AUTO_LOGOUT_POLL_SECONDS}s)")
 
 def get_shift_status():
     """GRC fix (2026-09-15): ask the server whether this username already has an open

@@ -6,8 +6,8 @@ calls these functions instead of `requests` directly. Each one:
 
   1. asks the SYSTEM broker over the named pipe (the broker holds the device
      token and sets agent_username from the OS);
-  2. if the broker is not reachable, falls back to a DIRECT call with the legacy
-     key, exactly as the old client does today.
+  2. if the broker is not reachable, permits the old DIRECT legacy call only
+     when legacy_fallback is enabled (the default for existing packages).
 
 Pipe acquisition retries before legacy fallback. Once connected, uncertain
 delivery is retained by the UI queue rather than duplicated through legacy.
@@ -39,6 +39,7 @@ _cfg = configparser.ConfigParser()
 _cfg.read(CONFIG_FILE, encoding="utf-8")
 SERVER_URL = _cfg.get("Server", "url", fallback="http://localhost:8000").rstrip("/")
 API_KEY = _cfg.get("Server", "api_key", fallback="")
+LEGACY_FALLBACK = _cfg.getboolean("Server", "legacy_fallback", fallback=True)
 VERIFY_TLS = _cfg.getboolean("Server", "verify_tls", fallback=True)
 TIMEOUT = _cfg.getint("Server", "timeout", fallback=8)
 BROKER_TIMEOUT = _cfg.getfloat("Server", "broker_timeout", fallback=6.0)
@@ -110,9 +111,10 @@ def _broker_call(req: dict, timeout: float | None = None) -> dict | None:
                      "[transport] pipe busy/retry")
                 time.sleep(min(0.15, remaining))
                 continue
-            _log("[transport] pipe missing after retry deadline - using legacy path" if missing else
-                 "[transport] pipe busy/retry deadline exhausted - using legacy path" if busy else
-                 f"[transport] broker error opening pipe winerror={getattr(exc, 'winerror', None)} - using legacy path")
+            result = "using legacy path" if LEGACY_FALLBACK else "device-only; direct transport disabled"
+            _log(f"[transport] pipe missing after retry deadline - {result}" if missing else
+                 f"[transport] pipe busy/retry deadline exhausted - {result}" if busy else
+                 f"[transport] broker error opening pipe winerror={getattr(exc, 'winerror', None)} - {result}")
             return None
     try:
         with pipe:
@@ -146,6 +148,9 @@ def _ssl_ctx():
 
 def _direct(method: str, path: str, *, params=None, body=None, timeout=None,
             send_key=True):
+    if not LEGACY_FALLBACK:
+        _log(f"[transport] device-only broker unavailable; refused direct {method} {path}")
+        return 0, "Device-only broker unavailable"
     url = f"{SERVER_URL}{path}"
     if params:
         url += "?" + urllib.parse.urlencode(params)
@@ -203,7 +208,8 @@ def send_status(payload: dict) -> tuple[bool, bool]:
     payload.setdefault("agent_username", USERNAME)
     payload.setdefault("agent_hostname", HOSTNAME)
     st, _ = _direct("POST", "/api/status", body=payload, timeout=5)
-    _log(f"[transport] status via=legacy-direct http={st} (no broker response)")
+    _log(f"[transport] status via={'legacy-direct' if LEGACY_FALLBACK else 'device-only-unavailable'} "
+         f"http={st} (no broker response)")
     return st == 200, False
 
 
@@ -252,9 +258,10 @@ def diagnostics() -> dict:
     """For the support log and the smoke test."""
     r = _broker_call({"op": "ping"}, timeout=4)
     if r is None:
-        return {"broker": False, "mode": "legacy-direct", "server": SERVER_URL,
+        return {"broker": False, "mode": "legacy-direct" if LEGACY_FALLBACK else "device-only-unavailable", "server": SERVER_URL,
                 "username_source": "os.getlogin() (client-asserted)"}
     return {"broker": True, "mode": r.get("mode"), "queued": r.get("queued"),
+            "device_id": r.get("device_id"),
             "identity": r.get("identity"), "server": SERVER_URL,
             "version": r.get("version"),
             "username_source": "named-pipe impersonation (OS-asserted)"}

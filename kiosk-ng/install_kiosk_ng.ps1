@@ -1,5 +1,5 @@
 [CmdletBinding()]
-param([Parameter(Mandatory)][string] $TokenPath)
+param([string] $TokenPath)
 
 $ErrorActionPreference = 'Stop'
 $dir = 'C:\ShiftKioskNG'
@@ -12,6 +12,15 @@ $principal = New-Object Security.Principal.WindowsPrincipal($identity)
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run install_kiosk.bat from an administrator cmd window.'
 }
+$installedToken = Join-Path $dir 'device.token.json'
+# Update mode: no token in the package, reuse this computer's installed device token.
+$update = -not $TokenPath -or -not (Test-Path -LiteralPath $TokenPath -PathType Leaf)
+if ($update) {
+    if (-not (Test-Path -LiteralPath $installedToken -PathType Leaf)) {
+        throw 'No device token in the package and NG is not installed on this computer.'
+    }
+    $TokenPath = $installedToken
+}
 foreach ($path in @($python, $pythonw, $TokenPath)) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Required file missing: $path" }
 }
@@ -20,8 +29,9 @@ function Assert-TransportTokenPath([string] $Source, [string] $Destination) {
         throw 'Use a transport token copy, not the installed token; success deletes the input file.'
     }
 }
-Assert-TransportTokenPath (Resolve-Path -LiteralPath $TokenPath).ProviderPath `
-    (Join-Path $dir 'device.token.json')
+if (-not $update) {
+    Assert-TransportTokenPath (Resolve-Path -LiteralPath $TokenPath).ProviderPath $installedToken
+}
 $device = Get-Content -LiteralPath $TokenPath -Raw | ConvertFrom-Json
 if (-not $device.device_id -or -not $device.device_token -or
     $device.hostname -ine $env:COMPUTERNAME) {
@@ -107,7 +117,7 @@ foreach ($sidText in @('S-1-5-18', 'S-1-5-32-544')) {
 if ($LASTEXITCODE) { throw 'Cannot take ownership of installed token.' }
 Set-Acl -LiteralPath $token -AclObject $tokenAcl
 # Secure the destination before writing the bearer credential, including on reruns.
-Copy-Item -LiteralPath $TokenPath -Destination $token -Force
+if (-not $update) { Copy-Item -LiteralPath $TokenPath -Destination $token -Force }
 foreach ($file in $files) {
     $destination = Join-Path $dir $file
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $destination -Force
@@ -155,56 +165,7 @@ for ($attempt = 0; $attempt -lt 10; $attempt++) {
 if (-not $ready) {
     throw 'Broker did not start with a device token. Inspect C:\ShiftKioskNG\broker.log; installation not accepted.'
 }
-$oldTask = Get-ScheduledTask -TaskName 'ShiftKiosk' -ErrorAction SilentlyContinue
-if ($oldTask) {
-    Stop-ScheduledTask -InputObject $oldTask
-    Disable-ScheduledTask -InputObject $oldTask | Out-Null
-}
-Get-CimInstance Win32_Process | Where-Object {
-    $_.Name -in @('python.exe', 'pythonw.exe') -and
-    $_.CommandLine -match '(?i)(?:^|["\s])C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])'
-} | ForEach-Object { Stop-Process -Id $_.ProcessId -Force }
-$oldShortcut = Join-Path $env:PUBLIC 'Desktop\ShiftKiosk.lnk'
-if (Test-Path -LiteralPath $oldShortcut) {
-    $old = $shell.CreateShortcut($oldShortcut)
-    if (($old.TargetPath + ' ' + $old.Arguments) -match '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py') {
-        Remove-Item -LiteralPath $oldShortcut -Force
-    }
-}
-$shell = New-Object -ComObject WScript.Shell
-$profiles = @(Get-CimInstance Win32_UserProfile | Where-Object { -not $_.Special })
-foreach ($profile in $profiles) {
-    foreach ($relative in @('Desktop', 'AppData\Roaming\Microsoft\Windows\Start Menu\Programs\Startup')) {
-        $folder = Join-Path $profile.LocalPath $relative
-        if (Test-Path -LiteralPath $folder) {
-            foreach ($link in Get-ChildItem -LiteralPath $folder -Filter '*.lnk' -File) {
-                $shortcut = $shell.CreateShortcut($link.FullName)
-                if (($shortcut.TargetPath + ' ' + $shortcut.Arguments) -match
-                    '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])') {
-                    Remove-Item -LiteralPath $link.FullName -Force
-                }
-            }
-        }
-    }
-}
-$runKeys = @('HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Run',
-             'HKLM:\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Run') +
-    @(Get-ChildItem Registry::HKEY_USERS | Where-Object {
-        $_.PSChildName -match '^S-1-5-21-[\d-]+$'
-    } | ForEach-Object { 'Registry::' + $_.Name + '\Software\Microsoft\Windows\CurrentVersion\Run' })
-foreach ($path in $runKeys) {
-    if (Test-Path -LiteralPath $path) {
-        $key = Get-Item -LiteralPath $path
-        foreach ($name in $key.GetValueNames()) {
-            if ([Environment]::ExpandEnvironmentVariables([string]$key.GetValue($name)) -match
-                '(?i)C:\\ShiftKiosk\\kiosk\\main_kiosk\.py(?:$|["\s])') {
-                Remove-ItemProperty -LiteralPath $path -Name $name
-            }
-        }
-    }
-}
-Remove-Item -LiteralPath $TokenPath -Force
-Write-Host 'Installed: C:\ShiftKioskNG (SYSTEM/Admin write; Users read/execute).'
-Write-Host 'UI logs/queue: %LOCALAPPDATA%\ShiftKioskNG in the signed-in agent account.'
-Write-Host 'Shortcut: Public Desktop\ShiftKioskNG.lnk. Old client stopped/disabled on this laptop; old files retained.'
-Write-Host 'Transport token copy deleted. Verify normal-user logon and server credential_type before retirement.'
+# Old client removal (tasks, autostart, files, legacy-key copies) is done by remove_old_kiosk.ps1.
+if (-not $update) { Remove-Item -LiteralPath $TokenPath -Force }
+$mode = if ($update) { 'updated (existing device token kept)' } else { 'installed (package token copy deleted)' }
+Write-Host "ShiftKiosk NG $mode`: C:\ShiftKioskNG, broker ready, shortcut Public Desktop\ShiftKioskNG.lnk."

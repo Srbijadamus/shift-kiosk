@@ -1,0 +1,33 @@
+ShiftKiosk NG - zamena starog kioska (jedna komanda)
+
+Paket je za JEDAN racunar: folder se zove kao racunar (<HOST>) i sadrzi njegov
+device token. U paketu nema legacy kljuca. Ne ispisuj token ni konfiguracije.
+
+1. TeamViewer: prebaci CEO folder C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar
+   kao C:\<HOST> (ne OneDrive, ne folder u folderu: C:\<HOST>\install_kiosk.bat
+   mora da postoji).
+
+2. Na ciljnom racunaru, administratorski Windows PowerShell 5.1:
+
+   & "C:\<HOST>\install_kiosk.bat"
+
+   Komanda redom:
+   - instalira Python 3.12 ako ga nema,
+   - instalira/azurira ShiftKiosk NG (C:\ShiftKioskNG, broker kao SYSTEM,
+     UI pri prijavi, precica "ShiftKioskNG" na javnom Desktop-u),
+   - brise stari kiosk 2.1.1 i sve njegove tragove: procese, zakazane taskove,
+     precice i autostart (Run/RunOnce svih korisnika), C:\ShiftKiosk*,
+     C:\ProgramData\ShiftKiosk*, stare kopije klijenta i svaku lokalnu kopiju
+     legacy kljuca (Desktop/Downloads/Documents/Temp/OneDrive/Korpa),
+   - neposlate dogadjaje starog kioska predaje NG-u,
+   - ispisuje sta je obrisano (i C:\ProgramData\ShiftKioskNG\replace_report.json).
+
+   Na racunaru bez starog kioska radi isto: NG se instalira, a ispis kaze
+   da nema sta da se brise. Ponovno pokretanje je bezbedno (azurira NG,
+   zadrzava instalirani token).
+
+   Izlaz: 0 = gotovo; 1 = NG nije instaliran (stari kiosk netaknut);
+          2 = NG radi, ali neka stavka nije obrisana (vidi listu NEUSPELO).
+
+3. Ako je izlaz 0: obrisi folder C:\<HOST>. Agent se odjavi/prijavi ili pokrene
+   precicu ShiftKioskNG.
