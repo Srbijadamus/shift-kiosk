@@ -16,7 +16,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)]
-    [ValidatePattern('^[A-Za-z0-9][A-Za-z0-9-]{0,62}$')]
+    [ValidatePattern('^(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$')]
     [string] $Hostname,
     [string] $OutDir,
     [string] $TokenPath,
@@ -26,6 +26,7 @@ param(
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+$Hostname = $Hostname.ToUpperInvariant()
 $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
 if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) {
     throw 'Run the builder from elevated cloud pwsh 7.'
@@ -170,6 +171,15 @@ foreach ($file in @($installer, $steps, $pythonInstaller, (Join-Path $PSScriptRo
     if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { throw "Missing package prerequisite: $file." }
 }
 
+$adminCli = @((Join-Path $PSScriptRoot 'admin_cli.py'), '--config', $config)
+if ($production) { $adminCli += '--i-mean-production' }
+if (-not $NoEnroll) {
+    # Refuse before creating anything when the host already has an active device.
+    $null = & $python @adminCli device check --hostname $Hostname 2>&1
+    if ($LASTEXITCODE -eq 3) { throw "Hostname $Hostname already has an active device. Nothing changed." }
+    if ($LASTEXITCODE -ne 0) { throw 'Device check failed (database unreachable?). Nothing changed.' }
+}
+
 # Legacy-key fingerprint (SHA-256 only) lets the target find and delete every local copy.
 $legacyValue = Read-IniValue $sourceConfig 'Server' 'api_key'
 $hasher = [Security.Cryptography.SHA256]::Create()
@@ -181,8 +191,10 @@ if (Test-Path -LiteralPath $out) {
     foreach ($item in @(Get-ChildItem -LiteralPath $out -Force)) {
         if ($item.FullName -ine $tokenFile) { Remove-Item -LiteralPath $item.FullName -Recurse -Force }
     }
+    $createdOut = $false
 } else {
     New-Item -ItemType Directory -Path $out -Force | Out-Null
+    $createdOut = $true
 }
 Set-PackageAcl $out
 New-Item -ItemType Directory -Path (Join-Path $out 'kiosk-ng'), (Join-Path $out 'Files') | Out-Null
@@ -222,12 +234,12 @@ if ($text -notmatch '(?m)^legacy_fallback = false' -or $text -match '(?m)^api_ke
 if ($NoEnroll) {
     $enrolled = 'no (refresh)'
 } else {
-    $arguments = @((Join-Path $PSScriptRoot 'admin_cli.py'), '--config', $config)
-    if ($production) { $arguments += '--i-mean-production' }
-    $arguments += @('device', 'enroll', '--hostname', $Hostname, '--out', $tokenFile)
-    & $python @arguments
-    if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
-        throw 'Enrollment failed. Package is incomplete; inspect device records before retrying. Do not distribute.'
+    & $python @adminCli device enroll --hostname $Hostname --out $tokenFile
+    $enrollExit = $LASTEXITCODE
+    if ($enrollExit -ne 0 -or -not (Test-Path -LiteralPath $tokenFile -PathType Leaf)) {
+        if ($createdOut -and -not (Test-Path -LiteralPath $tokenFile)) { Remove-Item -LiteralPath $out -Recurse -Force }
+        if ($enrollExit -eq 3) { throw "Hostname $Hostname already has an active device. Nothing changed." }
+        throw 'Enrollment failed; incomplete package removed. Check the device list before retrying.'
     }
     $enrolled = 'yes'
 }

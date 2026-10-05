@@ -3,6 +3,11 @@ ShiftKiosk NG - zamena starog kioska (jedna komanda)
 Paket je za JEDAN racunar: folder se zove kao racunar (<HOST>) i sadrzi njegov
 device token. U paketu nema legacy kljuca. Ne ispisuj token ni konfiguracije.
 
+0. Paket (cloud PC): dvoklik na precicu "Novi kiosk paket" na Desktop-u, potvrdi
+   UAC, upisi jedno ime racunara (na cilju: hostname) i Enter. Paket nastaje u
+   C:\ShiftKiosk\PAKETI\<HOST> i upisuje se u SPISAK.txt/SPISAK.csv. Neispravno
+   ime, postojeci paket ili vec dodat racunar daju poruku i nista se ne menja.
+
 1. TeamViewer: prebaci CEO folder C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar
    kao C:\<HOST> (ne OneDrive, ne folder u folderu: C:\<HOST>\install_kiosk.bat
    mora da postoji).

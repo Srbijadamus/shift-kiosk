@@ -5,22 +5,28 @@ Stara istorija pilota (Prepare/Audit/Retire, laptop testovi, evidencija):
 
 ## Postupak (po računaru)
 
-1. **Napravi paket** (cloud PC, administratorski pwsh 7, jednom po računaru):
+1. **Napravi paket** (cloud PC): dvoklik na prečicu **„Novi kiosk paket"** na Desktop-u
+   (pokreće `C:\ShiftKiosk_secure\tools\NOVI_KIOSK.bat`), potvrdi UAC, upiši **jedno** ime
+   računara (na cilju: `hostname`) i Enter. Za drugi računar pokreni ponovo.
 
-   ```powershell
-   & C:\ShiftKiosk_secure\tools\build_kiosk_package.ps1 -Hostname <HOST> -Production
-   ```
+   Alat redom:
+   - proverava ime (1–15 znakova, A–Z, 0–9, crtica; ne samo cifre; ne server) i odbija sa
+     jasnom porukom, bez ikakve izmene: neispravno ime, više imena, postojeći paket
+     `C:\ShiftKiosk\PAKETI\<HOST>` ili računar koji već ima aktivan uređaj na serveru,
+   - pravi svež backup (`C:\ProgramData\PulseDataProtection\<vreme>`),
+   - upisuje uređaj i pravi paket `C:\ShiftKiosk\PAKETI\<HOST>` (isti builder i iste zaštite),
+   - proverava token u paketu i dopisuje red u `SPISAK.txt`/`SPISAK.csv` (grupa N),
+   - ispisuje odredište i komandu i otvara folder u Explorer-u.
 
-   Rezultat je `C:\ShiftKiosk\PAKETI\<HOST>` sa ACL-om samo za SYSTEM,
-   Administrators i operatera. Paket sadrži:
+   Paket ima ACL samo za SYSTEM, Administrators i operatera i sadrži:
    - `install_kiosk.bat`: jedina komanda,
-   - `<HOST>.token.json`: device token za taj računar, upisan pri pravljenju,
+   - `<HOST>.token.json`: device token za taj računar,
    - `cleanup.json`: ime računara i SHA-256 otisak legacy ključa; sam ključ nije u paketu,
    - `kiosk-ng\`, `Files\python-3.12.10-amd64.exe` i `PILOT_STEPS.txt`.
 
-   Builder proverava da nijedan fajl paketa ne sadrži legacy ključ. U `config.ini`
-   je `legacy_fallback = false` i nema `api_key`. Ako paket već postoji, builder ga
-   odbija (nema dvostrukog upisa uređaja), osim uz `-NoEnroll`.
+   Nijedan fajl paketa ne sadrži legacy ključ; u `config.ini` je `legacy_fallback = false` i
+   nema `api_key`. Dupli uređaj nije moguć: server odbija upis ako za to ime već postoji
+   aktivan uređaj (provera i upis su jedna atomska naredba).
 
 2. **Prebaci ceo folder** (TeamViewer) na ciljni računar kao `C:\<HOST>`, bez OneDrive-a i
    bez folder-u-folderu.

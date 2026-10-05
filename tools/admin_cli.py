@@ -211,11 +211,18 @@ def cmd_device_enroll(args, cfg):
     device_id = args.device_id or crypto.random_token(12)
     token = crypto.random_token(32)
     conn = get_conn(); cur = conn.cursor()
+    # Atomic: never a second active device for the same hostname.
     cur.execute("""INSERT INTO sec_devices (device_id, hostname, token_hash, created_by, note)
-                   VALUES (?,?,?,?,?)""",
+                   SELECT ?,?,?,?,?
+                    WHERE NOT EXISTS (SELECT 1 FROM sec_devices WITH (UPDLOCK, HOLDLOCK)
+                                       WHERE UPPER(hostname) = UPPER(?) AND revoked_at IS NULL)""",
                 device_id, args.hostname, crypto.sha256_hex(token),
-                os.environ.get("USERNAME", "admin"), args.note)
+                os.environ.get("USERNAME", "admin"), args.note, args.hostname)
+    inserted = cur.rowcount
     conn.commit(); conn.close()
+    if inserted != 1:
+        print(f"  REFUSED: hostname {args.hostname} already has an active device. Nothing changed.")
+        raise SystemExit(3)
     store.auth_event("device_enrol", username=os.environ.get("USERNAME"),
                      detail=f"device_id={device_id} hostname={args.hostname}")
 
@@ -244,6 +251,19 @@ def cmd_device_list(args, cfg):
     for r in rows:
         print(f"{r[0]:<22}{r[1]:<20}{(r[2] or '-'):<18}{str(r[4] or '-'):<22}"
               f"{'REVOKED' if r[6] else 'active'}")
+
+
+def cmd_device_check(args, cfg):
+    """Exit 0 when the hostname has no active device, 3 when it has one."""
+    get_conn, _, _ = services(cfg)
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("""SELECT COUNT(*) FROM sec_devices
+                    WHERE UPPER(hostname) = UPPER(?) AND revoked_at IS NULL""", args.hostname)
+    n = cur.fetchone()[0]; conn.close()
+    if n:
+        print(f"  hostname {args.hostname}: {n} active device(s)")
+        raise SystemExit(3)
+    print(f"  hostname {args.hostname}: no active device")
 
 
 def cmd_device_revoke(args, cfg):
@@ -312,6 +332,7 @@ def main():
     p.add_argument("--device-id"); p.add_argument("--note"); p.add_argument("--out")
     p.set_defaults(fn=cmd_device_enroll)
     p = dev.add_parser("list"); p.set_defaults(fn=cmd_device_list)
+    p = dev.add_parser("check"); p.add_argument("--hostname", required=True); p.set_defaults(fn=cmd_device_check)
     p = dev.add_parser("revoke"); p.add_argument("--device-id", required=True); p.set_defaults(fn=cmd_device_revoke)
 
     p = sub.add_parser("breakglass"); p.add_argument("--username"); p.add_argument("--out")
