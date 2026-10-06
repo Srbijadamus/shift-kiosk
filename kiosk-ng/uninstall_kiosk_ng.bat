@@ -45,11 +45,14 @@ powershell -NoProfile -Command ^
 echo        done
 
 :: Remove only the NG shortcut, never the old ShiftKiosk.lnk.
+:: Non-fatal: a missing/un-removable shortcut must never block the real
+:: cleanup below (C:\ShiftKioskNG removal, task/process teardown).
 powershell -NoProfile -Command ^
   "$p=Join-Path $env:PUBLIC 'Desktop\ShiftKioskNG.lnk'; if(Test-Path -LiteralPath $p){$s=(New-Object -ComObject WScript.Shell).CreateShortcut($p); if($s.Arguments -like '*C:\ShiftKioskNG\main_kiosk.py*'){Remove-Item -LiteralPath $p -Force}}"
 if errorlevel 1 (
-    echo ERROR: Could not remove the NG desktop shortcut.
-    exit /b 1
+    echo        WARNING: could not remove the NG desktop shortcut ^(non-fatal^).
+) else (
+    echo        done
 )
 
 echo  [3/4] Removing %NG_DIR% ...
@@ -79,6 +82,12 @@ if exist "C:\ShiftKiosk\kiosk\main_kiosk.py" (
 )
 
 echo.
+if exist "%NG_DIR%" (
+    echo  Rollback incomplete: %NG_DIR% still exists ^(reboot and re-run^).
+    echo  Per-user logs/queues in LocalAppData are retained for diagnosis.
+    echo.
+    exit /b 1
+)
 echo  Rollback complete.
 echo  Per-user logs/queues in LocalAppData are retained for diagnosis.
 echo.

@@ -30,36 +30,43 @@ if not exist "%NG_INSTALLER%" (
     echo ERROR: Incomplete kiosk package.
     exit /b 1
 )
-if not exist "%PYTHON%" (
-    if not exist "%PY_INSTALLER%" (
-        echo ERROR: Missing Python installer.
-        exit /b 1
-    )
-    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" PrependPath=0 Include_tcltk=1 Include_pip=0
-    if errorlevel 3011 (
-        echo ERROR: Python installation failed.
-        exit /b 1
-    )
-    if errorlevel 3010 (
-        echo ERROR: Python requires a reboot. Reboot then rerun this installer.
-        exit /b 1
-    )
-    if errorlevel 1 (
-        echo ERROR: Python installation failed.
-        exit /b 1
-    )
+:: NOTE: exit/b is never used nested two-or-more parens deep below - CMD can
+:: silently lose that exit code when the script is run directly (verified in
+:: sandbox). Every failure path here uses goto to a top-level label instead.
+if exist "%PYTHON%" goto :py_present
+if not exist "%PY_INSTALLER%" (
+    echo ERROR: Missing Python installer.
+    goto :py_fail
 )
-if not exist "%PYTHONW%" (
-    start "" /wait "%PY_INSTALLER%" /repair /quiet
-    if errorlevel 1 exit /b 1
+start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" PrependPath=0 Include_tcltk=1 Include_pip=0
+if errorlevel 3011 (
+    echo ERROR: Python installation failed.
+    goto :py_fail
 )
-"%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
+if errorlevel 3010 (
+    echo ERROR: Python requires a reboot. Reboot then rerun this installer.
+    goto :py_fail
+)
 if errorlevel 1 (
-    start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" Include_tcltk=1 Include_pip=0
-    if errorlevel 1 exit /b 1
-    "%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
-    if errorlevel 1 exit /b 1
+    echo ERROR: Python installation failed.
+    goto :py_fail
 )
+:py_present
+if exist "%PYTHONW%" goto :pyw_present
+start "" /wait "%PY_INSTALLER%" /repair /quiet
+if errorlevel 1 goto :py_fail
+:pyw_present
+"%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
+if not errorlevel 1 goto :tk_ok
+start "" /wait "%PY_INSTALLER%" /quiet InstallAllUsers=1 TargetDir="C:\Program Files\Python312" Include_tcltk=1 Include_pip=0
+if errorlevel 1 goto :py_fail
+"%PYTHON%" -E -s -c "import tkinter, urllib.request, ctypes"
+if errorlevel 1 goto :py_fail
+:tk_ok
+goto :py_section_done
+:py_fail
+exit /b 1
+:py_section_done
 call "%NG_INSTALLER%" "%TOKEN%"
 if errorlevel 1 (
     echo ERROR: NG installation failed. Old kiosk was not touched.
