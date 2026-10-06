@@ -164,12 +164,13 @@ def _iso_week_bounds() -> tuple:
     monday = today - timedelta(days=today.weekday())
     return monday.isoformat(), today.isoformat()
 
-def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) -> list:
+def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None, filter_group: str = None) -> list:
     conn = get_conn(); cur = conn.cursor()
     q = """
         SELECT s.agent_username,
                COALESCE(ar.full_name, s.agent_username) AS full_name,
                COALESCE(ar.team_leader, '') AS team_leader,
+               ar.agent_group AS agent_group,
                s.work_date, s.shift_start, s.shift_end,
                -- GRC fix (2026-09-15): vw_shift_summary.duration_minutes already correctly
                -- extends an ongoing (not-yet-closed) shift to GETDATE() for its last
@@ -182,7 +183,7 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) ->
                     THEN 1 ELSE 0 END AS is_ongoing
         FROM vw_shift_summary s
         OUTER APPLY (
-            SELECT TOP 1 a.full_name, a.team_leader
+            SELECT TOP 1 a.full_name, a.team_leader, a.agent_group
             FROM agents a
             WHERE a.windows_username = s.agent_username
                OR a.full_name = s.agent_username
@@ -193,11 +194,17 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) ->
     if filter_tl:
         q += " AND COALESCE(ar.team_leader, '') = ?"
         p.append(filter_tl)
+    if filter_group:
+        if filter_group == 'UNASSIGNED':
+            q += " AND ar.agent_group IS NULL"
+        else:
+            q += " AND ar.agent_group = ?"
+            p.append(filter_group)
     q += " ORDER BY s.work_date DESC, s.shift_start DESC"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
 
-def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) -> list:
-    rows = db_get_shift_summary(date_from, date_to, filter_tl)
+def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None, filter_group: str = None) -> list:
+    rows = db_get_shift_summary(date_from, date_to, filter_tl, filter_group)
     agents: dict = {}
     for r in rows:
         key = r['agent_username']
@@ -206,6 +213,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
                 'agent_username': key,
                 'full_name': r['full_name'],
                 'team_leader': r['team_leader'],
+                'agent_group': r.get('agent_group'),
                 '_days': set(),
                 '_total_min': 0,
                 'auto_logouts': 0,
@@ -224,6 +232,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
             'full_name': a['full_name'],
             'agent_username': a['agent_username'],
             'team_leader': a['team_leader'],
+            'agent_group': a['agent_group'],
             'days_worked': days,
             'total_hours': round(total_min / 60, 2),
             'avg_hours_day': round(avg_min / 60, 2),
@@ -407,16 +416,26 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
     rows = _rows(cur); conn.close()
     return rows
 
-def db_get_attendance(filter_date=None, filter_tl=None) -> list:
+def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     # d is the SQL date expression; when a specific date is given, use a ? parameter
-    # The daily events, output work_date and summary join each use the date.
+    # (it appears in the daily_events CTE, in the output work_date and in the
+    # vw_shift_summary join below -- hence dp carries 3 copies of filter_date).
     if filter_date:
         d = "CAST(? AS DATE)"
         dp = [filter_date] * 3
     else:
         d = "CAST(GETDATE() AS DATE)"
         dp = []
+    # FIX (duplicate rows, 2026-10-06): every status_log event is resolved to exactly
+    # ONE agent inside daily_events (by agent_id when the client sent one, otherwise by
+    # the agent that owns that windows_username) and every join below is then made on
+    # a.id. The previous version joined agents to subqueries grouped by
+    # (agent_username, agent_id) using a username-OR-id predicate. As soon as one
+    # agent's day contained BOTH legacy rows (agent_id NULL, written by the 2.1.1
+    # client) and rows written by the new 3.0.0-ng client, that agent matched two
+    # different groups and the OR turned into a cross-product: agent 287 got
+    # 2 first_on groups x 2 last_on groups = 4 identical-looking rows.
     q = """WITH daily_events AS (
              SELECT a.id AS resolved_agent_id, s.status, s.agent_timestamp, s.note,
                     s.emergency_acked, s.emergency_acked_by, s.id, s.work_location,
@@ -428,7 +447,7 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              WHERE CAST(s.agent_timestamp AS DATE)={d}
            )
            SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
-           a.employee_id, a.location,
+           a.employee_id, a.location, a.agent_group,
            {d} AS work_date,
            sl.status AS current_status, sl.agent_timestamp AS last_event_time,
            first_on.agent_timestamp AS checkin_time,
@@ -444,7 +463,8 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            -- GRC fix (2026-09-15): use vw_shift_summary's duration_minutes (which excludes
            -- duplicate ON_SHIFT->ON_SHIFT gaps after e.g. a Windows Update restart) instead
            -- of DATEDIFF(first ON_SHIFT, last close), which merged the gap into the total.
-           -- Both this endpoint and vw_shift_summary now use the same duration logic.
+           -- The view holds one row per username/hostname/day, not per agent/day, so the
+           -- day's hosts are summed into the single agent/day row this endpoint returns.
            vws.duration_minutes AS minutes_on_shift,
            sl.note AS status_note,
            ISNULL(sl.emergency_acked, 0) AS emergency_acked,
@@ -463,7 +483,6 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
              GROUP BY resolved_agent_id
            ) last_off ON a.id=last_off.resolved_agent_id
            LEFT JOIN (
-             -- The view has one row per username/hostname/day, not per agent/day.
              SELECT agent_username, work_date, SUM(duration_minutes) AS duration_minutes
              FROM vw_shift_summary
              GROUP BY agent_username, work_date
@@ -472,6 +491,11 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            WHERE a.active=1""".format(d=d)
     p = dp[:]
     if filter_tl: q += " AND a.team_leader=?"; p.append(filter_tl)
+    if filter_group:
+        if filter_group == 'UNASSIGNED':
+            q += " AND a.agent_group IS NULL"
+        else:
+            q += " AND a.agent_group=?"; p.append(filter_group)
     q += " ORDER BY CASE WHEN first_on.agent_timestamp IS NULL THEN 0 ELSE 1 END, a.full_name"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
 
@@ -817,11 +841,13 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
         idx_loc   = col(['wic location', 'location'])
         idx_eng   = col(['engagement'])
         idx_win   = col(['windows_username', 'windows username', 'username'])
+        idx_grp   = col(['agent_group', 'agent group', 'group', 'grupa'])
 
         if idx_name is None or idx_tl is None:
             errors.append(f"Sheet '{sheet_name}': Missing required columns (name/team leader)")
             continue
 
+        _VALID_GROUPS = {'WIC', 'VOICE', 'VWIC', 'BO'}
         for row_num, row in enumerate(rows[header_idx+1:], start=header_idx+2):
             try:
                 name = str(row[idx_name]).strip() if row[idx_name] else ''
@@ -841,6 +867,7 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                 loc     = str(row[idx_loc]).strip()  if idx_loc  is not None and row[idx_loc]  else ''
                 eng     = str(row[idx_eng]).strip()  if idx_eng  is not None and row[idx_eng]  else ''
                 win_usr = str(row[idx_win]).strip()  if idx_win  is not None and row[idx_win]  else ''
+                grp     = str(row[idx_grp]).strip().upper() if idx_grp is not None and row[idx_grp] else ''
 
                 # Clean up N/A values
                 _na = ('#N/A', 'N/A', 'None', 'nan', '')
@@ -848,6 +875,7 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                 if loc     in _na: loc     = ''
                 if eng     in _na: eng     = ''
                 if win_usr in _na: win_usr = ''
+                if grp not in _VALID_GROUPS: grp = ''
 
                 # Check if agent exists
                 existing = None
@@ -859,17 +887,21 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                     existing = cur.fetchone()
 
                 if existing:
+                    # agent_group is only overwritten when the sheet provides a recognized
+                    # value (grp<>''), so existing classifications are never wiped out by
+                    # a re-import that lacks the optional column.
                     cur.execute("""UPDATE agents SET team_leader=?,location=?,engagement=?,
                                    windows_username=CASE WHEN ?<>'' THEN ? ELSE windows_username END,
+                                   agent_group=CASE WHEN ?<>'' THEN ? ELSE agent_group END,
                                    updated_at=GETDATE() WHERE id=?""",
-                                tl, loc, eng, win_usr, win_usr, existing[0])
+                                tl, loc, eng, win_usr, win_usr, grp, grp, existing[0])
                     updated += 1
                 else:
                     cur.execute("""INSERT INTO agents
                                    (first_name,last_name,team_leader,employee_id,
-                                    windows_username,location,engagement,active)
-                                   VALUES (?,?,?,?,?,?,?,1)""",
-                                first, last, tl, emp_id, win_usr, loc, eng)
+                                    windows_username,location,engagement,agent_group,active)
+                                   VALUES (?,?,?,?,?,?,?,?,1)""",
+                                first, last, tl, emp_id, win_usr, loc, eng, grp or None)
                     inserted += 1
 
             except Exception as e:
@@ -1106,7 +1138,8 @@ async def receive_status(payload: StatusPayload, request: Request):
     _dev = getattr(request.state, "sec_device", None)
     _bind = SEC.layer.check_device_binding(_dev, payload.agent_username,
                                            payload.agent_hostname,
-                                           SEC.layer.client_ip(request))
+                                           SEC.layer.client_ip(request),
+                                           status=payload.status)
     if not _bind.allowed:
         raise HTTPException(403, _bind.reason or "device binding mismatch")
     _cv, _did, _ip = SEC.on_status(request, data,
@@ -1150,6 +1183,25 @@ async def get_agents(request: Request, tl: Optional[str]=Query(None), active: bo
     # TEAM_LEAD sees only their own team. RTM/DEV unrestricted.
     tl = SEC.tl_of(request) or tl
     return SEC.scrub_for(request, SEC.tl_filter(request, db_get_agents(tl, active)))
+
+class AgentGroupUpdate(BaseModel):
+    agent_group: Optional[str] = None
+
+@app.patch("/api/agents/{agent_id}/group", dependencies=[Depends(verify_api_key)])
+async def set_agent_group(agent_id: int, body: AgentGroupUpdate):
+    """Admin-only reclassification of an agent's group (WIC/VOICE/VWIC/BO or
+    NULL for 'Nerazvrstani'). Only this single column is touched; every other
+    agent field, status_log and ShiftEntries row is left untouched."""
+    grp = (body.agent_group or '').strip().upper() or None
+    if grp is not None and grp not in ('WIC', 'VOICE', 'VWIC', 'BO'):
+        raise HTTPException(400, "agent_group must be one of WIC, VOICE, VWIC, BO, or empty")
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT id FROM agents WHERE id=?", agent_id)
+    if not cur.fetchone():
+        conn.close(); raise HTTPException(404, f"Agent {agent_id} not found")
+    cur.execute("UPDATE agents SET agent_group=?, updated_at=GETDATE() WHERE id=?", grp, agent_id)
+    conn.commit(); conn.close()
+    return {"agent_id": agent_id, "agent_group": grp}
 
 @app.get("/api/teams")
 async def get_teams(request: Request):
@@ -1228,7 +1280,11 @@ async def manual_logout(payload: ManualActionPayload, request: Request = None):
     return {"success":True}
 
 @app.post("/api/emergency/ack/{status_log_id}", dependencies=[Depends(verify_api_key)])
-async def ack_emergency(status_log_id: int, payload: AckPayload):
+async def ack_emergency(status_log_id: int, payload: AckPayload, request: Request = None):
+    # SECURITY: forward `request` so manual_logout's SEC.actor_for() can resolve
+    # the real authenticated actor (once supervisor accounts are in use) instead
+    # of silently falling back to the client-claimed acked_by with no identity
+    # check attached (request was previously dropped on this internal call).
     conn = get_conn(); cur = conn.cursor()
     cur.execute("""UPDATE status_log SET emergency_acked=1, emergency_acked_by=?, emergency_acked_at=GETDATE()
                    WHERE id=?""", payload.acked_by, status_log_id)
@@ -1237,7 +1293,7 @@ async def ack_emergency(status_log_id: int, payload: AckPayload):
     conn.commit(); conn.close()
     if row and row[0]:
         manual_payload = ManualActionPayload(agent_id=row[0], performed_by=payload.acked_by, note="Emergency acknowledged")
-        await manual_logout(manual_payload)
+        await manual_logout(manual_payload, request=request)
     log.info(f"Emergency acked: id={status_log_id} by {payload.acked_by}")
     attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"emergency_acked","data":{"id":status_log_id,"acked_by":payload.acked_by},"agents":attendance,"stats":db_get_stats()})
@@ -1263,10 +1319,11 @@ async def get_summary(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
     tl = SEC.tl_of(request) or tl
-    return SEC.tl_filter(request, db_get_shift_summary(date_from or mon, date_to or today, tl))
+    return SEC.tl_filter(request, db_get_shift_summary(date_from or mon, date_to or today, tl, group))
 
 @app.get("/api/export/csv", dependencies=[Depends(verify_api_key)])
 async def export_csv(request: Request, date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
@@ -1281,9 +1338,9 @@ async def export_csv(request: Request, date: Optional[str]=Query(None), status: 
         media_type="text/csv", headers={"Content-Disposition":f"attachment; filename={fn}"})
 
 @app.get("/api/export/attendance/csv", dependencies=[Depends(verify_api_key)])
-async def export_attendance_csv(request: Request, tl: Optional[str]=Query(None)):
+async def export_attendance_csv(request: Request, tl: Optional[str]=Query(None), group: Optional[str]=Query(None)):
     tl = SEC.tl_of(request) or tl
-    rows = SEC.tl_filter(request, db_get_attendance(filter_tl=tl))
+    rows = SEC.tl_filter(request, db_get_attendance(filter_tl=tl, filter_group=group))
     out = io.StringIO()
     if rows:
         w = csv.DictWriter(out, fieldnames=rows[0].keys())
@@ -1297,15 +1354,16 @@ async def export_summary_csv(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
     lang:      str           = Query('de'),
 ):
     mon, today = _iso_week_bounds()
-    rows = db_get_shift_summary(date_from or mon, date_to or today, tl)
+    rows = db_get_shift_summary(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
-        'en': ['Date', 'Full Name', 'Team Leader', 'Login', 'Logout', 'Hours', 'Remark'],
-    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
+        'de': ['Datum', 'Name', 'Teamleiter', 'Grupa', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
+        'en': ['Date', 'Full Name', 'Team Leader', 'Group', 'Login', 'Logout', 'Hours', 'Remark'],
+    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Grupa', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
     _R = {
         'de': {'normal': 'Normal', 'auto': 'Auto-Abmeldung', 'ongoing': 'laufend'},
         'en': {'normal': 'Normal', 'auto': 'Auto Logout', 'ongoing': 'ongoing'},
@@ -1326,6 +1384,7 @@ async def export_summary_csv(
             r.get('work_date', ''),
             r.get('full_name') or r.get('agent_username', ''),
             r.get('team_leader', ''),
+            r.get('agent_group') or '',
             _fmt_time(r.get('shift_start')),
             logout_val,
             _fmt_hours(r.get('duration_minutes')),
@@ -1350,6 +1409,7 @@ async def export_agents_csv(request: Request, tl: Optional[str]=Query(None), act
         "windows_username": "Windows Username / Benutzername",
         "location": "Location / Standort",
         "engagement": "Engagement / Einsatz",
+        "agent_group": "Group / Grupa",
         "active": "Active / Aktiv",
         "created_at": "Created / Erstellt",
         "updated_at": "Updated / Aktualisiert",
@@ -1574,25 +1634,27 @@ async def get_worked_report(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
     tl = SEC.tl_of(request) or tl
-    return SEC.tl_filter(request, db_get_worked_report(date_from or mon, date_to or today, tl))
+    return SEC.tl_filter(request, db_get_worked_report(date_from or mon, date_to or today, tl, group))
 
 @app.get("/api/worked-report/csv", dependencies=[Depends(verify_api_key)])
 async def export_worked_report_csv(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
     lang:      str           = Query('de'),
 ):
     mon, today = _iso_week_bounds()
-    rows = db_get_worked_report(date_from or mon, date_to or today, tl)
+    rows = db_get_worked_report(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
-        'en': ['Full Name', 'Team Leader', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
-    }.get(lang, ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
+        'de': ['Name', 'Teamleiter', 'Grupa', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
+        'en': ['Full Name', 'Team Leader', 'Group', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
+    }.get(lang, ['Name', 'Teamleiter', 'Grupa', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
     out = io.StringIO()
     w = csv.writer(out, delimiter=sep)
     w.writerow(_H)
@@ -1600,6 +1662,7 @@ async def export_worked_report_csv(
         w.writerow([
             r.get('full_name') or r.get('agent_username', ''),
             r.get('team_leader', ''),
+            r.get('agent_group') or '',
             r.get('days_worked', 0),
             r.get('total_hours', 0),
             r.get('avg_hours_day', 0),
@@ -1789,8 +1852,8 @@ async def export_wic_attendance_xlsx(
 async def agents_template():
     wb = openpyxl.Workbook()
     ws = wb.active; ws.title = "Agents"
-    ws.append(["first_name","last_name","team_leader","employee_id","windows_username","active"])
-    ws.append(["John","Doe","Maria Schmidt","EMP-0001","john.doe",1])
+    ws.append(["first_name","last_name","team_leader","employee_id","windows_username","agent_group","active"])
+    ws.append(["John","Doe","Maria Schmidt","EMP-0001","john.doe","WIC",1])
     out = io.BytesIO(); wb.save(out); out.seek(0)
     return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition":"attachment; filename=agents_template.xlsx"})
@@ -1924,6 +1987,8 @@ table,time,input[type=number]{font-variant-numeric:tabular-nums}
 .counter.active,.la-kpi.active{background:rgb(var(--surface-active));box-shadow:inset 0 0 0 1px rgb(var(--border-strong))}
 .counter [id^=cnt-]{font:700 30px/38px var(--font-mono);color:var(--metric-color)}
 .counter [data-i18n]{font-size:11px;line-height:16px;font-weight:500;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--text-tertiary))}
+.group-tab .group-tab-label{font-size:11px;line-height:16px;font-weight:500;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--text-tertiary))}
+.group-tab .group-count{font:700 24px/30px var(--font-mono);color:rgb(var(--text-secondary))}
 .live-dot{display:inline-block;flex-shrink:0;width:8px;height:8px;border-radius:50%;background:rgb(var(--signal-live));vertical-align:middle;animation:pulse-live 2s infinite}
 @keyframes pulse-live{0%,100%{box-shadow:0 0 0 0 rgb(var(--signal-live) / .35)}50%{box-shadow:0 0 0 4px rgb(var(--signal-live) / 0)}}
 .seg-ctrl{display:inline-flex;padding:2px;background:rgb(var(--surface-sunken));border:1px solid rgb(var(--border-subtle));border-radius:var(--radius-md);gap:2px}
@@ -2168,6 +2233,14 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 
 <!-- LIVE TAB -->
 <div id="tab-live" class="tab-content active">
+  <div class="group-tabs" id="groupTabs" style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap">
+    <button class="counter group-tab active" data-group="" onclick="setGroupFilter('')"><span class="group-tab-label" data-i18n="grp_all">Svi</span><span class="group-count" data-count-group="">0</span></button>
+    <button class="counter group-tab" data-group="WIC" onclick="setGroupFilter('WIC')"><span class="group-tab-label">WIC</span><span class="group-count" data-count-group="WIC">0</span></button>
+    <button class="counter group-tab" data-group="VOICE" onclick="setGroupFilter('VOICE')"><span class="group-tab-label" data-i18n="grp_voice">Voice</span><span class="group-count" data-count-group="VOICE">0</span></button>
+    <button class="counter group-tab" data-group="VWIC" onclick="setGroupFilter('VWIC')"><span class="group-tab-label">VWIC</span><span class="group-count" data-count-group="VWIC">0</span></button>
+    <button class="counter group-tab" data-group="BO" onclick="setGroupFilter('BO')"><span class="group-tab-label">BO</span><span class="group-count" data-count-group="BO">0</span></button>
+    <button class="counter group-tab" data-group="UNASSIGNED" onclick="setGroupFilter('UNASSIGNED')"><span class="group-tab-label" data-i18n="grp_unassigned">Nerazvrstani</span><span class="group-count" data-count-group="UNASSIGNED">0</span></button>
+  </div>
   <div class="toolbar">
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="tlFilter" onchange="applyTLFilter(this.value)">
       <option value="" data-i18n="opt_all_teams">Alle Teams</option>
@@ -2195,6 +2268,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <thead id="liveHead"><tr>
       <th data-i18n="th_full_name">Name</th>
       <th data-i18n="th_tl">Team Leader</th>
+      <th data-i18n="th_group">Grupa</th>
       <th data-i18n="th_status">Status</th>
       <th data-i18n="th_checkin">Einchecken</th>
       <th data-i18n="th_on_shift">Im Dienst</th>
@@ -2215,6 +2289,14 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="summaryTLFilter" onchange="loadSummary()">
       <option value="" data-i18n="opt_all_teams">Alle Teams</option>
     </select></label>
+    <label><span data-i18n="lbl_group_filter">Grupa</span>: <select id="summaryGroupFilter" onchange="loadSummary()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="Svi">Svi</option>
+      <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
+      <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
+      <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
+      <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Nerazvrstani">Nerazvrstani</option>
+    </select></label>
     <button onclick="loadSummary()" data-i18n="btn_filter">Filtern</button>
     <button onclick="exportSummaryCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
@@ -2222,6 +2304,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <th data-i18n="lbl_date">Datum</th>
     <th data-i18n="th_full_name">Name</th>
     <th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_group">Grupa</th>
     <th data-i18n="th_login">Anmeldung</th>
     <th data-i18n="th_logout">Abmeldung</th>
     <th data-i18n="th_hours">Stunden</th>
@@ -2238,12 +2321,21 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="workedTLFilter" onchange="loadWorkedReport()">
       <option value="" data-i18n="opt_all_teams">Alle Teams</option>
     </select></label>
+    <label><span data-i18n="lbl_group_filter">Grupa</span>: <select id="workedGroupFilter" onchange="loadWorkedReport()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="Svi">Svi</option>
+      <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
+      <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
+      <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
+      <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Nerazvrstani">Nerazvrstani</option>
+    </select></label>
     <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filtern</button>
     <button onclick="exportWorkedCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_full_name">Name</th>
     <th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_group">Grupa</th>
     <th data-i18n="th_days_worked">Arbeitstage</th>
     <th data-i18n="th_total_hours">Gesamtstunden</th>
     <th data-i18n="th_avg_hours">\xD8 Std/Tag</th>
@@ -2307,7 +2399,8 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
   </div>
   <div class="table-wrap"><table><thead><tr>
     <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Mitarb.-Nr.</th>
-    <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th><th data-i18n="th_active_hdr">Aktiv</th>
+    <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th>
+    <th data-i18n="th_group">Grupa</th><th data-i18n="th_active_hdr">Aktiv</th>
   </tr></thead><tbody id="agentListBody"></tbody></table></div>
   <div class="section-title" data-i18n="sec_wic_centers">WIC-Zentren</div>
   <div class="toolbar">
@@ -2463,6 +2556,7 @@ de:{
   tab_import:'Import / Admin',tab_audit:'Audit-Protokoll',
   tab_wic:'WIC-Abdeckung',tab_wicagents:'WIC-Agenten',
   lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
+  lbl_group_filter:'Grupa',th_group:'Grupa',grp_all:'Svi',grp_voice:'Voice',grp_unassigned:'Nerazvrstani',
   lbl_status:'Status',opt_all:'Alle',
   opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
   opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',opt_pause:'Pause',
@@ -2581,6 +2675,7 @@ en:{
   tab_import:'Import / Admin',tab_audit:'Audit Log',
   tab_wic:'WIC Coverage',tab_wicagents:'WIC Agents',
   lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
+  lbl_group_filter:'Group',th_group:'Group',grp_all:'Svi',grp_voice:'Voice',grp_unassigned:'Nerazvrstani',
   lbl_status:'Status',opt_all:'All',
   opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
   opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',opt_pause:'Pause',
@@ -2781,7 +2876,7 @@ function setLang(lang){
 }
 
 let muted=false, liveMode=true, ws, audioCtx;
-let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='';
+let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='', currentGroupFilter='';
 let SESSION_TOKEN = '';
 let HEADERS = {'Content-Type':'application/json','X-API-Key':''};
 function showError(msg){
@@ -2846,9 +2941,29 @@ function filterByStatus(s){
   renderLive(allAgents);
 }
 
-function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);}
+function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);updateCounters(allAgents);}
 function applyStatusFilter(v){currentStatusFilter=v;renderLive(allAgents);}
 function applyAgentFilter(v){currentAgentFilter=v;renderLive(allAgents);}
+function setGroupFilter(v){
+  currentGroupFilter=v;
+  document.querySelectorAll('#groupTabs .group-tab').forEach(b=>{
+    b.classList.toggle('active',b.dataset.group===v);
+  });
+  renderLive(allAgents);
+  updateCounters(allAgents);
+}
+function groupScoped(agents){
+  let scoped=agents;
+  if(currentGroupFilter==='UNASSIGNED')scoped=scoped.filter(a=>!a.agent_group);
+  else if(currentGroupFilter)scoped=scoped.filter(a=>a.agent_group===currentGroupFilter);
+  if(currentTLFilter)scoped=scoped.filter(a=>a.team_leader===currentTLFilter);
+  return scoped;
+}
+function groupLabel(g){
+  if(!g)return t('grp_unassigned')||'Nerazvrstani';
+  if(g==='VOICE')return t('grp_voice')||'Voice';
+  return g;
+}
 function setThemeMode(mode){
   const isLight=mode==='light';
   document.body.classList.toggle('light',isLight);
@@ -2861,15 +2976,14 @@ function setThemeMode(mode){
 
 function renderLive(agents){
   allAgents=agents;
-  let filtered=agents;
-  if(currentTLFilter)filtered=filtered.filter(a=>a.team_leader===currentTLFilter);
+  let filtered=groupScoped(agents);
   if(currentStatusFilter)filtered=filtered.filter(a=>a.attendance_status===currentStatusFilter);
   if(currentAgentFilter)filtered=filtered.filter(a=>(a.full_name||'').toLowerCase().includes(currentAgentFilter.toLowerCase()));
 
   const body=document.getElementById('liveBody');
   body.innerHTML='';
   const hasEmerg=agents.some(a=>a.attendance_status==='EMERGENCY'&&!a.emergency_acked);
-  document.querySelectorAll('.counter').forEach(button=>{
+  document.querySelectorAll('.counter:not(.group-tab)').forEach(button=>{
     const selected=button.dataset.status===currentStatusFilter;
     button.classList.toggle('active',selected);
     button.setAttribute('aria-pressed',String(selected));
@@ -2911,6 +3025,7 @@ function renderLive(agents){
     tr.innerHTML=
       '<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
+      '<td>'+groupLabel(a.agent_group)+'</td>'+
       '<td><span class="pill '+(a.attendance_status||'')+'">'+t(attStatusKey(a.attendance_status||'NOT_CHECKED_IN'))+'</span>'+((['ACTIVE','PAUSE'].includes(a.attendance_status))?locBadge:'')+'</td>'+
       '<td>'+checkin+'</td>'+
       '<td>'+onShift+'</td>'+
@@ -2920,21 +3035,46 @@ function renderLive(agents){
     body.appendChild(tr);
   });
 
-  if(!filtered.length)body.innerHTML='<tr><td colspan="8">'+t('no_data')+'</td></tr>';
+  if(!filtered.length)body.innerHTML='<tr><td colspan="9">'+t('no_data')+'</td></tr>';
   document.getElementById('emerg-banner').style.display=hasEmerg?'block':'none';
   if(hasEmerg)playAlert();
   document.getElementById('last-update').textContent=t('last_updated')+new Date().toLocaleTimeString(locale());
 }
 
+function groupCounts(agents){
+  // Size of each group tab. The Team-Leader filter applies (so the numbers agree with
+  // the table), the group tab itself and the status/name filters do not -- every tab
+  // always reports its own group.
+  let scoped=agents||[];
+  if(currentTLFilter)scoped=scoped.filter(a=>a.team_leader===currentTLFilter);
+  const c={TOTAL:scoped.length};
+  scoped.forEach(a=>{const g=a.agent_group||'UNASSIGNED';c[g]=(c[g]||0)+1;});
+  return c;
+}
+function renderGroupCounts(agents){
+  const gc=groupCounts(agents||allAgents);
+  document.querySelectorAll('#groupTabs .group-count').forEach(el=>{
+    const g=el.dataset.countGroup||'';
+    el.textContent=(g==='')?gc.TOTAL:(gc[g]||0);
+  });
+  document.querySelectorAll('option[data-group-opt]').forEach(o=>{
+    const g=o.dataset.groupOpt||'';
+    const n=(g==='')?gc.TOTAL:(gc[g]||0);
+    const base=o.dataset.i18n?t(o.dataset.i18n):(o.dataset.glabel||o.textContent);
+    o.textContent=base+' ('+n+')';
+  });
+}
 function updateCounters(agents){
+  const scoped=groupScoped(agents);
   const cnt={};
-  agents.forEach(a=>{cnt[a.attendance_status]=(cnt[a.attendance_status]||0)+1;});
+  scoped.forEach(a=>{cnt[a.attendance_status]=(cnt[a.attendance_status]||0)+1;});
   document.getElementById('cnt-on').textContent=cnt['ACTIVE']||0;
   document.getElementById('cnt-sick').textContent=cnt['SICK']||0;
   document.getElementById('cnt-off').textContent=cnt['DONE']||0;
   document.getElementById('cnt-emerg').textContent=cnt['EMERGENCY']||0;
   document.getElementById('cnt-notchecked').textContent=cnt['NOT_CHECKED_IN']||0;
   document.getElementById('cnt-pause').textContent=cnt['PAUSE']||0;
+  renderGroupCounts(agents);
 }
 
 async function ensureToken(){
@@ -3019,7 +3159,7 @@ async function ackEmergency(statusLogId){
 function renderSummary(rows){
   const body=document.getElementById('summaryBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="8" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
@@ -3045,6 +3185,7 @@ function renderSummary(rows){
       '<td>'+dateStr+'</td>'+
       '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
       '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+groupLabel(r.agent_group)+'</td>'+
       '<td>'+login+'</td>'+
       '<td>'+logout+'</td>'+
       '<td>'+dur+'</td>'+
@@ -3067,10 +3208,12 @@ async function loadSummary(){
   const from=document.getElementById('summaryFrom').value;
   const to=document.getElementById('summaryTo').value;
   const tl=document.getElementById('summaryTLFilter').value;
+  const grp=document.getElementById('summaryGroupFilter').value;
   let q='';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   const r=await fetch('/api/summary?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
   renderSummary(await r.json());
 }
@@ -3084,18 +3227,38 @@ async function loadAgentList(){
   const r=await fetch(url,{headers:{'X-API-Key':SESSION_TOKEN}});
   const agents=await r.json();
   const body=document.getElementById('agentListBody');body.innerHTML='';
-  if(!agents.length)emptyTable(body,6);
+  if(!agents.length)emptyTable(body,7);
   agents.forEach(a=>{
     const tr=document.createElement('tr');
     // These two columns are stripped for unauthenticated callers once
     // anon_identifiers is enforced; they return in full under a supervisor
     // session. Render a dash rather than the literal "undefined".
     const _f=v=>(v===undefined||v===null||v==='')?'—':v;
+    const _groups=['WIC','VOICE','VWIC','BO'];
+    const _groupSel=document.createElement('select');
+    _groupSel.className='form-input';_groupSel.style.cssText='padding:2px 4px;font-size:.85rem';
+    _groupSel.add(new Option(t('grp_unassigned')||'Nerazvrstani',''));
+    _groups.forEach(g=>_groupSel.add(new Option(g,g)));
+    _groupSel.value=a.agent_group||'';
+    _groupSel.onchange=()=>updateAgentGroup(a.id,_groupSel.value,_groupSel);
     tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+_f(a.employee_id)+'</td>'+
       '<td>'+_f(a.windows_username)+'</td><td>'+a.location+'</td>'+
+      '<td></td>'+
       '<td>'+(a.active?'<span style="color:rgb(var(--st-good-fg))">'+t('agent_active')+'</span>':'<span style="color:rgb(var(--text-secondary))">'+t('agent_inactive')+'</span>')+'</td>';
+    tr.children[5].appendChild(_groupSel);
     body.appendChild(tr);
   });
+}
+
+async function updateAgentGroup(agentId,value,selectEl){
+  selectEl.disabled=true;
+  try{
+    const r=await fetch('/api/agents/'+agentId+'/group',{method:'PATCH',
+      headers:{'Content-Type':'application/json','X-API-Key':SESSION_TOKEN},
+      body:JSON.stringify({agent_group:value||null})});
+    if(!r.ok)throw new Error('save failed');
+  }catch(e){showError(t('err_generic')+'group');console.error(e);}
+  finally{selectEl.disabled=false;}
 }
 
 async function importAgents(event){
@@ -3150,6 +3313,7 @@ async function loadAuditLog(){
 
 function exportAttendanceCSV(){
   let q=currentTLFilter?'tl='+encodeURIComponent(currentTLFilter):'';
+  if(currentGroupFilter){if(q)q+='&';q+='group='+encodeURIComponent(currentGroupFilter);}
   if(q)q+='&';
   window.open('/api/export/attendance/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
@@ -3157,10 +3321,12 @@ function exportSummaryCSV(){
   const from=document.getElementById('summaryFrom').value;
   const to=document.getElementById('summaryTo').value;
   const tl=document.getElementById('summaryTLFilter').value;
+  const grp=document.getElementById('summaryGroupFilter').value;
   let q='lang='+LANG+'&';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   window.open('/api/export/summary/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportAgentsCSV(){
@@ -3184,7 +3350,7 @@ function setWorkedThisWeek(){
 function renderWorkedReport(rows){
   const body=document.getElementById('workedBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="6" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
@@ -3192,6 +3358,7 @@ function renderWorkedReport(rows){
     tr.innerHTML=
       '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
       '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+groupLabel(r.agent_group)+'</td>'+
       '<td>'+r.days_worked+'</td>'+
       '<td>'+(r.total_hours!=null?r.total_hours.toFixed(2):'--')+'</td>'+
       '<td>'+(r.avg_hours_day!=null?r.avg_hours_day.toFixed(2):'--')+'</td>'+
@@ -3203,10 +3370,12 @@ async function loadWorkedReport(){
   const from=document.getElementById('workedFrom').value;
   const to=document.getElementById('workedTo').value;
   const tl=document.getElementById('workedTLFilter').value;
+  const grp=document.getElementById('workedGroupFilter').value;
   let q='';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   const r=await fetch('/api/worked-report?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
   renderWorkedReport(await r.json());
 }
@@ -3214,10 +3383,12 @@ function exportWorkedCSV(){
   const from=document.getElementById('workedFrom').value;
   const to=document.getElementById('workedTo').value;
   const tl=document.getElementById('workedTLFilter').value;
+  const grp=document.getElementById('workedGroupFilter').value;
   let q='lang='+LANG+'&';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   window.open('/api/worked-report/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
@@ -3735,6 +3906,7 @@ function applyI18n(){
   updateSidebar();updatePageHeading();
   // re-render dynamic content
   renderLive(allAgents);
+  renderGroupCounts(allAgents);
   if(currentTab==='summary')loadSummary();
   if(currentTab==='import'){loadAgentList();renderWicCenters();}
   if(currentTab==='audit')loadAuditLog();
@@ -3795,6 +3967,10 @@ if __name__ == "__main__":
     port = cfg["Server"].getint("port",8000)
     log.info(f"Starting Shift Kiosk Server v2.0 on {host}:{port}")
     uvicorn.run("server:app", host=host, port=port, reload=False)
+
+
+
+
 
 
 

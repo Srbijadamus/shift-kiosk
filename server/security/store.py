@@ -68,6 +68,15 @@ class SecurityStore:
         self._teams_loaded_at = 0.0
         self._teams_ttl = 300.0
 
+        # Real, currently-active agent usernames (agents.active=1). Used to
+        # keep the host allow-list (R-HOSTALLOW) honest: a non-agent account
+        # (provisioning/admin login) must never count as a host's "owner",
+        # otherwise its first-contact TOFU write permanently locks out the
+        # real agent on that host. Same cheap TTL-cache pattern as agent_teams().
+        self._active_agents: set[str] = set()
+        self._active_agents_loaded_at = 0.0
+        self._active_agents_ttl = 300.0
+
         self._stop = threading.Event()
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
@@ -277,6 +286,46 @@ class SecurityStore:
 
     def is_known_user_host(self, username: str, hostname: str) -> bool:
         return (username, hostname) in self._user_hosts
+
+    def known_users_for_host(self, hostname: str) -> set[str]:
+        """Lower-cased usernames ever recorded for `hostname` (legacy history
+        included). Empty set means "no history yet" -- callers must treat that
+        as unknown/unrestricted, never as a reject, so a brand-new host is
+        never blocked on its first legitimate use.
+
+        Filtered to real active agents only (agents.active=1): a provisioning
+        or admin account that happened to make the first call on a brand-new
+        host must never count as that host's "owner" -- otherwise the real
+        agent is locked out forever. This also retroactively neutralizes any
+        row already poisoned by such an account, with no data migration."""
+        if not hostname:
+            return set()
+        raw = {u.lower() for (u, h) in self._user_hosts if h == hostname}
+        if not raw:
+            return raw
+        agents = self.active_agent_usernames()
+        filtered = raw & agents if agents else raw
+        return filtered
+
+    def active_agent_usernames(self) -> set[str]:
+        """Lower-cased windows_username of every active agent. Cached for
+        `_active_agents_ttl` seconds -- one indexed query, not a per-request
+        join; a miss keeps the previous (possibly stale) set rather than
+        failing open or closed."""
+        now = time.time()
+        if self._active_agents and now - self._active_agents_loaded_at < self._active_agents_ttl:
+            return self._active_agents
+        try:
+            conn = self._get_conn(); cur = conn.cursor()
+            cur.execute("SELECT windows_username FROM agents WHERE active=1")
+            agents = {u.lower() for (u,) in cur.fetchall() if u}
+            conn.close()
+            self._active_agents = agents
+            self._active_agents_loaded_at = now
+            self._log.info("sec: active-agent map refreshed (%d agents)", len(agents))
+        except Exception as exc:
+            self._log.warning("sec: active-agent map refresh failed, keeping the old one: %s", exc)
+        return self._active_agents
 
     def remember_user_host(self, username: str, hostname: str):
         """Trust-on-first-use. Adds to the in-memory set immediately and upserts."""

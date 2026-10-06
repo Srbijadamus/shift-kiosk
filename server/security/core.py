@@ -318,14 +318,22 @@ class SecurityLayer:
 
     # --------------------------------------------------------- device binding
     def check_device_binding(self, device: dict | None, claimed_user: str | None,
-                             claimed_host: str | None, source_ip: str | None):
+                             claimed_host: str | None, source_ip: str | None,
+                             status: str | None = None):
         """Log-only in shadow; in enforce a mismatch is rejected.
 
         A request with NO device token is untouched — that is the legacy path and
         it must keep working (fail-safe rule).
+
+        EMERGENCY is never blocked by either check below -- a real emergency
+        getting silently rejected is strictly worse than an unflagged spoof
+        attempt. The anomaly is still logged either way, so a bogus EMERGENCY
+        remains visible to investigate; it is just never allowed to swallow a
+        real one.
         """
         if not device or self.flags.is_off("device_binding"):
             return Decision()
+        is_emergency = (status == "EMERGENCY")
         mismatch = []
         if claimed_host and device.get("hostname") and \
                 claimed_host.lower() != device["hostname"].lower():
@@ -333,14 +341,38 @@ class SecurityLayer:
         bound_user = device.get("bound_username")
         if bound_user and claimed_user and bound_user.lower() != claimed_user.lower():
             mismatch.append(f"username claimed={claimed_user} bound={bound_user}")
-        if not mismatch:
-            return Decision()
-        detail = "; ".join(mismatch)
-        self.store.anomaly("device_binding_mismatch", severity="warning",
-                           username=claimed_user, hostname=claimed_host,
-                           device_id=device.get("device_id"), source_ip=source_ip,
-                           detail=detail)
-        return self._verdict(self.flags, "device_binding", "R-DEVBIND", detail, 403)
+        if mismatch:
+            detail = "; ".join(mismatch)
+            self.store.anomaly("device_binding_mismatch", severity="warning",
+                               username=claimed_user, hostname=claimed_host,
+                               device_id=device.get("device_id"), source_ip=source_ip,
+                               detail=detail)
+            if is_emergency:
+                return Decision()
+            return self._verdict(self.flags, "device_binding", "R-DEVBIND", detail, 403)
+
+        # HOST ALLOW-LIST: beyond "is this device consistent with itself", is the
+        # OS-asserted user (from the broker, never from the request body) someone
+        # this computer has ever actually been used by? Built entirely from
+        # sec_user_hosts (real history, legacy kiosks included), filtered to real
+        # active agents only (see store.known_users_for_host) so a provisioning
+        # or admin account's first contact with a brand-new host can never lock
+        # out the real agent -- a host with NO (agent) history yet is left alone,
+        # so a genuinely new machine's first legitimate use is never blocked.
+        # Device-token path only, same fail-safe rule as above: legacy kiosks
+        # never send a device token, so this never touches the 60 old kiosks.
+        if claimed_user and claimed_host:
+            known = self.store.known_users_for_host(claimed_host)
+            if known and claimed_user.lower() not in known:
+                detail = f"user {claimed_user} not on record for host {claimed_host}"
+                self.store.anomaly("host_user_not_allowed", severity="warning",
+                                   username=claimed_user, hostname=claimed_host,
+                                   device_id=device.get("device_id"), source_ip=source_ip,
+                                   detail=detail)
+                if is_emergency:
+                    return Decision()
+                return self._verdict(self.flags, "device_binding", "R-HOSTALLOW", detail, 403)
+        return Decision()
 
     # ------------------------------------------------------------- anomalies
     def check_status_anomalies(self, *, username: str, hostname: str, status: str,
@@ -365,7 +397,13 @@ class SecurityLayer:
                                        device_id=device and device.get("device_id"),
                                        source_ip=source_ip,
                                        detail="first time this username is seen on this host")
-                self.store.remember_user_host(username, hostname)
+                # Only a real agent's first contact with a host may become that
+                # host's recorded "owner" for R-HOSTALLOW. A provisioning/admin
+                # account (agent_known=False) making the first call on a brand
+                # new host must never be written here -- that used to poison
+                # sec_user_hosts and permanently lock out the real agent.
+                if agent_known:
+                    self.store.remember_user_host(username, hostname)
 
             if status == "ON_SHIFT" and username:
                 others = [h for h in self.store.open_sessions_for(username)
