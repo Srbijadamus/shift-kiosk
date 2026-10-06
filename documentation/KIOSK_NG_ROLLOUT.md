@@ -9,6 +9,16 @@ Stara istorija pilota (Prepare/Audit/Retire, laptop testovi, evidencija):
    (pokreće `C:\ShiftKiosk_secure\tools\NOVI_KIOSK.bat`), potvrdi UAC, upiši **jedno** ime
    računara (na cilju: `hostname`) i Enter. Za drugi računar pokreni ponovo.
 
+   `kiosk-ng\main_kiosk.py` i svi ostali fajlovi klijenta uzimaju se **isključivo iz
+   `C:\ShiftKiosk_secure\kiosk-ng`** (`build_kiosk_package.ps1`, `$client = Join-Path $repo
+   'kiosk-ng'`). Izmena koja postoji samo u paketu, a nije upisana u taj folder, NE ulazi u
+   sledeći paket. To se dogodilo 05/06.10.2026: 53 paketa su imala novi `main_kiosk.py`
+   (SHA-256 `35402A2D…`), a sam šablon je ostao na starom (`DD0365579…`), pa su tri paketa
+   napravljena posle 12:05 dobila staru verziju. Zato `new_kiosk.ps1` sada, pre upisa u
+   `SPISAK.txt`/`SPISAK.csv`, poredi SHA-256 svakog fajla paketa sa šablonom i prekida sa
+   jasnom porukom (paket se ne deli i ne upisuje u spisak). `config.ini` se ne poredi jer se
+   namerno prepisuje po računaru.
+
    Alat redom:
    - proverava ime (1–15 znakova, A–Z, 0–9, crtica; ne samo cifre; ne server) i odbija sa
      jasnom porukom, bez ikakve izmene: neispravno ime, više imena, postojeći paket
@@ -28,16 +38,23 @@ Stara istorija pilota (Prepare/Audit/Retire, laptop testovi, evidencija):
    nema `api_key`. Dupli uređaj nije moguć: server odbija upis ako za to ime već postoji
    aktivan uređaj (provera i upis su jedna atomska naredba).
 
-2. **Prebaci ceo folder** (TeamViewer) na ciljni računar kao `C:\<HOST>`, bez OneDrive-a i
-   bez folder-u-folderu.
-3. **Pokreni na cilju** (administratorski Windows PowerShell 5.1):
+2. **Prebaci ceo folder** (TeamViewer ili bilo koji drugi način) na ciljni računar bilo
+   gde gde operater ima pravo pisanja (npr. u `Downloads` profila tog korisnika). Putanja
+   nije bitna - radi i iz OneDrive foldera i iz putanje sa razmacima; bitno je samo da
+   `install_kiosk.bat` postoji u tom folderu. **Nikad `C:\<HOST>`** - to nije realna
+   operativna praksa.
+3. **Pokreni na cilju** (administratorski Windows PowerShell 5.1), iz foldera u koji je
+   paket prebačen:
 
    ```powershell
-   & "C:\<HOST>\install_kiosk.bat"
+   & "<putanja do foldera sa paketom>\install_kiosk.bat"
    ```
 
-4. Ako je izlaz 0, obriši `C:\<HOST>`. Agent pokreće prečicu `ShiftKioskNG` ili se
-   odjavi pa prijavi.
+   Podsetnik: korisnik tog računara mora već da postoji kao aktivan agent (Dashboard
+   Import/Admin) pre testa, inače kiosk javlja „Dieser Computer ist nicht im System
+   registriert" i ovaj korak ne pomaže.
+4. Ako je izlaz 0 (DONE), obriši taj folder sa paketom. Agent pokreće prečicu
+   `ShiftKioskNG` ili se odjavi pa prijavi.
 
 ## Šta komanda radi
 
@@ -103,6 +120,32 @@ se pokreće ista komanda.
 - Na cilju: `C:\ShiftKioskNG\uninstall_kiosk_ng.bat` (administratorski).
 - Na serveru: `admin_cli.py --config C:\ShiftKiosk\server\server_config.ini
   --i-mean-production device revoke --device-id <id>` (`device list` za ID).
+
+## Backup baze i druga instanca servera
+
+```powershell
+# živa baza
+sqlcmd -S .\SQLEXPRESS -b -i C:\ShiftKiosk_secure\tools\backup_live_db.sql -v DbName="ShiftKioskDB"
+# test baza
+sqlcmd -S .\SQLEXPRESS -b -i C:\ShiftKiosk_secure\tools\backup_live_db.sql -v DbName="ShiftKioskTest"
+```
+
+- `-b` je obavezan: bez njega `sqlcmd` vraća 0 i kada naredba pukne.
+- `-v DbName=` je obavezan: `sqlcmd` odbija da pokrene skriptu sa nedefinisanom promenljivom.
+- Skripta **ne koristi `WITH COMPRESSION`**: SQL Server Express ga ne podržava (Msg 1844) i
+  ranije je backup tiho izostajao, a skripta je ipak ispisivala „RESTORE VERIFYONLY passed."
+  i vraćala 0. Sada se poruka o uspehu ispisuje samo ako su i BACKUP i RESTORE VERIFYONLY
+  stvarno prošli; u suprotnom je jasna greška i izlazni kod različit od nule.
+- Backup ide u podrazumevani backup folder instance. **Ne pokušavaj `-v BackupDir=...`**:
+  `sqlcmd` deli vrednost `-v` po dvotački i odbija svaku Windows putanju.
+
+Druga instanca ShiftKiosk servera **sme da se podigne samo nad `ShiftKioskTest`**, i to sa
+isključenim obaveštenjima (Teams/e-mail), da test ne šalje poruke pravim ljudima. Nad
+`ShiftKioskDB` nikad ne pokretati drugu instancu.
+
+`ShiftKioskServer` čuvaju **dva** watchdog-a: `C:\HealthCheck\watchdog_shiftkiosk_server.ps1`
+(uz sam task) i `ServiceHealthCheck` (na 5 min, restart posle 3 pada `/health`). Zato
+`/health` 200 nije dokaz da je deploy ispravan - vidi provere u nastavku.
 
 ## Auto-odjava posle 11 h (BQT8Y): uzrok i ispravka
 

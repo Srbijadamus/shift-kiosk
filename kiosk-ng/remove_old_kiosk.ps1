@@ -278,7 +278,24 @@ $binary = @('.exe', '.dll', '.msi', '.pyd', '.pyc', '.iso', '.mp4', '.mov', '.av
 $cloudOnly = 0x00400000 -bor 0x00040000 -bor 0x1000  # RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $visited = New-Object 'Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+# Fix (2026-10-06): the legacy-key disk scan below has no upper bound on file/entry count
+# (C:\$Recycle.Bin, OneDrive*, C:\ProgramData\ShiftKiosk* can hold an unpredictable amount of
+# unrelated content even on a brand-new computer with no old kiosk). Without a deadline this
+# step can run for many minutes and the script never reaches section 8 / never writes
+# replace_report.json. Budget is generous (bounded, not instant) so real legacy-key copies on
+# a normal machine still get found; once exceeded, remaining folders are reported as NotScanned
+# (not Failed) and the run always proceeds to finish and exit.
+$scanBudgetSeconds = 90
+$scanDeadline = (Get-Date).AddSeconds($scanBudgetSeconds)
+$scanTimedOutReported = $false
 function Scan-Directory([string] $Directory, [bool] $IsRoot = $false) {
+    if ((Get-Date) -ge $scanDeadline) {
+        if (!$script:scanTimedOutReported) {
+            $script:scanTimedOutReported = $true
+            $skipped.Add([pscustomobject]@{ Item = '(ostatak skeniranja diska)'; Reason = "vremensko ogranicenje od $scanBudgetSeconds s premaseno - preostali folderi nisu provereni za legacy kljuc" })
+        }
+        return
+    }
     if (!$visited.Add($Directory)) { return }
     if ($Directory.TrimEnd('\') -ieq $packageRoot -or $Directory.TrimEnd('\') -ieq $ng) { return }
     $children = @()
@@ -300,39 +317,55 @@ function Scan-Directory([string] $Directory, [bool] $IsRoot = $false) {
         }
     }
     foreach ($child in $children) {
+        if ((Get-Date) -ge $scanDeadline) {
+            if (!$script:scanTimedOutReported) {
+                $script:scanTimedOutReported = $true
+                $skipped.Add([pscustomobject]@{ Item = '(ostatak skeniranja diska)'; Reason = "vremensko ogranicenje od $scanBudgetSeconds s premaseno - preostali folderi nisu provereni za legacy kljuc" })
+            }
+            break
+        }
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint) { continue }
         if ($child.PSIsContainer) { Scan-Directory $child.FullName; continue }
         if ([int]$child.Attributes -band $cloudOnly) {
             $skipped.Add([pscustomobject]@{ Item = $child.FullName; Reason = 'cloud-only OneDrive placeholder, not downloaded' }); continue
         }
         if ($child.Length -gt 64MB -or $child.Extension -in $binary) { continue }
-        try {
-            $hit = $false
-            if ($child.Extension -ieq '.zip') {
-                $zip = [IO.Compression.ZipFile]::OpenRead($child.FullName)
-                try {
-                    foreach ($entry in $zip.Entries) {
-                        if ($entry.Length -gt 64MB -or [IO.Path]::GetExtension($entry.FullName) -in $binary) { continue }
-                        $stream = $entry.Open(); $memory = New-Object IO.MemoryStream
-                        try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
-                        if ((BytesHaveKey $memory.ToArray()) -or ($entry.Name -ieq 'main_kiosk.py' -and
-                            [Text.Encoding]::UTF8.GetString($memory.ToArray()) -notmatch 'ShiftKioskNGMutex')) { $hit = $true; break }
+        # A file held open by another process (temp/log/OneDrive-sync activity, etc.) must not
+        # abort the whole run: retry once after a short pause, then report it as unverified
+        # (NotScanned) rather than Failed, so it never flips the final exit code to non-zero.
+        :scanAttempt for ($attempt = 1; $attempt -le 2; $attempt++) {
+            try {
+                $hit = $false
+                if ($child.Extension -ieq '.zip') {
+                    $zip = [IO.Compression.ZipFile]::OpenRead($child.FullName)
+                    try {
+                        foreach ($entry in $zip.Entries) {
+                            if ($entry.Length -gt 64MB -or [IO.Path]::GetExtension($entry.FullName) -in $binary) { continue }
+                            $stream = $entry.Open(); $memory = New-Object IO.MemoryStream
+                            try { $stream.CopyTo($memory) } finally { $stream.Dispose() }
+                            if ((BytesHaveKey $memory.ToArray()) -or ($entry.Name -ieq 'main_kiosk.py' -and
+                                [Text.Encoding]::UTF8.GetString($memory.ToArray()) -notmatch 'ShiftKioskNGMutex')) { $hit = $true; break }
+                        }
+                    } finally { $zip.Dispose() }
+                } elseif ($child.Extension -in @('.7z', '.rar')) {
+                    $skipped.Add([pscustomobject]@{ Item = $child.FullName; Reason = '7z/rar archive cannot be inspected' }); break scanAttempt
+                } else { $hit = BytesHaveKey ([IO.File]::ReadAllBytes($child.FullName)) }
+                if (!$hit -and $child.Name -ieq 'main_kiosk.py' -and
+                    [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($child.FullName)) -notmatch 'ShiftKioskNGMutex') { $hit = $true }
+                if ($hit) {
+                    Remove-Item -LiteralPath $child.FullName -Force
+                    Removed 'LegacyKeyCopy' $child.FullName
+                    if ($Directory -like 'C:\$Recycle.Bin\*' -and $child.Name -like '$R*') {
+                        $info = Join-Path $Directory ('$I' + $child.Name.Substring(2))
+                        if (Test-Path -LiteralPath $info) { Remove-Item -LiteralPath $info -Force }
                     }
-                } finally { $zip.Dispose() }
-            } elseif ($child.Extension -in @('.7z', '.rar')) {
-                $skipped.Add([pscustomobject]@{ Item = $child.FullName; Reason = '7z/rar archive cannot be inspected' }); continue
-            } else { $hit = BytesHaveKey ([IO.File]::ReadAllBytes($child.FullName)) }
-            if (!$hit -and $child.Name -ieq 'main_kiosk.py' -and
-                [Text.Encoding]::UTF8.GetString([IO.File]::ReadAllBytes($child.FullName)) -notmatch 'ShiftKioskNGMutex') { $hit = $true }
-            if ($hit) {
-                Remove-Item -LiteralPath $child.FullName -Force
-                Removed 'LegacyKeyCopy' $child.FullName
-                if ($Directory -like 'C:\$Recycle.Bin\*' -and $child.Name -like '$R*') {
-                    $info = Join-Path $Directory ('$I' + $child.Name.Substring(2))
-                    if (Test-Path -LiteralPath $info) { Remove-Item -LiteralPath $info -Force }
                 }
-            }
-        } catch { Failed 'LegacyKeyScan' $child.FullName $_ }
+                break scanAttempt
+            } catch [System.IO.IOException] {
+                if ($attempt -lt 2) { Start-Sleep -Milliseconds 400; continue }
+                $skipped.Add([pscustomobject]@{ Item = $child.FullName; Reason = 'locked by another process - not verified for legacy key (retried once)' })
+            } catch { Failed 'LegacyKeyScan' $child.FullName $_; break scanAttempt }
+        }
     }
 }
 foreach ($root in $scanRoots | Sort-Object -Unique) {

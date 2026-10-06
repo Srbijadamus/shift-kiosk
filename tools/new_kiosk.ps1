@@ -134,12 +134,54 @@ try {
     $token = $null
     Write-Ok "Paket: $packageDir (uredjaj $deviceId)"
 
+    # 4b) Svaki fajl u paketu mora biti identican sablonu.
+    #     Bez ovoga paket moze tiho da nosi stariju verziju programa: tacno to se
+    #     dogodilo 05/06.10.2026, kada je 53 paketa imalo novi main_kiosk.py a sam
+    #     sablon (C:\ShiftKiosk_secure\kiosk-ng) je ostao na starom. Provera poredi
+    #     paket sa SABLONOM koji je sada u repou, pa hvata i slucaj da je sablon
+    #     vracen na staro. config.ini je izuzet: njega builder namerno prepisuje po
+    #     racunaru (url, verify_tls, bez kljuca), pa se ne poredi.
+    $clientDir = Join-Path (Split-Path $PSScriptRoot -Parent) 'kiosk-ng'
+    $templateFiles = @('broker.py', 'main_kiosk.py', 'ngtransport.py', 'kiosk_runtime.py',
+                       'kiosk_selfcheck.py', 'theme.py', 'install_kiosk_ng.bat',
+                       'install_kiosk_ng.ps1', 'uninstall_kiosk_ng.bat', 'remove_old_kiosk.ps1')
+    $hashMismatch = @()
+    foreach ($f in $templateFiles) {
+        $tpl = Join-Path $clientDir $f
+        $pkg = Join-Path (Join-Path $packageDir 'kiosk-ng') $f
+        if (-not (Test-Path -LiteralPath $tpl -PathType Leaf) -or -not (Test-Path -LiteralPath $pkg -PathType Leaf)) {
+            $hashMismatch += "$f (nema ga u sablonu ili u paketu)"
+            continue
+        }
+        $th = (Get-FileHash -LiteralPath $tpl -Algorithm SHA256).Hash
+        $ph = (Get-FileHash -LiteralPath $pkg -Algorithm SHA256).Hash
+        if ($th -ne $ph) { $hashMismatch += "$f (paket $($ph.Substring(0,12)) <> sablon $($th.Substring(0,12)))" }
+    }
+    $tplInstaller = Join-Path $clientDir 'deploy\install_kiosk.bat'
+    $pkgInstaller = Join-Path $packageDir 'install_kiosk.bat'
+    if ((Test-Path -LiteralPath $tplInstaller -PathType Leaf) -and (Test-Path -LiteralPath $pkgInstaller -PathType Leaf)) {
+        if ((Get-FileHash -LiteralPath $tplInstaller -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath $pkgInstaller -Algorithm SHA256).Hash) {
+            $hashMismatch += 'install_kiosk.bat (paket <> sablon)'
+        }
+    } else {
+        $hashMismatch += 'install_kiosk.bat (nema ga u sablonu ili u paketu)'
+    }
+    if ($hashMismatch.Count) {
+        Stop-WithMessage ("Paket $name ne odgovara sadasnjem sablonu: " +
+            ($hashMismatch -join '; ') +
+            (". Paket NIJE upisan u SPISAK. Ako je sablon menjan posle pravljenja paketa, " +
+             "ovo je ocekivano: napravi paket ponovo. Inace javi administratoru i ne deli ovaj paket."))
+    }
+    Write-Ok "Sadrzaj paketa: svih $($templateFiles.Count + 1) fajlova identicno sablonu."
+
     # 5) Dopuna spiska.
     if (-not $TestDatabase) {
         try {
             $csvPath = Join-Path $PaketiRoot 'SPISAK.csv'
             $txtPath = Join-Path $PaketiRoot 'SPISAK.txt'
-            $command = "& `"C:\$name\install_kiosk.bat`""
+            # Putanja na cilju zavisi od toga gde operater spusti folder (npr. Downloads);
+            # nikad C:\<HOST> - vidi PILOT_STEPS.txt.
+            $command = '& "<putanja do foldera sa paketom>\install_kiosk.bat"'
             $number = 1
             if (Test-Path -LiteralPath $csvPath) {
                 $rows = @(Import-Csv -LiteralPath $csvPath -Delimiter ';')
@@ -149,7 +191,7 @@ try {
                     Set-Content -LiteralPath $csvPath -Encoding ASCII
             }
             $q = { param($v) '"' + ([string]$v).Replace('"', '""') + '"' }
-            $line = (@($number, 'N', $name, $packageDir, "C:\$name", $command, '', '', $deviceId, '') |
+            $line = (@($number, 'N', $name, $packageDir, '(Downloads ili drugi folder na cilju - vidi PILOT_STEPS.txt)', $command, '', '', $deviceId, '') |
                 ForEach-Object { & $q $_ }) -join ';'
             Add-Content -LiteralPath $csvPath -Value $line -Encoding ASCII
             $txt = if (Test-Path -LiteralPath $txtPath) { Get-Content -LiteralPath $txtPath -Raw } else { '' }
@@ -167,10 +209,14 @@ try {
 
     Write-Host ''
     Write-Host "GOTOVO. Paket za $name je spreman." -ForegroundColor Green
-    Write-Host "  1. Prebaci folder $packageDir na racunar $name kao C:\$name"
+    Write-Host "  1. Prebaci folder $packageDir na racunar $name - bilo gde gde ima pisanje"
+    Write-Host '     (npr. u Downloads tog korisnika). Putanja nije bitna.'
     Write-Host '  2. Tamo, u administratorskom Windows PowerShell-u, pokreni:'
-    Write-Host "       & `"C:\$name\install_kiosk.bat`"" -ForegroundColor White
-    Write-Host "  3. Izlaz 0 = gotovo; obrisi C:\$name na tom racunaru."
+    Write-Host '       & "<putanja do foldera sa paketom>\install_kiosk.bat"' -ForegroundColor White
+    Write-Host '  3. Izlaz 0 / DONE = gotovo; obrisi taj folder na tom racunaru.'
+    Write-Host "  Podsetnik: $name mora vec da ima aktivnog agenta (Dashboard Import/Admin)" -ForegroundColor Yellow
+    Write-Host '  pre testa, inace kiosk javlja "nicht im System registriert".' -ForegroundColor Yellow
+    Write-Host '  Ako agent jos ne postoji, pokreni prvo precicu "Novi agent" (NOVI_AGENT.bat).' -ForegroundColor Yellow
     if (-not $NoPause -and -not $TestDatabase) {
         Start-Process explorer.exe -ArgumentList "/select,`"$packageDir`"" -ErrorAction SilentlyContinue
     }

@@ -8,13 +8,34 @@ device token. U paketu nema legacy kljuca. Ne ispisuj token ni konfiguracije.
    C:\ShiftKiosk\PAKETI\<HOST> i upisuje se u SPISAK.txt/SPISAK.csv. Neispravno
    ime, postojeci paket ili vec dodat racunar daju poruku i nista se ne menja.
 
-1. TeamViewer: prebaci CEO folder C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar
-   kao C:\<HOST> (ne OneDrive, ne folder u folderu: C:\<HOST>\install_kiosk.bat
-   mora da postoji).
+   Pre upisa u spisak alat poredi SHA-256 svakog fajla paketa sa sablonom
+   C:\ShiftKiosk_secure\kiosk-ng i prekida ako se razlikuju: paket tada NE ulazi
+   u SPISAK i ne sme da se deli. Ako je sablon menjan posle pravljenja paketa,
+   to je ocekivano - napravi paket ponovo. Fajlovi klijenta se uzimaju iskljucivo
+   iz tog foldera; izmena koja postoji samo u paketu ne ulazi u sledeci paket.
 
-2. Na ciljnom racunaru, administratorski Windows PowerShell 5.1:
+   Pre nove isporuke uradi backup zive baze (detalji u KIOSK_NG_ROLLOUT.md):
+   sqlcmd -S .\SQLEXPRESS -b -i C:\ShiftKiosk_secure\tools\backup_live_db.sql -v DbName="ShiftKioskDB"
 
-   & "C:\<HOST>\install_kiosk.bat"
+1. TeamViewer (ili bilo koji drugi nacin): prebaci CEO folder
+   C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar bilo gde gde operater ima
+   pravo pisanja (npr. u Downloads profila tog korisnika, npr.
+   C:\Users\<korisnik>\Downloads\<HOST>). Putanja nije bitna; radi i iz
+   OneDrive foldera i iz putanje sa razmacima. Bitno je samo da
+   install_kiosk.bat postoji u tom folderu.
+
+2. Na ciljnom racunaru, administratorski Windows PowerShell 5.1, pokreni
+   install_kiosk.bat iz foldera u koji je prebacen (putanja zavisi od toga
+   gde je operater spustio folder):
+
+   & "<putanja do foldera sa paketom>\install_kiosk.bat"
+
+   Podsetnik: pre testa, korisnik tog racunara mora vec da postoji kao
+   aktivan agent (Dashboard Import/Admin) - u suprotnom kiosk javlja
+   "Dieser Computer ist nicht im System registriert" i ovaj korak ne pomaze.
+   Isto vazi i za grupu: agent bez grupe (WIC / VOICE / VWIC / BO) ne
+   prikazuje se ni u jednoj grupi u Pulse-u (Nerazvrstani), pa test lici na
+   gresku iako kiosk radi.
 
    Komanda redom:
    - instalira Python 3.12 ako ga nema,
@@ -34,5 +55,5 @@ device token. U paketu nema legacy kljuca. Ne ispisuj token ni konfiguracije.
    Izlaz: 0 = gotovo; 1 = NG nije instaliran (stari kiosk netaknut);
           2 = NG radi, ali neka stavka nije obrisana (vidi listu NEUSPELO).
 
-3. Ako je izlaz 0: obrisi folder C:\<HOST>. Agent se odjavi/prijavi ili pokrene
-   precicu ShiftKioskNG.
+3. Ako je izlaz 0 (DONE): obrisi taj folder sa paketom. Agent se odjavi/prijavi
+   ili pokrene precicu ShiftKioskNG.

@@ -94,7 +94,8 @@ STRINGS = {
         "confirm_emergency_message": "Möchten Sie einen Notfall melden?",
         # Feedback messages
         "feedback_ok":               "Gesendet",
-        "feedback_offline":          "Offline — lokal gespeichert",
+        "feedback_queued":           "Warten auf Serverbestätigung …",
+        "feedback_offline":          "Fehler — nicht gesendet, lokal gespeichert",
         # Auto-logout overlay body text
         "autologout_body":           "Sie arbeiten seit 11 Stunden.\nIhre Sitzung wird automatisch beendet.",
         # Shift-duration reminder popups
@@ -179,7 +180,8 @@ STRINGS = {
         "confirm_emergency_message": "Do you want to report an emergency?",
         # Feedback messages
         "feedback_ok":               "Submitted",
-        "feedback_offline":          "Offline — saved locally",
+        "feedback_queued":           "Awaiting server confirmation…",
+        "feedback_offline":          "Error — not sent, saved locally",
         # Auto-logout overlay body text
         "autologout_body":           "You have been working for 11 hours.\nYour session will end automatically.",
         # Shift-duration reminder popups
@@ -395,29 +397,39 @@ def queue_flush():
             return
         remaining = []
         for p in items:
-            ok, _ = http_post(p)
-            if ok:
+            handled, _state, _detail = http_post(p)
+            if handled:
                 log(f"Queue flushed: {p['status']}")
             else:
                 remaining.append(p)
         queue_save(remaining)
 
 def http_post(payload):
-    """Broker first (device token, OS identity, durable queue), legacy fallback."""
+    """Broker first (device token, OS identity, durable queue), legacy fallback.
+
+    Returns (handled, state, detail):
+      handled -- True if this event is now safely stored somewhere (server or
+                 the broker's own durable queue) and must NOT be queued again
+                 locally; False only when nothing has accepted it yet.
+      state   -- "ok" (server confirmed), "queued" (broker holds it, retrying,
+                 NOT yet confirmed by the server), or "failed" (nothing
+                 accepted it -- the caller's local fallback queue is used).
+    """
     try:
         delivered, queued = NGT.send_status(payload)
         if delivered:
             log(f"Sent: {payload['status']}")
-            return True, ""
+            return True, "ok", ""
         if queued:
             # The broker owns the retry queue, so the event is NOT lost and the
-            # UI must not queue it a second time.
+            # UI must not queue it a second time -- but it is NOT confirmed
+            # delivered either, so callers must not report it as a plain success.
             log(f"Queued by broker: {payload['status']}")
-            return True, ""
-        return False, "not delivered"
+            return True, "queued", "queued by broker, awaiting server confirmation"
+        return False, "failed", "not delivered"
     except Exception as e:
         log(f"Network error: {e}")
-        return False, str(e)
+        return False, "failed", str(e)
 
 def http_health():
     try:
@@ -476,17 +488,24 @@ def get_today_holiday():
     return False, ""
 
 def send_status(status, note="", work_location="", wic_center_id=None):
+    """Returns (ok, state). state is "ok" | "queued" | "failed" so callers that
+    need to tell the user apart from a silent assumption of success can -- "ok"
+    is the only state that was actually confirmed by the server."""
     payload = {"agent_username": USERNAME, "agent_hostname": HOSTNAME,
                "status": status, "note": note, "work_location": work_location,
                "timestamp": datetime.now().isoformat(), "client_version": NGT.CLIENT_VERSION,
                "wic_center_id": wic_center_id}
     if http_health():
-        ok, _ = http_post(payload)
-        if ok:
+        handled, state, _detail = http_post(payload)
+        if state == "ok":
             queue_flush()
-            return True
+            return True, "ok"
+        if handled:
+            # Broker already holds it durably (state == "queued") -- do not
+            # queue it a second time locally.
+            return False, "queued"
     queue_add(payload)
-    return False
+    return False, "failed"
 
 def _ask_work_location(parent):
     """Show modal dialog asking WIC Center or Home Office. Returns 'WIC' | 'HOME_OFFICE' | None."""
@@ -1076,9 +1095,12 @@ class Phase1Kiosk:
         # GRC fix (2026-09-15): capture the ON_SHIFT timestamp so Phase2 can base the
         # AUTO_LOGOUT timer on the real shift start instead of Phase2's own construction time.
         self._shift_start_now = datetime.now() if status == "ON_SHIFT" else None
-        ok = send_status(status, note, work_location, wic_center_id)
-        self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
-                            tok("st-good-solid") if ok else tok("st-warn-solid"))
+        ok, state = send_status(status, note, work_location, wic_center_id)
+        _FEEDBACK_MAP = {"ok": ("feedback_ok", "st-good-solid"),
+                          "queued": ("feedback_queued", "st-warn-solid"),
+                          "failed": ("feedback_offline", "st-crit-solid")}
+        msg_key, color_key = _FEEDBACK_MAP.get(state, ("feedback_offline", "st-crit-solid"))
+        self._show_feedback(t(msg_key), tok(color_key))
         if self._action_after:
             self.root.after_cancel(self._action_after)
         self._action_after = self.root.after(2000, lambda: self._post_action(status))
@@ -1141,8 +1163,8 @@ class Phase1Kiosk:
         # the data showed it. The hotkey is KEPT (support needs it) but it is no
         # longer invisible. Delivery failure must never block the exit.
         try:
-            sent = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
-            log(f"Supervisor exit: OFF event {'accepted' if sent else 'queued locally'}")
+            sent, sent_state = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
+            log(f"Supervisor exit: OFF event state={sent_state}")
         except Exception as e:
             log(f"Supervisor exit: could not send OFF event: {e}")
         _cancel_auto_timer(); self._exit()
@@ -1325,6 +1347,33 @@ class Phase2Widget:
             except Exception: pass
         self._reminder_timers = []
 
+    def _show_status_toast(self, state):
+        """Non-modal, auto-dismissing indicator so a status that is NOT a
+        confirmed server success is never silent (HITNO fix: the widget used
+        to report a broker-queued/unconfirmed event the same as a success)."""
+        if state == "ok":
+            return
+        msg_key, color_key = {
+            "queued": ("feedback_queued", "st-warn-solid"),
+            "failed": ("feedback_offline", "st-crit-solid"),
+        }.get(state, ("feedback_offline", "st-crit-solid"))
+        try:
+            if not self.root.winfo_exists():
+                return
+            win = tk.Toplevel(self.root)
+            win.overrideredirect(True)
+            win.attributes("-topmost", True)
+            win.configure(bg=tok(color_key))
+            lbl = tk.Label(win, text=t(msg_key), font=(UI_FONT, -10, "bold"),
+                           bg=tok(color_key), fg="#FFFFFF", padx=14, pady=8)
+            lbl.pack()
+            win.update_idletasks()
+            rx, ry = self.root.winfo_x(), self.root.winfo_y()
+            win.geometry(f"+{rx}+{max(0, ry - win.winfo_height() - 6)}")
+            win.after(4000, lambda: win.destroy() if win.winfo_exists() else None)
+        except Exception as e:
+            log(f"status toast error: {e}")
+
     def _show_reminder(self, message):
         self._restore_window()
         win = tk.Toplevel(self.root)
@@ -1362,20 +1411,22 @@ class Phase2Widget:
                 title_key, msg_key = _CONFIRM_MAP["PAUSE"]
                 if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
                     return
-                ok = send_status("PAUSE")
+                ok, state = send_status("PAUSE")
                 self._paused = True
                 if self.pause_btn:
                     self.pause_btn.config(text=t("btn_pause_end"))
-                log(f"Phase2 PAUSE online={ok}")
+                log(f"Phase2 PAUSE state={state}")
+                self._show_status_toast(state)
             else:
                 title_key, msg_key = _CONFIRM_MAP["PAUSE_END"]
                 if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
                     return
-                ok = send_status("ON_SHIFT")
+                ok, state = send_status("ON_SHIFT")
                 self._paused = False
                 if self.pause_btn:
                     self.pause_btn.config(text=t("btn_pause"))
-                log(f"Phase2 PAUSE_END -> ON_SHIFT online={ok}")
+                log(f"Phase2 PAUSE_END -> ON_SHIFT state={state}")
+                self._show_status_toast(state)
             return
         title_key, msg_key = _CONFIRM_MAP.get(status, ("confirm_off_title", "confirm_off_message"))
         if not messagebox.askyesno(t(title_key), t(msg_key), parent=self.root):
@@ -1384,8 +1435,9 @@ class Phase2Widget:
         if status == "EMERGENCY":
             note = simpledialog.askstring(t("emergency_title"), t("emergency_prompt"), parent=self.root) or ""
         _cancel_auto_timer()
-        ok = send_status(status, note)
-        log(f"Phase2 status sent: {status} online={ok}")
+        ok, state = send_status(status, note)
+        log(f"Phase2 status sent: {status} state={state}")
+        self._show_status_toast(state)
         if self._action_after:
             self.root.after_cancel(self._action_after)
         self._action_after = self.root.after(1500, lambda: self._post_action(status))
@@ -1441,8 +1493,8 @@ class Phase2Widget:
         # the data showed it. The hotkey is KEPT (support needs it) but it is no
         # longer invisible. Delivery failure must never block the exit.
         try:
-            sent = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
-            log(f"Supervisor exit: OFF event {'accepted' if sent else 'queued locally'}")
+            sent, sent_state = send_status("OFF", "Supervisor exit (Ctrl+Shift+Alt+A)")
+            log(f"Supervisor exit: OFF event state={sent_state}")
         except Exception as e:
             log(f"Supervisor exit: could not send OFF event: {e}")
         _cancel_auto_timer(); self._exit()
