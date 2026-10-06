@@ -38,6 +38,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from http.cookiejar import CookieJar
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -89,10 +90,15 @@ def check(name, ok, detail=""):
     print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f": {detail}" if detail else ""))
 
 
-def http(method, url, *, headers=None, timeout=30):
-    req = urllib.request.Request(url, headers=dict(headers or {}), method=method)
+def http(method, url, *, headers=None, body=None, opener=None, timeout=30):
+    data = json.dumps(body).encode() if body is not None else None
+    hdrs = dict(headers or {})
+    if data is not None:
+        hdrs["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=data, headers=hdrs, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as r:
+        o = opener or urllib.request.build_opener()
+        with o.open(req, timeout=timeout) as r:
             return r.status, r.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as e:
         return e.code, e.read().decode("utf-8", "replace")
@@ -153,6 +159,22 @@ def ws_initial_state(port) -> dict | None:
     return None
 
 
+PULSE_OPENER = None
+
+
+def pulse_sign_in(kid: str) -> bool:
+    """Pulse now requires an authenticated session for /api/kiosk/attendance -
+    that endpoint serves employee_id, which is itself a Pulse credential, so it
+    is gated independently of Auth:EnforceAuthorization. The real frontend is
+    already behind RequireAuth (App.tsx:41); the test has to do the same."""
+    global PULSE_OPENER
+    jar = CookieJar()
+    op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+    st, _ = http("POST", f"{PULSE}/api/auth/login", opener=op, body={"kid": kid})
+    PULSE_OPENER = op if st == 200 else None
+    return st == 200
+
+
 def run_profile(name: str, kiosk_cfg: Path, svc_token: str, svc_id: str) -> None:
     print("\n" + "#" * 72)
     print(f"#  PROFILE {name}")
@@ -177,7 +199,10 @@ def run_profile(name: str, kiosk_cfg: Path, svc_token: str, svc_id: str) -> None
 
         # ---- Pulse pages, through the proxy --------------------------------
         print("\n  Pulse pages (browser -> Pulse -> kiosk)")
-        st, body = http("GET", f"{PULSE}/api/kiosk/attendance")
+        st, _b = http("GET", f"{PULSE}/api/kiosk/attendance")
+        check(f"[{name}] /api/kiosk/attendance refuses an ANONYMOUS caller",
+              st == 401, f"HTTP {st} (401 expected - it serves employee_id)")
+        st, body = http("GET", f"{PULSE}/api/kiosk/attendance", opener=PULSE_OPENER)
         rows = json.loads(body) if st == 200 and body.startswith("[") else []
         check(f"[{name}] GET /api/kiosk/attendance", st == 200 and bool(rows),
               f"HTTP {st} rows={len(rows)}")
@@ -187,7 +212,7 @@ def run_profile(name: str, kiosk_cfg: Path, svc_token: str, svc_id: str) -> None
                 check(f"[{name}] {page} has every field it keys on", not missing,
                       f"missing={missing}")
         for path in ("/api/attendance/agents", "/api/attendance/teamleads"):
-            st, _ = http("GET", f"{PULSE}{path}")
+            st, _ = http("GET", f"{PULSE}{path}", opener=PULSE_OPENER)
             check(f"[{name}] Pulse {path}", st == 200, f"HTTP {st}")
 
         # ---- dashboard views ----------------------------------------------
@@ -273,7 +298,12 @@ def main() -> int:
     try:
         if not wait_up(PULSE, 120):
             print("PULSE DID NOT START"); return 1
-        print("Pulse is up.\n")
+        print("Pulse is up.")
+        if not pulse_sign_in("S69307"):
+            print("Could not sign in to Pulse with KID S69307 - cannot test the proxy.")
+            return 1
+        print("Signed in to Pulse (KID path, SupervisorMode=shadow).")
+        print()
         for name in PROFILES:
             run_profile(name, kiosk_cfg, tok["device_token"], tok["device_id"])
     finally:

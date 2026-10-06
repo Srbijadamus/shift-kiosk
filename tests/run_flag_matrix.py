@@ -32,17 +32,17 @@ PYTHON = sys.executable
 SCENARIOS = {
     "all_off": dict.fromkeys(
         ["docs_disabled", "legacy_scope", "key_in_query", "anon_identifiers",
-         "session_auth", "supervisor_auth", "kiosk_min_data", "device_binding",
+         "session_auth", "supervisor_auth", "device_binding",
          "rate_limit", "anomaly_detection"], "off"),
     "all_shadow": dict.fromkeys(
         ["docs_disabled", "legacy_scope", "key_in_query", "anon_identifiers",
-         "session_auth", "supervisor_auth", "kiosk_min_data", "device_binding",
+         "session_auth", "supervisor_auth", "device_binding",
          "rate_limit", "anomaly_detection"], "shadow"),
     "recommended": {
         "docs_disabled": "enforce", "legacy_scope": "enforce",
         "key_in_query": "enforce", "anon_identifiers": "enforce",
         "session_auth": "shadow", "supervisor_auth": "shadow",
-        "kiosk_min_data": "shadow", "device_binding": "shadow",
+        "device_binding": "shadow",
         "rate_limit": "shadow", "anomaly_detection": "shadow",
     },
 }

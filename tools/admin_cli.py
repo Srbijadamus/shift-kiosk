@@ -1,5 +1,6 @@
 """
-admin_cli.py — the ONLY way to create supervisor accounts and enrol devices.
+admin_cli.py — the ONLY way to create supervisor accounts, enrol devices and
+create `agents` rows (via the Novi agent tool / new_agent.ps1).
 
 Deliberately not reachable over HTTP. There is no self-registration and no
 "create admin" endpoint: an attacker who reaches the web surface must not be
@@ -15,6 +16,8 @@ Usage (always pass the config that selects the database):
     python tools\\admin_cli.py account list
     python tools\\admin_cli.py account reset-totp --username t.rossberg
     python tools\\admin_cli.py breakglass
+    python tools\\admin_cli.py agent create --username A12345 --first-name Jane ^
+            --last-name Doe --team-leader "Delia Panaitescu" --employee-id 1234567
     python tools\\admin_cli.py device enroll --hostname LT-4711 --out C:\\temp\\LT-4711.token
     python tools\\admin_cli.py device list
     python tools\\admin_cli.py device revoke --device-id <id>
@@ -205,6 +208,44 @@ def cmd_breakglass(args, cfg):
     print("  ACL restricted to Administrators + SYSTEM. Read it once and delete it.\n")
 
 
+# ------------------------------------------------------------------- agents
+def cmd_agent_create(args, cfg):
+    """The ONLY way a new `agents` row is created. Manual, one username per run.
+    The server never auto-creates agents from kiosk requests (an unknown
+    windows_username on a kiosk simply gets rejected with 'nicht im System
+    registriert' - see server.py); this stays the single human-operated path."""
+    conn = make_conn(cfg); cur = conn.cursor()
+    cur.execute("SELECT id, active FROM agents WHERE windows_username = ?", args.username)
+    existing = cur.fetchone()
+    if existing:
+        conn.close()
+        print(f"  REFUSED: windows_username {args.username} already exists "
+              f"(agents.id={existing[0]}, active={bool(existing[1])}). Nothing changed.")
+        raise SystemExit(3)
+    cur.execute(
+        """INSERT INTO agents (first_name, last_name, team_leader, employee_id,
+                               windows_username, location, engagement, active,
+                               created_at, updated_at, primary_kid, secondary_kid,
+                               infosys_email, eon_email, wic_location, agent_group)
+           OUTPUT INSERTED.id
+           VALUES (?,?,?,?,?,?,?,1,GETDATE(),GETDATE(),?,?,?,?,?,?)""",
+        args.first_name, args.last_name, args.team_leader, args.employee_id,
+        args.username, args.location or '', args.engagement or '',
+        args.primary_kid or args.username, args.secondary_kid,
+        args.infosys_email, args.eon_email, args.wic_location, args.agent_group)
+    new_id = cur.fetchone()[0]
+    conn.commit(); conn.close()
+    print(f"\n  Agent created: id={new_id}  windows_username={args.username}  "
+          f"{args.first_name} {args.last_name}")
+    print(f"  team_leader={args.team_leader}  employee_id={args.employee_id or '-'}  "
+          f"engagement={args.engagement or '-'}  group={args.agent_group}")
+    if not args.location and not args.wic_location:
+        print("  location/wic_location left blank (no WIC centre given). Kiosk ON_SHIFT "
+              "will silently use HOME_OFFICE until a wic_agent_roles row is added for a "
+              "real WIC centre - this does not block the agent.")
+    print()
+
+
 # ------------------------------------------------------------------ devices
 def cmd_device_enroll(args, cfg):
     get_conn, store, _ = services(cfg)
@@ -326,6 +367,25 @@ def main():
     p = acc.add_parser("disable"); p.add_argument("--username", required=True); p.set_defaults(fn=cmd_account_disable)
     p = acc.add_parser("reset-password"); p.add_argument("--username", required=True); p.set_defaults(fn=cmd_account_reset_password)
     p = acc.add_parser("reset-totp"); p.add_argument("--username", required=True); p.set_defaults(fn=cmd_account_reset_totp)
+
+    agt = sub.add_parser("agent").add_subparsers(dest="cmd", required=True)
+    p = agt.add_parser("create"); p.add_argument("--username", required=True,
+                                                  help="windows_username, e.g. A12345")
+    p.add_argument("--first-name", dest="first_name", required=True)
+    p.add_argument("--last-name", dest="last_name", required=True)
+    p.add_argument("--team-leader", dest="team_leader", required=True)
+    p.add_argument("--employee-id", dest="employee_id")
+    p.add_argument("--location", default="")
+    p.add_argument("--engagement", default="")
+    p.add_argument("--primary-kid", dest="primary_kid")
+    p.add_argument("--secondary-kid", dest="secondary_kid")
+    p.add_argument("--infosys-email", dest="infosys_email")
+    p.add_argument("--eon-email", dest="eon_email")
+    p.add_argument("--wic-location", dest="wic_location")
+    p.add_argument("--group", dest="agent_group", required=True,
+                    choices=["WIC", "VOICE", "VWIC", "BO"],
+                    help="agent_group classification, required for every new agent")
+    p.set_defaults(fn=cmd_agent_create)
 
     dev = sub.add_parser("device").add_subparsers(dest="cmd", required=True)
     p = dev.add_parser("enroll"); p.add_argument("--hostname", required=True)

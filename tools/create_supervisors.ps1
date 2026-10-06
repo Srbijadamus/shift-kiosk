@@ -143,6 +143,6 @@ Write-Host '    2. TEST THE ESCAPE before enforcing anything:'
 Write-Host '         set session_auth = off and supervisor_auth = off, restart the task,'
 Write-Host '         confirm /dashboard opens with no cookie.'
 Write-Host '    3. Only then sign in yourself at http://<server>:8000/login'
-Write-Host '    4. Only then move to profile dan4.'
+Write-Host '    4. Only then move to profile dan3 (the last rung).'
 Write-Host ''
 if ($failed -gt 0) { exit 1 }
