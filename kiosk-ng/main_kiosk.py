@@ -1349,7 +1349,7 @@ class Phase2Widget:
 
     def _show_status_toast(self, state):
         """Non-modal, auto-dismissing indicator so a status that is NOT a
-        confirmed server success is never silent (HITNO fix: the widget used
+        confirmed server success is never silent (urgent fix: the widget used
         to report a broker-queued/unconfirmed event the same as a success)."""
         if state == "ok":
             return

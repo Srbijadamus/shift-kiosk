@@ -121,6 +121,23 @@ Resolution order when `language = auto` (or key/section is missing):
 
 Server-side status codes (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`) are always English internal values and are never translated — only displayed text changes.
 
+### Language Policy (permanent rule)
+
+Every string a human can see in this product is **English or German only**, selected by the DE/EN switch:
+
+- **Dashboard (port 8000)**: menus, titles, buttons, columns, tabs, counters, filters, dialogs, toasts, tooltips, placeholders, ARIA labels, alerts, empty states and CSV/XLSX headers.
+- **Kiosk client**: every string the agent sees (buttons, status labels, confirmations, timers, reminders, error and feedback messages).
+- **Not translated, never renamed**: API field names, the `agent_group` values `WIC` / `VOICE` / `VWIC` / `BO`, and the internal status codes (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`, `PAUSE`).
+
+Serbian, Croatian and Bosnian must never appear on any user-visible surface, and one view must never mix languages. Instructions and operator notes may be written in Serbian — that is the language of communication, not of the application. Never copy a label from an instruction straight into the UI; translate it. The established domain names stay as they are: `WIC`, `VWIC`, `VOICE`, `BO`, `TL`, `KID`.
+
+Implementation rules:
+
+- All dashboard text lives in the `I18N.de` / `I18N.en` dictionaries in `server/server.py`. The static `data-i18n` default text is English and is replaced from the dictionary on load. A new key goes into **both** dictionaries — never a hard-coded literal in the HTML.
+- All kiosk text lives in the `STRINGS["de"]` / `STRINGS["en"]` dictionaries in `kiosk-ng/main_kiosk.py`.
+- CSV/XLSX exports take the `lang` parameter and must define both an `en` and a `de` header set.
+- Administrator-only tooling (`tools/new_kiosk.ps1`, `tools/new_agent.ps1`, `tools/PILOT_STEPS.txt`, `tools/SPISAK.*`) is not user-visible and may stay in Serbian; anything shown on a kiosk screen or in the dashboard may not.
+
 ---
 
 ## Pages / Views

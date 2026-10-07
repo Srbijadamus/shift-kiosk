@@ -185,8 +185,11 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None, fi
         OUTER APPLY (
             SELECT TOP 1 a.full_name, a.team_leader, a.agent_group
             FROM agents a
-            WHERE a.windows_username = s.agent_username
-               OR a.full_name = s.agent_username
+            -- GRC fix (2026-10-07): a blank agent_username must never resolve to
+            -- an agent (12 active agents have windows_username = '').
+            WHERE LTRIM(RTRIM(ISNULL(s.agent_username,''))) <> ''
+              AND (a.windows_username = s.agent_username
+                   OR a.full_name = s.agent_username)
             ORDER BY CASE WHEN a.windows_username = s.agent_username THEN 0 ELSE 1 END
         ) ar
         WHERE s.work_date BETWEEN ? AND ?"""
@@ -443,7 +446,11 @@ def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> li
                       PARTITION BY a.id ORDER BY s.agent_timestamp DESC, s.id DESC
                     ) AS rn
              FROM agents a
-             JOIN status_log s ON (a.windows_username=s.agent_username OR a.id=s.agent_id)
+             -- GRC fix (2026-10-07): a blank agent_username must never join to an
+             -- agent (12 active agents have windows_username = '').
+             JOIN status_log s ON (a.id=s.agent_id
+                  OR (a.windows_username=s.agent_username
+                      AND LTRIM(RTRIM(ISNULL(s.agent_username,''))) <> ''))
              WHERE CAST(s.agent_timestamp AS DATE)={d}
            )
            SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
@@ -488,6 +495,7 @@ def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> li
              GROUP BY agent_username, work_date
            ) vws
              ON vws.agent_username = a.windows_username AND vws.work_date = {d}
+                AND LTRIM(RTRIM(ISNULL(vws.agent_username,''))) <> ''
            WHERE a.active=1""".format(d=d)
     p = dp[:]
     if filter_tl: q += " AND a.team_leader=?"; p.append(filter_tl)
@@ -1128,8 +1136,23 @@ async def get_session():
 async def receive_status(payload: StatusPayload, request: Request):
     if payload.status not in VALID_STATUSES:
         raise HTTPException(400, f"Invalid status: {payload.status}")
+    # GRC fix (2026-10-07): an empty/whitespace agent_username must never be
+    # accepted. Before this check the request was stored, get_agent_info() matched
+    # the active agents whose windows_username is the empty string (12 rows, e.g.
+    # ids 201/281) and the event was attributed to a random one of them; an
+    # attacker holding a device token could also skip the username half of the
+    # device-binding check by sending nothing. EMERGENCY is never rejected
+    # (safety first), but a blank username is then resolved to NO agent: the
+    # lookup is skipped here and the read queries ignore blank usernames.
+    _claimed = (payload.agent_username or "").strip()
+    if not _claimed and payload.status != "EMERGENCY":
+        raise HTTPException(400, "agent_username must not be empty")
     data = payload.dict()
-    agent_info = get_agent_info(payload.agent_username)
+    if _claimed:
+        agent_info = get_agent_info(payload.agent_username)
+    else:
+        # Blank-username EMERGENCY: record it, attach no agent to it.
+        agent_info = {"full_name": "", "team_leader": ""}
     data.update(agent_info)
     # SECURITY: device binding is checked (log-only in shadow) and the
     # server-observed facts are captured. A legitimate legacy request is never
@@ -1190,7 +1213,7 @@ class AgentGroupUpdate(BaseModel):
 @app.patch("/api/agents/{agent_id}/group", dependencies=[Depends(verify_api_key)])
 async def set_agent_group(agent_id: int, body: AgentGroupUpdate):
     """Admin-only reclassification of an agent's group (WIC/VOICE/VWIC/BO or
-    NULL for 'Nerazvrstani'). Only this single column is touched; every other
+    NULL for 'Unassigned'). Only this single column is touched; every other
     agent field, status_log and ShiftEntries row is left untouched."""
     grp = (body.agent_group or '').strip().upper() or None
     if grp is not None and grp not in ('WIC', 'VOICE', 'VWIC', 'BO'):
@@ -1361,9 +1384,9 @@ async def export_summary_csv(
     rows = db_get_shift_summary(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Datum', 'Name', 'Teamleiter', 'Grupa', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
+        'de': ['Datum', 'Name', 'Teamleiter', 'Gruppe', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
         'en': ['Date', 'Full Name', 'Team Leader', 'Group', 'Login', 'Logout', 'Hours', 'Remark'],
-    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Grupa', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
+    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Gruppe', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
     _R = {
         'de': {'normal': 'Normal', 'auto': 'Auto-Abmeldung', 'ongoing': 'laufend'},
         'en': {'normal': 'Normal', 'auto': 'Auto Logout', 'ongoing': 'ongoing'},
@@ -1409,7 +1432,7 @@ async def export_agents_csv(request: Request, tl: Optional[str]=Query(None), act
         "windows_username": "Windows Username / Benutzername",
         "location": "Location / Standort",
         "engagement": "Engagement / Einsatz",
-        "agent_group": "Group / Grupa",
+        "agent_group": "Group / Gruppe",
         "active": "Active / Aktiv",
         "created_at": "Created / Erstellt",
         "updated_at": "Updated / Aktualisiert",
@@ -1652,9 +1675,9 @@ async def export_worked_report_csv(
     rows = db_get_worked_report(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Name', 'Teamleiter', 'Grupa', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
+        'de': ['Name', 'Teamleiter', 'Gruppe', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
         'en': ['Full Name', 'Team Leader', 'Group', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
-    }.get(lang, ['Name', 'Teamleiter', 'Grupa', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
+    }.get(lang, ['Name', 'Teamleiter', 'Gruppe', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
     out = io.StringIO()
     w = csv.writer(out, delimiter=sep)
     w.writerow(_H)
@@ -2166,7 +2189,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 </style>
 </head>
 <body>
-<a class="skip-link" href="#main-content" data-i18n="skip_content">Zum Inhalt</a>
+<a class="skip-link" href="#main-content" data-i18n="skip_content">Skip to content</a>
 <div class="app-shell">
 <button class="nav-backdrop" onclick="setMobileNav(false)" tabindex="-1" data-i18n-aria="nav_close"></button>
 <aside class="sidebar" id="sidebar" data-i18n-aria="nav_main">
@@ -2175,19 +2198,19 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <span class="nav-text">ShiftKiosk <span style="color:rgb(var(--nav-muted));font-weight:400">/ Pulse</span></span>
   </div>
   <nav class="nav-scroll" data-i18n-aria="nav_main">
-    <div class="nav-group" id="navOperations"><p class="nav-label" data-i18n="nav_operations">Betrieb</p></div>
+    <div class="nav-group" id="navOperations"><p class="nav-label" data-i18n="nav_operations">Operations</p></div>
     <div class="nav-group" id="navWic"><p class="nav-label" data-i18n="nav_wic">WIC Management</p></div>
-    <div class="nav-group" id="navAdmin"><p class="nav-label" data-i18n="nav_administration">Verwaltung</p></div>
+    <div class="nav-group" id="navAdmin"><p class="nav-label" data-i18n="nav_administration">Administration</p></div>
   </nav>
   <div class="sidebar-footer">
-    <button id="collapseBtn" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="true"><svg id="collapseIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m14 6-6 6 6 6"/></svg><span class="nav-text" data-i18n="nav_collapse">Einklappen</span></button>
+    <button id="collapseBtn" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="true"><svg id="collapseIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m14 6-6 6 6 6"/></svg><span class="nav-text" data-i18n="nav_collapse">Collapse sidebar</span></button>
     <p>Infosys E.ON · GSD / WIC</p>
   </div>
 </aside>
 <div class="app-column">
 <header class="topbar">
   <button class="mobile-menu icon-btn" id="menuBtn" onclick="setMobileNav(!document.body.classList.contains('nav-open'))" aria-controls="sidebar" aria-expanded="false" data-i18n-aria="nav_open"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
-  <span class="topbar-title" id="topbarTitle" data-i18n="tab_live">Anwesenheit</span>
+  <span class="topbar-title" id="topbarTitle" data-i18n="tab_live">Live</span>
   <div class="header-right">
     <time id="clock"></time>
     <span class="topbar-divider" aria-hidden="true"></span>
@@ -2196,8 +2219,8 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
       <button class="seg-btn" id="btnEN" onclick="setLang('en')">EN</button>
     </div>
     <div class="seg-ctrl" id="themeCtrl">
-      <button class="seg-btn" id="btnLight" onclick="setThemeMode('light')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg><span data-i18n="lbl_light">Hell</span></button>
-      <button class="seg-btn active" id="btnDark" onclick="setThemeMode('dark')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span data-i18n="lbl_dark">Dunkel</span></button>
+      <button class="seg-btn" id="btnLight" onclick="setThemeMode('light')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg><span data-i18n="lbl_light">Light</span></button>
+      <button class="seg-btn active" id="btnDark" onclick="setThemeMode('dark')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span data-i18n="lbl_dark">Dark</span></button>
     </div>
     <button class="mute-btn" id="muteBtn" onclick="toggleMute()" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg><span class="control-label" id="muteBtnText"></span></button>
     <button class="icon-btn" id="refreshBtn" onclick="refreshData()" data-i18n-aria="btn_refresh_hdr"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg><span class="control-label" data-i18n="btn_refresh_hdr"></span></button>
@@ -2209,72 +2232,72 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <button id="emerg-banner" onclick="switchTab('live')" aria-live="assertive"></button>
 <div id="reconnect-banner" role="status"></div>
 <div class="page-heading">
-  <div><div class="eyebrow" id="pageGroup" data-i18n="nav_operations">Betrieb</div><h1 id="pageTitle" data-i18n="tab_live">Anwesenheit</h1><p id="pageDescription" data-i18n="desc_live"></p></div>
+  <div><div class="eyebrow" id="pageGroup" data-i18n="nav_operations">Operations</div><h1 id="pageTitle" data-i18n="tab_live">Live</h1><p id="pageDescription" data-i18n="desc_live"></p></div>
   <span class="connection-state" id="connectionState" role="status"><span class="live-dot"></span><span id="connectionText" data-i18n="connection_connecting"></span></span>
 </div>
 <div class="counters">
-  <button class="counter c-on" data-status="ACTIVE" onclick="filterByStatus('ACTIVE')"><span data-i18n="cnt_on_lbl">Im Dienst</span><span id="cnt-on">0</span></button>
-  <button class="counter c-sick" data-status="SICK" onclick="filterByStatus('SICK')"><span data-i18n="cnt_sick_lbl">Krank</span><span id="cnt-sick">0</span></button>
-  <button class="counter c-off" data-status="DONE" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Abwesend</span><span id="cnt-off">0</span></button>
-  <button class="counter c-emerg" data-status="EMERGENCY" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Notfall</span><span id="cnt-emerg">0</span></button>
-  <button class="counter c-notchecked" data-status="NOT_CHECKED_IN" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Nicht eingecheckt</span><span id="cnt-notchecked">0</span></button>
+  <button class="counter c-on" data-status="ACTIVE" onclick="filterByStatus('ACTIVE')"><span data-i18n="cnt_on_lbl">On Shift</span><span id="cnt-on">0</span></button>
+  <button class="counter c-sick" data-status="SICK" onclick="filterByStatus('SICK')"><span data-i18n="cnt_sick_lbl">Sick</span><span id="cnt-sick">0</span></button>
+  <button class="counter c-off" data-status="DONE" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Off</span><span id="cnt-off">0</span></button>
+  <button class="counter c-emerg" data-status="EMERGENCY" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Emergency</span><span id="cnt-emerg">0</span></button>
+  <button class="counter c-notchecked" data-status="NOT_CHECKED_IN" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Not checked in</span><span id="cnt-notchecked">0</span></button>
   <button class="counter c-pause" data-status="PAUSE" onclick="filterByStatus('PAUSE')"><span data-i18n="cnt_pause_lbl">Pause</span><span id="cnt-pause">0</span></button>
 </div>
 <div class="tabs" id="navigationSource" hidden>
-  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')"><span class="live-dot"></span><span data-i18n="tab_live">Anwesenheit</span></div>
-  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span data-i18n="tab_summary">Schichtübersicht</span></div>
+  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')"><span class="live-dot"></span><span data-i18n="tab_live">Live</span></div>
+  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span data-i18n="tab_summary">Shift Summary</span></div>
   <div class="tab" id="tab-btn-import" onclick="switchTab('import')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><span data-i18n="tab_import">Import / Admin</span></div>
-  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span data-i18n="tab_audit">Protokoll</span></div>
-  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="tab_wic">WIC-Bericht</span></div>
-  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span data-i18n="tab_wicagents">WIC Agenten</span></div>
-  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span data-i18n="tab_wicreport">WIC Anwesenheit</span></div>
-  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="tab_worked">Arbeitsstunden</span></div>
+  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span data-i18n="tab_audit">Audit Log</span></div>
+  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="tab_wic">WIC Coverage</span></div>
+  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span data-i18n="tab_wicagents">WIC Agents</span></div>
+  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span data-i18n="tab_wicreport">WIC Attendance</span></div>
+  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="tab_worked">Hours Report</span></div>
 </div>
 
 <!-- LIVE TAB -->
 <div id="tab-live" class="tab-content active">
   <div class="group-tabs" id="groupTabs" style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap">
-    <button class="counter group-tab active" data-group="" onclick="setGroupFilter('')"><span class="group-tab-label" data-i18n="grp_all">Svi</span><span class="group-count" data-count-group="">0</span></button>
+    <button class="counter group-tab active" data-group="" onclick="setGroupFilter('')"><span class="group-tab-label" data-i18n="grp_all">All</span><span class="group-count" data-count-group="">0</span></button>
     <button class="counter group-tab" data-group="WIC" onclick="setGroupFilter('WIC')"><span class="group-tab-label">WIC</span><span class="group-count" data-count-group="WIC">0</span></button>
     <button class="counter group-tab" data-group="VOICE" onclick="setGroupFilter('VOICE')"><span class="group-tab-label" data-i18n="grp_voice">Voice</span><span class="group-count" data-count-group="VOICE">0</span></button>
     <button class="counter group-tab" data-group="VWIC" onclick="setGroupFilter('VWIC')"><span class="group-tab-label">VWIC</span><span class="group-count" data-count-group="VWIC">0</span></button>
     <button class="counter group-tab" data-group="BO" onclick="setGroupFilter('BO')"><span class="group-tab-label">BO</span><span class="group-count" data-count-group="BO">0</span></button>
-    <button class="counter group-tab" data-group="UNASSIGNED" onclick="setGroupFilter('UNASSIGNED')"><span class="group-tab-label" data-i18n="grp_unassigned">Nerazvrstani</span><span class="group-count" data-count-group="UNASSIGNED">0</span></button>
+    <button class="counter group-tab" data-group="UNASSIGNED" onclick="setGroupFilter('UNASSIGNED')"><span class="group-tab-label" data-i18n="grp_unassigned">Unassigned</span><span class="group-count" data-count-group="UNASSIGNED">0</span></button>
   </div>
   <div class="toolbar">
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="tlFilter" onchange="applyTLFilter(this.value)">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
     <label><span data-i18n="lbl_status">Status</span>: <select id="statusFilter" onchange="applyStatusFilter(this.value)">
-      <option value="" data-i18n="opt_all">Alle</option>
-      <option value="NOT_CHECKED_IN" data-i18n="opt_not_checked">Nicht eingecheckt</option>
-      <option value="ACTIVE" data-i18n="opt_active">Aktiv</option>
-      <option value="SICK" data-i18n="opt_sick">Krank</option>
-      <option value="DONE" data-i18n="opt_off">Abwesend</option>
-      <option value="EMERGENCY" data-i18n="opt_emergency">Notfall</option>
-      <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto-Abmeldung</option>
+      <option value="" data-i18n="opt_all">All</option>
+      <option value="NOT_CHECKED_IN" data-i18n="opt_not_checked">Not Checked In</option>
+      <option value="ACTIVE" data-i18n="opt_active">Active</option>
+      <option value="SICK" data-i18n="opt_sick">Sick</option>
+      <option value="DONE" data-i18n="opt_off">Off</option>
+      <option value="EMERGENCY" data-i18n="opt_emergency">Emergency</option>
+      <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto Logout</option>
       <option value="PAUSE" data-i18n="opt_pause">Pause</option>
     </select></label>
     <label><span data-i18n="lbl_agent">Agent</span>: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" data-i18n-ph="ph_search_name" placeholder="Name suchen" style="width:160px"></label>
-    <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
+    <label><span data-i18n="lbl_performed_by">Performed by</span>:
       <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="">
     </label>
     <button onclick="exportAttendanceCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
-    <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Arbeits-Bericht</span></button>
+    <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Hours Report</span></button>
     <button onclick="showLive()" class="btn-primary"><span class="live-dot"></span><span data-i18n="btn_live">Live</span></button>
     <span id="last-update" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
   <div class="table-wrap"><table>
     <thead id="liveHead"><tr>
-      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_full_name">Full Name</th>
       <th data-i18n="th_tl">Team Leader</th>
-      <th data-i18n="th_group">Grupa</th>
+      <th data-i18n="th_group">Group</th>
       <th data-i18n="th_status">Status</th>
-      <th data-i18n="th_checkin">Einchecken</th>
-      <th data-i18n="th_on_shift">Im Dienst</th>
-      <th data-i18n="th_checkout">Abmelden</th>
-      <th data-i18n="th_note">Notiz</th>
-      <th data-i18n="th_actions">Aktionen</th>
+      <th data-i18n="th_checkin">Check-in</th>
+      <th data-i18n="th_on_shift">On Shift</th>
+      <th data-i18n="th_checkout">Check-out</th>
+      <th data-i18n="th_note">Note</th>
+      <th data-i18n="th_actions">Actions</th>
     </tr></thead>
     <tbody id="liveBody"></tbody>
   </table></div>
@@ -2283,95 +2306,95 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- SUMMARY TAB -->
 <div id="tab-summary" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="summaryFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="summaryTo"></label>
-    <button onclick="setThisWeek();loadSummary();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="summaryFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="summaryTo"></label>
+    <button onclick="setThisWeek();loadSummary();" data-i18n="btn_this_week">This Week</button>
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="summaryTLFilter" onchange="loadSummary()">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
-    <label><span data-i18n="lbl_group_filter">Grupa</span>: <select id="summaryGroupFilter" onchange="loadSummary()">
-      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="Svi">Svi</option>
+    <label><span data-i18n="lbl_group_filter">Group</span>: <select id="summaryGroupFilter" onchange="loadSummary()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="All">All</option>
       <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
       <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
       <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
       <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
-      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Nerazvrstani">Nerazvrstani</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Unassigned">Unassigned</option>
     </select></label>
-    <button onclick="loadSummary()" data-i18n="btn_filter">Filtern</button>
+    <button onclick="loadSummary()" data-i18n="btn_filter">Filter</button>
     <button onclick="exportSummaryCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="lbl_date">Datum</th>
-    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="lbl_date">Date</th>
+    <th data-i18n="th_full_name">Full Name</th>
     <th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_group">Grupa</th>
-    <th data-i18n="th_login">Anmeldung</th>
-    <th data-i18n="th_logout">Abmeldung</th>
-    <th data-i18n="th_hours">Stunden</th>
-    <th data-i18n="th_remark">Anmerkung</th>
+    <th data-i18n="th_group">Group</th>
+    <th data-i18n="th_login">Login</th>
+    <th data-i18n="th_logout">Logout</th>
+    <th data-i18n="th_hours">Hours</th>
+    <th data-i18n="th_remark">Remark</th>
   </tr></thead><tbody id="summaryBody"></tbody></table></div>
 </div>
 
 <!-- WORKED REPORT TAB -->
 <div id="tab-worked" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="workedFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="workedTo"></label>
-    <button onclick="setWorkedThisWeek();loadWorkedReport();loadLogoutAudit();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="workedFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="workedTo"></label>
+    <button onclick="setWorkedThisWeek();loadWorkedReport();loadLogoutAudit();" data-i18n="btn_this_week">This Week</button>
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="workedTLFilter" onchange="loadWorkedReport()">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
-    <label><span data-i18n="lbl_group_filter">Grupa</span>: <select id="workedGroupFilter" onchange="loadWorkedReport()">
-      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="Svi">Svi</option>
+    <label><span data-i18n="lbl_group_filter">Group</span>: <select id="workedGroupFilter" onchange="loadWorkedReport()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="All">All</option>
       <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
       <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
       <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
       <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
-      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Nerazvrstani">Nerazvrstani</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Unassigned">Unassigned</option>
     </select></label>
-    <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filtern</button>
+    <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filter</button>
     <button onclick="exportWorkedCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="th_full_name">Full Name</th>
     <th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_group">Grupa</th>
-    <th data-i18n="th_days_worked">Arbeitstage</th>
-    <th data-i18n="th_total_hours">Gesamtstunden</th>
-    <th data-i18n="th_avg_hours">\xD8 Std/Tag</th>
-    <th data-i18n="th_auto_logouts">Auto-Abmeldungen</th>
+    <th data-i18n="th_group">Group</th>
+    <th data-i18n="th_days_worked">Days Worked</th>
+    <th data-i18n="th_total_hours">Total Hours</th>
+    <th data-i18n="th_avg_hours">Avg h/Day</th>
+    <th data-i18n="th_auto_logouts">Auto-Logouts</th>
   </tr></thead><tbody id="workedBody"></tbody></table></div>
 
   <!-- LOGOUT AUDIT SECTION -->
   <div class="la-section">
-    <div class="la-section-title" data-i18n="la_title">Abmelde-Prüfung</div>
+    <div class="la-section-title" data-i18n="la_title">Logout Audit</div>
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap">
       <div class="seg-ctrl" id="laTypeCtrl">
-        <button class="seg-btn active" data-type="all" onclick="setLaType('all')" data-i18n="la_all">Alle</button>
-        <button class="seg-btn" data-type="SELF" onclick="setLaType('SELF')" data-i18n="la_self">Selbst</button>
-        <button class="seg-btn" data-type="MANUAL" onclick="setLaType('MANUAL')" data-i18n="la_manual">Manuell</button>
-        <button class="seg-btn" data-type="AUTO" onclick="setLaType('AUTO')" data-i18n="la_auto">Automatisch</button>
-        <button class="seg-btn" data-type="OPEN" onclick="setLaType('OPEN')" data-i18n="la_open">Offen</button>
+        <button class="seg-btn active" data-type="all" onclick="setLaType('all')" data-i18n="la_all">All</button>
+        <button class="seg-btn" data-type="SELF" onclick="setLaType('SELF')" data-i18n="la_self">Self</button>
+        <button class="seg-btn" data-type="MANUAL" onclick="setLaType('MANUAL')" data-i18n="la_manual">Manual</button>
+        <button class="seg-btn" data-type="AUTO" onclick="setLaType('AUTO')" data-i18n="la_auto">Automatic</button>
+        <button class="seg-btn" data-type="OPEN" onclick="setLaType('OPEN')" data-i18n="la_open">Open</button>
       </div>
       <button onclick="exportLaCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>CSV</button>
       <button onclick="exportLaXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>XLSX</button>
     </div>
     <div class="la-kpi-row" id="laKpiRow">
-      <div class="la-kpi la-SELF" id="laKpiSelf" onclick="setLaType('SELF')"><div id="laKpiSelfN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_self">Selbst</div></div>
-      <div class="la-kpi la-MANUAL" id="laKpiManual" onclick="setLaType('MANUAL')"><div id="laKpiManualN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_manual">Manuell</div></div>
-      <div class="la-kpi la-AUTO" id="laKpiAuto" onclick="setLaType('AUTO')"><div id="laKpiAutoN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_auto">Automatisch</div></div>
-      <div class="la-kpi la-OPEN" id="laKpiOpen" onclick="setLaType('OPEN')"><div id="laKpiOpenN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_open">Offen</div></div>
+      <div class="la-kpi la-SELF" id="laKpiSelf" onclick="setLaType('SELF')"><div id="laKpiSelfN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_self">Self</div></div>
+      <div class="la-kpi la-MANUAL" id="laKpiManual" onclick="setLaType('MANUAL')"><div id="laKpiManualN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_manual">Manual</div></div>
+      <div class="la-kpi la-AUTO" id="laKpiAuto" onclick="setLaType('AUTO')"><div id="laKpiAutoN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_auto">Automatic</div></div>
+      <div class="la-kpi la-OPEN" id="laKpiOpen" onclick="setLaType('OPEN')"><div id="laKpiOpenN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_open">Open</div></div>
     </div>
     <div class="table-wrap"><table><thead><tr>
-      <th data-i18n="th_date">Datum</th>
-      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_date">Date</th>
+      <th data-i18n="th_full_name">Full Name</th>
       <th data-i18n="th_tl">Team Leader</th>
       <th>WIC</th>
-      <th data-i18n="la_checkin">Anmeldung</th>
-      <th data-i18n="la_checkout">Abmeldung</th>
-      <th data-i18n="la_hours">Stunden</th>
-      <th data-i18n="la_logout_type">Abmeldeart</th>
-      <th data-i18n="la_closed_by">Geschlossen von</th>
+      <th data-i18n="la_checkin">Check-in</th>
+      <th data-i18n="la_checkout">Check-out</th>
+      <th data-i18n="la_hours">Hours</th>
+      <th data-i18n="la_logout_type">Logout Type</th>
+      <th data-i18n="la_closed_by">Closed By</th>
     </tr></thead><tbody id="laBody"></tbody></table></div>
   </div>
 </div>
@@ -2379,83 +2402,83 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- IMPORT TAB -->
 <div id="tab-import" class="tab-content">
   <form class="import-box" id="agentImportForm" onsubmit="importAgents(event)">
-    <h3 data-i18n="import_title">Agenten importieren</h3>
+    <h3 data-i18n="import_title">Import agents</h3>
     <p data-i18n="import_description"></p>
-    <label for="agentImportFile" data-i18n="import_file">Excel-Datei (.xlsx)</label>
+    <label for="agentImportFile" data-i18n="import_file">Excel file (.xlsx)</label>
     <input type="file" id="agentImportFile" accept=".xlsx" required>
     <div class="dialog-actions">
-      <button type="button" onclick="window.open('/api/agents-template','_blank')" data-i18n="import_template">Vorlage herunterladen</button>
-      <button type="submit" id="agentImportBtn" class="btn-primary" data-i18n="import_submit">Importieren</button>
+      <button type="button" onclick="window.open('/api/agents-template','_blank')" data-i18n="import_template">Download template</button>
+      <button type="submit" id="agentImportBtn" class="btn-primary" data-i18n="import_submit">Import</button>
     </div>
     <div id="importResult" class="result-box" role="status" hidden></div>
   </form>
-  <div class="section-title" data-i18n="sec_agent_list">Agentenliste</div>
+  <div class="section-title" data-i18n="sec_agent_list">Agent List</div>
   <div class="toolbar">
     <label><span data-i18n="lbl_tl">TL</span>: <select id="agentTLFilter" onchange="loadAgentList()">
-      <option value="" data-i18n="opt_all_simple">Alle</option>
+      <option value="" data-i18n="opt_all_simple">All</option>
     </select></label>
-    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Inaktive anzeigen</span></label>
+    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Show inactive</span></label>
     <button onclick="exportAgentsCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Mitarb.-Nr.</th>
-    <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th>
-    <th data-i18n="th_group">Grupa</th><th data-i18n="th_active_hdr">Aktiv</th>
+    <th data-i18n="th_full_name">Full Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Employee ID</th>
+    <th data-i18n="th_windows_username">Windows Username</th><th data-i18n="th_location">Location</th>
+    <th data-i18n="th_group">Group</th><th data-i18n="th_active_hdr">Active</th>
   </tr></thead><tbody id="agentListBody"></tbody></table></div>
-  <div class="section-title" data-i18n="sec_wic_centers">WIC-Zentren</div>
+  <div class="section-title" data-i18n="sec_wic_centers">WIC Centers</div>
   <div class="toolbar">
-    <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ WIC-Zentrum hinzufügen</button>
+    <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ Add WIC Center</button>
   </div>
   <dialog id="wicForm" class="dialog wic-form-panel" aria-labelledby="wicFormTitle">
-    <div class="dialog-heading"><h2 id="wicFormTitle" data-i18n="sec_wic_centers">WIC-Zentren</h2><button class="icon-btn" onclick="cancelWicForm()" data-i18n-aria="nav_close">&times;</button></div>
+    <div class="dialog-heading"><h2 id="wicFormTitle" data-i18n="sec_wic_centers">WIC Centers</h2><button class="icon-btn" onclick="cancelWicForm()" data-i18n-aria="nav_close">&times;</button></div>
     <input type="hidden" id="wicEditId">
     <div class="wic-fields">
-      <label><span data-i18n="lbl_wic_city">Stadt *</span><input type="text" id="wicCity" class="form-input" data-i18n-ph="ph_wic_city" placeholder="Stadt" style="min-width:160px"></label>
-      <label><span data-i18n="lbl_wic_loc_id">Standort-ID</span><input type="text" id="wicLocation" class="form-input" data-i18n-ph="ph_wic_loc_id" placeholder="z.B. DE~45131~Essen~…" style="min-width:240px"></label>
-      <label><span data-i18n="lbl_wic_address">Adresse</span><input type="text" id="wicAddress" class="form-input" data-i18n-ph="ph_wic_street" placeholder="Straße" style="min-width:200px"></label>
+      <label><span data-i18n="lbl_wic_city">City *</span><input type="text" id="wicCity" class="form-input" data-i18n-ph="ph_wic_city" placeholder="Stadt" style="min-width:160px"></label>
+      <label><span data-i18n="lbl_wic_loc_id">Location ID</span><input type="text" id="wicLocation" class="form-input" data-i18n-ph="ph_wic_loc_id" placeholder="z.B. DE~45131~Essen~…" style="min-width:240px"></label>
+      <label><span data-i18n="lbl_wic_address">Address</span><input type="text" id="wicAddress" class="form-input" data-i18n-ph="ph_wic_street" placeholder="Straße" style="min-width:200px"></label>
     </div>
     <div class="wic-fields" style="margin-top:16px">
-      <label><span data-i18n="lbl_mon">Mo</span><input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_tue">Di</span><input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_wed">Mi</span><input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_thu">Do</span><input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_fri">Fr</span><input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_sat">Sa</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
-      <label><span data-i18n="lbl_sun">So</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_mon">Mon</span><input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_tue">Tue</span><input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_wed">Wed</span><input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_thu">Thu</span><input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_fri">Fri</span><input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_sat">Sat</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_sun">Sun</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
     </div>
     <div id="wicFormError" class="err-list" role="alert"></div>
     <div class="dialog-actions">
-      <button onclick="cancelWicForm()" data-i18n="btn_cancel">Abbrechen</button>
-      <button id="wicSaveBtn" onclick="saveWicCenter()" class="btn-primary" data-i18n="btn_save">Speichern</button>
+      <button onclick="cancelWicForm()" data-i18n="btn_cancel">Cancel</button>
+      <button id="wicSaveBtn" onclick="saveWicCenter()" class="btn-primary" data-i18n="btn_save">Save</button>
     </div>
   </dialog>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_wic_city">Stadt</th><th data-i18n="th_wic_location">Standort</th><th data-i18n="th_wic_address">Adresse</th>
-    <th data-i18n="th_mon_fri">Mo–Fr</th><th data-i18n="th_wic_actions">Aktionen</th>
+    <th data-i18n="th_wic_city">City</th><th data-i18n="th_wic_location">Location</th><th data-i18n="th_wic_address">Address</th>
+    <th data-i18n="th_mon_fri">Mon–Fri</th><th data-i18n="th_wic_actions">Actions</th>
   </tr></thead><tbody id="wicCentersBody"></tbody></table></div>
 </div>
 
 <!-- AUDIT TAB -->
 <div id="tab-audit" class="tab-content">
   <div class="toolbar">
-    <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Aktualisieren</button>
+    <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Refresh</button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_time">Zeit</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Aktion</th><th data-i18n="th_performed_by">Durchgeführt von</th><th data-i18n="th_note">Notiz</th>
+    <th data-i18n="th_time">Time</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Action</th><th data-i18n="th_performed_by">Performed by</th><th data-i18n="th_note">Note</th>
   </tr></thead><tbody id="auditBody"></tbody></table></div>
 </div>
 
 <!-- WIC AGENTEN TAB -->
 <div id="tab-wicagents" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_search">Suche</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
-    <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Aktualisieren</button>
+    <label><span data-i18n="lbl_search">Search</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
+    <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Refresh</button>
     <span id="wicAgentsInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
   <div class="table-wrap"><table>
     <thead><tr>
-      <th data-i18n="th_wic_city">Stadt</th>
-      <th data-i18n="th_opening_days">Öffnungstage</th>
+      <th data-i18n="th_wic_city">City</th>
+      <th data-i18n="th_opening_days">Opening Days</th>
       <th style="color:rgb(var(--st-good-fg))">MAIN</th>
       <th style="color:rgb(var(--st-info-fg))">BACKUP</th>
       <th style="color:rgb(var(--st-learn-fg))">REGIONAL</th>
@@ -2467,19 +2490,19 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- WIC ATTENDANCE REPORT TAB -->
 <div id="tab-wicreport" class="tab-content">
   <div class="toolbar">
-    <button onclick="setWicRptToday();loadWicReport()" data-i18n="btn_today">Heute</button>
-    <button onclick="setWicRptWeek();loadWicReport()" data-i18n="btn_this_week">Diese Woche</button>
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="wicRptFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="wicRptTo"></label>
-    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
+    <button onclick="setWicRptToday();loadWicReport()" data-i18n="btn_today">Today</button>
+    <button onclick="setWicRptWeek();loadWicReport()" data-i18n="btn_this_week">This Week</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="wicRptFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="wicRptTo"></label>
+    <label><span data-i18n="lbl_wic_center">WIC Center</span>:
       <select id="wicRptCenter" style="min-width:180px">
-        <option value="" data-i18n="opt_all_wic">Alle WIC-Zentren</option>
+        <option value="" data-i18n="opt_all_wic">All WIC Centers</option>
       </select>
     </label>
-    <button onclick="loadWicReport()" data-i18n="btn_filter">Filtern</button>
-    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="btn_by_agent">Nach Agent</span></button>
-    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="btn_by_center">Nach Zentrum</span></button>
-    <button onclick="exportWicRptCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">CSV</span></button>
+    <button onclick="loadWicReport()" data-i18n="btn_filter">Filter</button>
+    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="btn_by_agent">By Agent</span></button>
+    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="btn_by_center">By Center</span></button>
+    <button onclick="exportWicRptCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
     <button onclick="exportWicRptXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_export_xlsx">XLSX</span></button>
   </div>
   <div id="wicRptInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;padding:4px 0 8px 0"></div>
@@ -2492,21 +2515,21 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- WIC COVERAGE TAB -->
 <div id="tab-wic" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_wic_date">Datum</span>: <input type="date" id="wicDate"></label>
-    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
+    <label><span data-i18n="lbl_wic_date">Date</span>: <input type="date" id="wicDate"></label>
+    <label><span data-i18n="lbl_wic_center">WIC Center</span>:
       <select id="wicSelect" style="min-width:200px">
-        <option value="" data-i18n="opt_select_wic">-- Auswählen --</option>
+        <option value="" data-i18n="opt_select_wic">-- Select --</option>
       </select>
     </label>
-    <button onclick="loadWicCoverage()" class="btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span data-i18n="btn_load">Laden</span></button>
-    <button onclick="exportWicXlsx()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_excel">Excel exportieren</span></button>
+    <button onclick="loadWicCoverage()" class="btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span data-i18n="btn_load">Load</span></button>
+    <button onclick="exportWicXlsx()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_excel">Export Excel</span></button>
   </div>
   <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:rgb(var(--text-secondary))"></div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_checkin">Einchecken</th><th data-i18n="th_checkout">Abmelden</th>
-    <th data-i18n="th_wic_open">WIC Öffnung</th><th data-i18n="th_wic_close">WIC Schließung</th>
-    <th data-i18n="th_covered">Abgedeckt</th>
+    <th data-i18n="th_full_name">Full Name</th><th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_checkin">Check-in</th><th data-i18n="th_checkout">Check-out</th>
+    <th data-i18n="th_wic_open">WIC Open</th><th data-i18n="th_wic_close">WIC Close</th>
+    <th data-i18n="th_covered">Covered</th>
   </tr></thead><tbody id="wicCoverageBody"></tbody></table></div>
 </div>
 
@@ -2519,7 +2542,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
   <h2 id="confirmTitle"></h2>
   <p id="confirmMessage" class="dialog-description"></p>
   <form method="dialog" class="dialog-actions">
-    <button value="cancel" autofocus data-i18n="btn_cancel">Abbrechen</button>
+    <button value="cancel" autofocus data-i18n="btn_cancel">Cancel</button>
     <button id="confirmAccept" value="confirm" class="btn-primary"></button>
   </form>
 </dialog>
@@ -2556,7 +2579,7 @@ de:{
   tab_import:'Import / Admin',tab_audit:'Audit-Protokoll',
   tab_wic:'WIC-Abdeckung',tab_wicagents:'WIC-Agenten',
   lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
-  lbl_group_filter:'Grupa',th_group:'Grupa',grp_all:'Svi',grp_voice:'Voice',grp_unassigned:'Nerazvrstani',
+  lbl_group_filter:'Gruppe',th_group:'Gruppe',grp_all:'Alle',grp_voice:'Voice',grp_unassigned:'Nicht zugeordnet',
   lbl_status:'Status',opt_all:'Alle',
   opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
   opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',opt_pause:'Pause',
@@ -2675,7 +2698,7 @@ en:{
   tab_import:'Import / Admin',tab_audit:'Audit Log',
   tab_wic:'WIC Coverage',tab_wicagents:'WIC Agents',
   lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
-  lbl_group_filter:'Group',th_group:'Group',grp_all:'Svi',grp_voice:'Voice',grp_unassigned:'Nerazvrstani',
+  lbl_group_filter:'Group',th_group:'Group',grp_all:'All',grp_voice:'Voice',grp_unassigned:'Unassigned',
   lbl_status:'Status',opt_all:'All',
   opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
   opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',opt_pause:'Pause',
@@ -2960,7 +2983,7 @@ function groupScoped(agents){
   return scoped;
 }
 function groupLabel(g){
-  if(!g)return t('grp_unassigned')||'Nerazvrstani';
+  if(!g)return t('grp_unassigned')||'Unassigned';
   if(g==='VOICE')return t('grp_voice')||'Voice';
   return g;
 }
@@ -3237,7 +3260,7 @@ async function loadAgentList(){
     const _groups=['WIC','VOICE','VWIC','BO'];
     const _groupSel=document.createElement('select');
     _groupSel.className='form-input';_groupSel.style.cssText='padding:2px 4px;font-size:.85rem';
-    _groupSel.add(new Option(t('grp_unassigned')||'Nerazvrstani',''));
+    _groupSel.add(new Option(t('grp_unassigned')||'Unassigned',''));
     _groups.forEach(g=>_groupSel.add(new Option(g,g)));
     _groupSel.value=a.agent_group||'';
     _groupSel.onchange=()=>updateAgentGroup(a.id,_groupSel.value,_groupSel);

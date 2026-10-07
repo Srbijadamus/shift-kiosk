@@ -212,7 +212,7 @@ try {
     Write-Host "  1. Prebaci folder $packageDir na racunar $name - bilo gde gde ima pisanje"
     Write-Host '     (npr. u Downloads tog korisnika). Putanja nije bitna.'
     Write-Host '  2. Tamo, u administratorskom Windows PowerShell-u, pokreni:'
-    Write-Host '       & "<putanja do foldera sa paketom>\install_kiosk.bat"' -ForegroundColor White
+    Write-Host ('       & "C:\Users\KORISNIK\Downloads\' + $name + '\install_kiosk.bat"') -ForegroundColor White
     Write-Host '  3. Izlaz 0 / DONE = gotovo; obrisi taj folder na tom racunaru.'
     Write-Host "  Podsetnik: $name mora vec da ima aktivnog agenta (Dashboard Import/Admin)" -ForegroundColor Yellow
     Write-Host '  pre testa, inace kiosk javlja "nicht im System registriert".' -ForegroundColor Yellow

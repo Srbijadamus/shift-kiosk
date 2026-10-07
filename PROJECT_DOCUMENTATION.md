@@ -19,6 +19,23 @@ ShiftKiosk je dvodelni sistem za evidenciju prisustva na smeni za tim **Infosys 
 | **SQL Server baza** | `localhost\SQLEXPRESS` / `ShiftKioskDB`, Windows Authentication (Trusted Connection). |
 | **Dev tunel** | `https://ssr7tm2l-8000.euw.devtunnels.ms` — Microsoft devtunnels, pokreće se kao scheduled task `ShiftKioskTunnel`. |
 
+### 1.1 Jezik interfejsa — trajno pravilo
+
+Svaki tekst koji čovek vidi u ovom sistemu je **isključivo engleski ili nemački**, prema prekidaču DE/EN:
+
+- **Dashboard (port 8000):** meniji, naslovi, dugmad, kolone, tabovi, brojači, filteri, dijalog-poruke, tooltip-ovi, placeholder-i, ARIA oznake, upozorenja, prazna stanja i CSV/XLSX zaglavlja.
+- **Kiosk program:** svaki tekst koji agent vidi (dugmad, oznake statusa, potvrde, tajmeri, podsetnici, poruke o grešci i povratne informacije).
+- **Ne prevodi se i ne preimenuje:** nazivi polja API-ja, vrednosti `agent_group` (`WIC` / `VOICE` / `VWIC` / `BO`) i interni statusni kodovi (`ON_SHIFT`, `SICK_LEAVE`, `EMERGENCY`, `OFF`, `AUTO_LOGOUT`, `PAUSE`).
+
+Srpski, hrvatski i bosanski se ne smeju pojaviti ni na jednom korisniku vidljivom mestu, a jedan prikaz ne sme mešati jezike. Uputstva i administrativne beleške mogu biti na srpskom — to je jezik komunikacije, ne jezika aplikacije; naziv iz uputstva se nikad ne prepisuje u interfejs, nego se prevodi. Ustaljeni nazivi ostaju: `WIC`, `VWIC`, `VOICE`, `BO`, `TL`, `KID`.
+
+Primena:
+
+- Svi tekstovi dashboarda su u rečnicima `I18N.de` / `I18N.en` u `server/server.py`. Podrazumevani tekst uz `data-i18n` je engleski i pri učitavanju se zamenjuje iz rečnika. Novi ključ se dodaje u **oba** rečnika — nikad doslovan tekst u HTML-u.
+- Svi tekstovi kioska su u rečnicima `STRINGS["de"]` / `STRINGS["en"]` u `kiosk-ng/main_kiosk.py`.
+- CSV/XLSX izvozi primaju parametar `lang` i moraju imati i `en` i `de` skup zaglavlja.
+- Alati samo za administratora (`tools/new_kiosk.ps1`, `tools/new_agent.ps1`, `tools/PILOT_STEPS.txt`, `tools/SPISAK.*`) nisu korisniku vidljivi i smeju ostati na srpskom; sve što se prikazuje na kiosku ili dashboardu ne sme.
+
 ---
 
 ## 2. Arhitektura i tok podataka (ASCII dijagram)
