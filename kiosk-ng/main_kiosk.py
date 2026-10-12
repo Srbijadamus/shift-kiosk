@@ -130,7 +130,7 @@ STRINGS = {
         "loc_home_office":           "Virtueller WIC-Support",  # stored value: HOME_OFFICE
         "loc_confirm":               "Bestätigen",
         "loc_cancel":                "Abbrechen",
-        "credit_line":               "Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterstützung von Ion Ciuceanu.",
+        "credit_line":               "Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterstützung von Ion Ciuceanu — gesponsert von Sankar.",
     },
     "en": {
         # Buttons — main screen
@@ -216,7 +216,7 @@ STRINGS = {
         "loc_home_office":           "Virtual WIC Support",  # stored value: HOME_OFFICE
         "loc_confirm":               "Confirm",
         "loc_cancel":                "Cancel",
-        "credit_line":               "Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu.",
+        "credit_line":               "Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu — sponsored by Sankar.",
     },
 }
 

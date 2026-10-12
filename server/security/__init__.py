@@ -32,6 +32,10 @@ __all__ = ["install", "SecurityLayer", "AuthError", "VALID_ROLES", "config_templ
 
 SESSION_COOKIE = "sk_sup"
 
+# Credit line on the /login page. That page is English-only by design (no language
+# selector), so it carries the English sentence; the dashboard serves EN and DE.
+LOGIN_CREDIT = "Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu — sponsored by Sankar."
+
 LOGIN_HTML = """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
@@ -56,6 +60,7 @@ LOGIN_HTML = """<!doctype html>
        border:1px solid #5b2a2f;color:#ff9aa2;font-size:12px;display:none}
   .hint{margin-top:16px;color:#6c7486;font-size:11px;line-height:1.6}
   code{background:#0f1115;padding:1px 4px;border-radius:3px;color:#8b93a3}
+  .credit{margin-top:18px;text-align:center;color:#6c7486;font-size:11px}
 </style></head><body>
 <form id="f" autocomplete="off">
   <h1>Supervisor sign in</h1>
@@ -69,6 +74,7 @@ LOGIN_HTML = """<!doctype html>
   <div class="hint">Locked out? Set <code>session_auth = off</code> and
     <code>supervisor_auth = off</code> in <code>server_config.ini</code> and restart
     the <code>ShiftKioskServer</code> task. See BREAKGLASS.txt.</div>
+  <p class="credit">__CREDIT__</p>
 </form>
 <script>
 const f=document.getElementById('f'),e=document.getElementById('e'),b=document.getElementById('b');
@@ -448,7 +454,7 @@ def _mount_auth_routes(app, facade, log):
         """
         from fastapi.responses import HTMLResponse as _H
         safe_next = next if next.startswith("/") and not next.startswith("//") else "/dashboard"
-        return _H(LOGIN_HTML.replace("__NEXT__", safe_next))
+        return _H(LOGIN_HTML.replace("__NEXT__", safe_next).replace("__CREDIT__", LOGIN_CREDIT))
 
     log.info("security: supervisor auth routes mounted "
              "(/login, /api/auth/login, /logout, /me, /change-password, /verify)")
