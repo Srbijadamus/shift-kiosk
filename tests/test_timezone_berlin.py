@@ -96,6 +96,29 @@ class SourceTests(unittest.TestCase):
         # ... while the rollback keeps the pre-fix text, GETDATE() included.
         self.assertIn("GETDATE()", rollback_text)
 
+    def test_stored_utc_fields_are_rendered_in_berlin(self):
+        """ZADATAK 2: everything the user sees is Europe/Berlin, storage stays UTC."""
+        src = SERVER.read_text(encoding="utf-8")
+        for field in ("server_received", "emergency_acked_at", "performed_at",
+                      "created_at", "updated_at"):
+            present = ('berlin_from_utc_sql("%s")' % field in src
+                       or 'berlin_from_utc_sql("ma.%s")' % field in src)
+            self.assertTrue(present, "%s is not converted on the way out" % field)
+        self.assertIn('_berlin_display(_rows(cur), "server_received", "emergency_acked_at")', src)
+        self.assertIn('_berlin_display(_rows(cur), "performed_at")', src)
+        self.assertIn('_berlin_display(_rows(cur), "created_at", "updated_at")', src)
+        # the columns must still be written in UTC, never in local time
+        self.assertIn('("server_received",   "DATETIME DEFAULT GETDATE()")', src)
+
+    def test_default_date_filters_use_the_berlin_day(self):
+        """The default ranges must be Berlin days, not the process-local clock."""
+        src = SERVER.read_text(encoding="utf-8")
+        self.assertIn("def berlin_today()", src)
+        self.assertIn("today = berlin_today()", src)
+        self.assertNotIn("today = _date.today()", src)
+        self.assertNotIn("_date.today().isoformat()", src)
+        self.assertNotIn("datetime.today()", src)
+
 
 class DatabaseTests(unittest.TestCase):
     """Runs only where SQL Server with ShiftKioskTest is reachable."""
@@ -153,6 +176,20 @@ class DatabaseTests(unittest.TestCase):
                           "db/views/2026-10-12_timezone_apply.sql first")
         self.assertEqual(negative, 0,
                          "vw_shift_summary still returns negative durations")
+
+    def test_stored_utc_instant_converts_to_a_berlin_wall_clock(self):
+        """The storage stays UTC; the conversion yields a valid CET/CEST offset."""
+        cur = self.cn.cursor()
+        cur.execute("SELECT TOP 1 server_received, CAST(server_received AT TIME ZONE 'UTC' "
+                    "AT TIME ZONE 'W. Europe Standard Time' AS datetime2) "
+                    "FROM status_log ORDER BY id DESC")
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            self.skipTest("no status_log rows")
+        utc, berlin = row[0], row[1]
+        self.assertNotEqual(utc, berlin)
+        self.assertIn((berlin - utc).total_seconds() / 60.0, (60.0, 120.0),
+                      "Berlin offset must be +60 (CET) or +120 (CEST)")
 
     def test_open_shift_duration_matches_the_berlin_clock(self):
         cur = self.cn.cursor()

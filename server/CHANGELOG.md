@@ -56,6 +56,37 @@ for those rows by 2 h; it does not remove the stuck "ongoing".
 See `documentation/TIMEZONE_FIX_2026-10-12.md`.
 
 
+### Changed: every time the user sees is now Europe/Berlin (ZADATAK 2)
+
+The database keeps UTC — `server_received`, `manual_actions.performed_at`,
+`emergency_acked_at`, `agents.created_at/updated_at` are unchanged on write.
+Only the way out is converted, with the same `'W. Europe Standard Time'`
+expression, so there is exactly one conversion implementation:
+
+- **History** (`/api/history`) and its CSV export: `server_received` and
+  `emergency_acked_at`; the `date` filter is now a Berlin calendar day.
+- **Audit Log** (`/api/audit-log`): `performed_at` — the "who changed what, and
+  when" column.
+- **Agents CSV export**: `Created / Erstellt` and `Updated / Aktualisiert`.
+- **Default date filters**: `_iso_week_bounds()` (Shift Summary, Worked Report),
+  the 30-day Logout Audit window and the WIC Attendance default now come from
+  `berlin_today()`, which reads the Berlin day out of SQL Server instead of the
+  process-local clock, so a default range can never disagree with the Berlin days
+  the reports are grouped by. `/api/today-holiday` and the Worked Report file
+  name follow the same date.
+
+Mechanism: the SQL selects `<berlin expression> AS <field>__berlin` next to the
+untouched column, and `_berlin_display()` swaps them. The API column set is
+unchanged and no SQL name is duplicated, so `ORDER BY` stays unambiguous.
+
+Verified on the clone and on live (`verify_task2.py`, 13/13): for the rows the API
+returned, the value was recomputed in SQL with the same expression and matched
+string for string (DST-safe by construction), the October offset was exactly
++120 min, the history day filter returned only rows of that Berlin day, and the
+default ranges ended on the Berlin day. Tests extended to 13 in
+`tests/test_timezone_berlin.py`.
+
+
 ## 2026-06-23
 
 ### Fixed: WebSocket reconnect loop (server.py lines 917–935)

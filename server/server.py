@@ -106,6 +106,20 @@ def _berlin_display(rows: list, *fields: str) -> list:
     return rows
 
 
+def berlin_today() -> _date:
+    """Today's date in Europe/Berlin, taken from SQL Server.
+
+    The database clock is UTC, so the report days the user picks must be
+    Berlin days. Reading the date from the database also keeps the default
+    filters correct if the server process ever runs outside Europe/Berlin,
+    and it cannot drift from the Berlin clock the queries themselves use.
+    """
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT " + BERLIN_NOW_DATE_SQL)
+    d = cur.fetchone()[0]; conn.close()
+    return _date(d.year, d.month, d.day)
+
+
 # ---------------------------------------------------------------------------
 # Session Tokens (HMAC-signed, 8h TTL — dashboard uses these, kiosk uses master key)
 # ---------------------------------------------------------------------------
@@ -200,11 +214,24 @@ def db_get_current_status() -> list:
 
 def db_get_history(filter_date, filter_status) -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = "SELECT * FROM status_log WHERE 1=1"; p = []
-    if filter_date: q += " AND CAST(server_received AS DATE)=?"; p.append(filter_date)
+    # server_received and emergency_acked_at are server instants and stay UTC
+    # in the database; the history view and its CSV export show them as
+    # Europe/Berlin wall clock. The __berlin twins sit next to the untouched
+    # columns, so the column set is unchanged and ORDER BY stays unambiguous.
+    q = ("SELECT *, "
+         + berlin_from_utc_sql("server_received") + " AS server_received__berlin, "
+         + berlin_from_utc_sql("emergency_acked_at") + " AS emergency_acked_at__berlin "
+         "FROM status_log WHERE 1=1")
+    p = []
+    if filter_date:
+        # the filter the user picks is a Europe/Berlin calendar day
+        q += " AND CAST(" + berlin_from_utc_sql("server_received") + " AS DATE)=?"
+        p.append(filter_date)
     if filter_status: q += " AND status=?"; p.append(filter_status)
     q += " ORDER BY server_received DESC"
-    cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+    cur.execute(q, *p)
+    rows = _berlin_display(_rows(cur), "server_received", "emergency_acked_at")
+    conn.close(); return rows
 
 def db_get_stats() -> dict:
     conn = get_conn(); cur = conn.cursor()
@@ -212,8 +239,12 @@ def db_get_stats() -> dict:
     stats = {r[0]:r[1] for r in cur.fetchall()}; conn.close(); return stats
 
 def _iso_week_bounds() -> tuple:
-    """Return (monday_iso, today_iso) using ISO week convention (Monday=0)."""
-    today = _date.today()
+    """Return (monday_iso, today_iso) using ISO week convention (Monday=0).
+
+    "Today" is the Europe/Berlin day (berlin_today()), so the default range
+    matches the Berlin days the reports are grouped by.
+    """
+    today = berlin_today()
     monday = today - timedelta(days=today.weekday())
     return monday.isoformat(), today.isoformat()
 
@@ -592,20 +623,30 @@ def db_get_teams() -> list:
 
 def db_get_agents(filter_tl=None, active_only=True) -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = "SELECT * FROM agents WHERE 1=1"
+    # created_at / updated_at are server instants stored in UTC; they are the
+    # "Created / Updated" columns of the agents CSV export -> Europe/Berlin.
+    q = ("SELECT *, "
+         + berlin_from_utc_sql("created_at") + " AS created_at__berlin, "
+         + berlin_from_utc_sql("updated_at") + " AS updated_at__berlin "
+         "FROM agents WHERE 1=1")
     p = []
     if active_only: q += " AND active=1"
     if filter_tl: q += " AND team_leader=?"; p.append(filter_tl)
     q += " ORDER BY full_name"
-    cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+    cur.execute(q, *p)
+    rows = _berlin_display(_rows(cur), "created_at", "updated_at")
+    conn.close(); return rows
 
 def db_get_audit_log() -> list:
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("""SELECT ma.*, a.full_name AS agent_full_name
-                   FROM manual_actions ma
-                   JOIN agents a ON ma.agent_id=a.id
-                   ORDER BY ma.performed_at DESC""")
-    rows = _rows(cur); conn.close(); return rows
+    # performed_at is a server instant stored in UTC and is the "who changed
+    # what, and when" column the Audit Log shows -> Europe/Berlin on the way out.
+    cur.execute("SELECT ma.*, a.full_name AS agent_full_name, "
+                + berlin_from_utc_sql("ma.performed_at") + " AS performed_at__berlin "
+                "FROM manual_actions ma JOIN agents a ON ma.agent_id=a.id "
+                "ORDER BY ma.performed_at DESC")
+    rows = _berlin_display(_rows(cur), "performed_at")
+    conn.close(); return rows
 
 # ---------------------------------------------------------------------------
 # WIC Centers
@@ -1593,9 +1634,10 @@ async def get_agent_location_options(agent_id: int = Query(...)):
 @app.get("/api/today-holiday")
 async def get_today_holiday():
     import urllib.request, json as _json
-    today = datetime.today().strftime("%Y-%m-%d")
+    _today = berlin_today()
+    today = _today.isoformat()
     try:
-        year = datetime.today().year
+        year = _today.year
         def _fetch():
             # TEST FENCE: this is a server-side call into the Pulse backend, which
             # reads the LIVE Pulse database. It must be redirectable or a test
@@ -1700,7 +1742,7 @@ async def export_worked_report_xlsx(lang: str = Query('de')):
     for row in detail:
         ws2.append([row[0], row[1] or "", row[2] or "", row[3], row[4], row[5]])
     out = io.BytesIO(); wb.save(out); out.seek(0)
-    fn = f"Worked_Report_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    fn = f"Worked_Report_{berlin_today().isoformat()}.xlsx"
     return StreamingResponse(out,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={fn}"})
@@ -1757,8 +1799,9 @@ async def get_logout_audit(
     date_to:   Optional[str] = Query(None),
     type:      str           = Query('all'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
     return SEC.tl_filter(request, db_get_logout_audit(date_from or thirty_ago, date_to or today, type))
 
 @app.get("/api/logout-audit/csv", dependencies=[Depends(verify_api_key)])
@@ -1768,8 +1811,9 @@ async def export_logout_audit_csv(
     type:      str           = Query('all'),
     lang:      str           = Query('de'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
     rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
     is_de = lang == 'de'
     _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
@@ -1805,8 +1849,9 @@ async def export_logout_audit_xlsx(
     type:      str           = Query('all'),
     lang:      str           = Query('de'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
     rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
     is_de = lang == 'de'
     _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
