@@ -54,6 +54,59 @@ SENDER_PASS   = cfg["Email"].get("sender_password", "")
 RECIP_EMAIL   = cfg["Email"].get("recipient_email", "")
 
 # ---------------------------------------------------------------------------
+# Time zone — agent_timestamp is Europe/Berlin, the SQL clock is UTC (fix 2026-10-12)
+# ---------------------------------------------------------------------------
+# The kiosk writes status_log.agent_timestamp as the agent PC's LOCAL wall clock
+# (Europe/Berlin). This SQL Server instance runs on a UTC clock, so GETDATE(),
+# SYSDATETIME() and status_log.server_received (DEFAULT GETDATE()) are plain UTC
+# values with no offset attached. Comparing the two clocks directly shifted every
+# duration and every "today" test by the Berlin UTC offset (+2 h in CEST, +1 h in
+# CET): a running shift showed "-2h 11m" instead of "0h 49m", and between 00:00
+# and 02:00 Berlin the "today" queries still looked at the previous UTC day.
+#
+# BERLIN_NOW_SQL is the current instant as Europe/Berlin wall clock, so it is
+# directly comparable with agent_timestamp. It goes through
+# 'W. Europe Standard Time' (the Windows id for Europe/Berlin), which carries the
+# CET/CEST rule, so summer time is applied by SQL Server and never by hand.
+# SYSUTCDATETIME() is used as the source on purpose: the instance's own time zone
+# then does not matter and this stays correct if that clock is ever changed.
+# The OS time zone, the SQL Server time zone and every existing row stay as they
+# are — only the comparison in the queries changes.
+BERLIN_TZ_SQL       = "'W. Europe Standard Time'"
+BERLIN_NOW_SQL      = ("CAST(SYSUTCDATETIME() AT TIME ZONE 'UTC' "
+                       "AT TIME ZONE 'W. Europe Standard Time' AS datetime2)")
+BERLIN_NOW_DATE_SQL = "CAST(" + BERLIN_NOW_SQL + " AS DATE)"
+
+
+def berlin_from_utc_sql(col: str) -> str:
+    """SQL fragment: a UTC datetime2 column shown as Europe/Berlin wall clock.
+
+    server_received, manual_actions.performed_at, emergency_acked_at and the
+    agents timestamps are server instants and stay UTC in the database; only what
+    the user sees is converted on the way out.
+    """
+    return ("CAST(CAST({c} AS datetime2) AT TIME ZONE 'UTC' "
+            "AT TIME ZONE 'W. Europe Standard Time' AS datetime2)").format(c=col)
+
+
+def _berlin_display(rows: list, *fields: str) -> list:
+    """Swap each UTC field for the Europe/Berlin twin the same query computed.
+
+    The SQL that produced `rows` selects
+    ``berlin_from_utc_sql(f) AS <f>__berlin`` next to the untouched ``<f>``, so
+    the column set the API exposes is unchanged and no SQL column name is
+    duplicated (which would make ORDER BY ambiguous). A field that is NULL or was
+    not selected keeps its original value.
+    """
+    for r in rows:
+        for f in fields:
+            v = r.pop(f + "__berlin", None)
+            if v is not None:
+                r[f] = v
+    return rows
+
+
+# ---------------------------------------------------------------------------
 # Session Tokens (HMAC-signed, 8h TTL — dashboard uses these, kiosk uses master key)
 # ---------------------------------------------------------------------------
 SESSION_TTL = 28800  # 8 hours
@@ -173,9 +226,10 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None, fi
                ar.agent_group AS agent_group,
                s.work_date, s.shift_start, s.shift_end,
                -- GRC fix (2026-09-15): vw_shift_summary.duration_minutes already correctly
-               -- extends an ongoing (not-yet-closed) shift to GETDATE() for its last
+               -- extends an ongoing (not-yet-closed) shift to the current Europe/Berlin
+               -- wall clock (BERLIN_NOW_SQL) for its last
                -- segment only. The previous override below recomputed
-               -- DATEDIFF(shift_start, GETDATE()) from the day's FIRST ON_SHIFT, which
+               -- DATEDIFF(shift_start, <now>) from the day's FIRST ON_SHIFT, which
                -- reintroduced the same duplicate-ON_SHIFT merge bug for open shifts.
                s.duration_minutes AS duration_minutes,
                s.was_auto_logout,
@@ -246,7 +300,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None, fi
 
 def db_get_logout_audit(date_from: str, date_to: str, type_filter: str = 'all') -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = """
+    q = f"""
         WITH arrivals AS (
             SELECT
                 sl.agent_id,
@@ -323,7 +377,7 @@ def db_get_logout_audit(date_from: str, date_to: str, type_filter: str = 'all') 
             ORDER BY d.agent_timestamp ASC, d.id ASC
         ) dep
         WHERE dep.departure_ts IS NOT NULL
-           OR ar.shift_date < CAST(GETDATE() AS DATE)
+           OR ar.shift_date < {BERLIN_NOW_DATE_SQL}
         ORDER BY ar.shift_date DESC, ar.full_name
     """
     cur.execute(q, date_from, date_to)
@@ -399,9 +453,9 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
                             ELSE DATEDIFF(MINUTE, ar.arrival_ts, de.departure_ts)
                                  - ISNULL(pa.pause_minutes, 0) END
                    ELSE
-                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, {BERLIN_NOW_SQL})
                                  - ISNULL(pa.pause_minutes, 0) < 0 THEN 0
-                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, {BERLIN_NOW_SQL})
                                  - ISNULL(pa.pause_minutes, 0) END
                END AS worked_minutes
         FROM arrivals ar
@@ -428,7 +482,7 @@ def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> li
         d = "CAST(? AS DATE)"
         dp = [filter_date] * 3
     else:
-        d = "CAST(GETDATE() AS DATE)"
+        d = BERLIN_NOW_DATE_SQL
         dp = []
     # FIX (duplicate rows, 2026-10-06): every status_log event is resolved to exactly
     # ONE agent inside daily_events (by agent_id when the client sent one, otherwise by
@@ -514,18 +568,18 @@ def db_get_shift_status(username: str) -> dict:
     duplicate ON_SHIFT, and can base the 9h AUTO_LOGOUT timer on the real shift start."""
     conn = get_conn(); cur = conn.cursor()
     cur.execute(
-        """SELECT TOP 1 status, agent_timestamp
+        f"""SELECT TOP 1 status, agent_timestamp
            FROM status_log
-           WHERE agent_username=? AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+           WHERE agent_username=? AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
            ORDER BY agent_timestamp DESC, id DESC""", username)
     last = cur.fetchone()
     is_open = bool(last) and last[0] not in ("OFF", "AUTO_LOGOUT")
     shift_start = None
     if is_open:
         cur.execute(
-            """SELECT MIN(agent_timestamp) FROM status_log
+            f"""SELECT MIN(agent_timestamp) FROM status_log
                WHERE agent_username=? AND status='ON_SHIFT'
-               AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)""", username)
+               AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}""", username)
         row = cur.fetchone()
         shift_start = str(row[0]) if row and row[0] else None
     conn.close()
@@ -634,12 +688,12 @@ def db_get_wic_agents() -> list:
     has_wic_col = cur.fetchone()[0] > 0
     if has_wic_col:
         actual_sel = "last_on.wic_center_id AS actual_wic_center_id, ISNULL(last_on.work_location,'') AS actual_work_location"
-        actual_join = """
+        actual_join = f"""
         LEFT JOIN (
             SELECT agent_id, wic_center_id, work_location,
                    ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
             FROM status_log
-            WHERE status='ON_SHIFT' AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            WHERE status='ON_SHIFT' AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
         ) last_on ON a.id=last_on.agent_id AND last_on.rn=1"""
     else:
         actual_sel = "NULL AS actual_wic_center_id, '' AS actual_work_location"
@@ -661,20 +715,20 @@ def db_get_wic_agents() -> list:
         LEFT JOIN (
             SELECT agent_id, MIN(agent_timestamp) AS agent_timestamp
             FROM status_log WHERE status='ON_SHIFT'
-            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
             GROUP BY agent_id
         ) first_on ON a.id=first_on.agent_id
         LEFT JOIN (
             SELECT agent_id, MAX(agent_timestamp) AS agent_timestamp
             FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
-            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
             GROUP BY agent_id
         ) last_off ON a.id=last_off.agent_id
         LEFT JOIN (
             SELECT agent_id, status,
                    ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
             FROM status_log
-            WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            WHERE CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
         ) last_ev ON a.id=last_ev.agent_id AND last_ev.rn=1
         {actual_join}
         LEFT JOIN (
@@ -684,7 +738,7 @@ def db_get_wic_agents() -> list:
                 SELECT agent_id, agent_timestamp,
                        LEAD(agent_timestamp) OVER (PARTITION BY agent_id ORDER BY agent_timestamp) AS next_ts
                 FROM status_log
-                WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE) AND status='PAUSE'
+                WHERE CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL} AND status='PAUSE'
             ) p WHERE next_ts IS NOT NULL
             GROUP BY agent_id
         ) pause_calc ON a.id=pause_calc.agent_id
@@ -1590,32 +1644,32 @@ async def export_wic_coverage_xlsx(date: str = Query(...), wic_id: int = Query(.
 async def export_worked_report_xlsx(lang: str = Query('de')):
     from openpyxl.styles import Font
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("""
+    cur.execute(f"""
         SELECT
-          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= CAST(GETDATE() AS DATE)
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= {BERLIN_NOW_DATE_SQL}
                               THEN agent_username END),
-          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-7,{BERLIN_NOW_DATE_SQL})
                               THEN agent_username END),
           COUNT(DISTINCT agent_username)
         FROM status_log
         WHERE status='ON_SHIFT'
-        AND TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+        AND TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-14,{BERLIN_NOW_DATE_SQL})
     """)
     r = cur.fetchone()
     today_n, d7_n, d14_n = r[0], r[1], r[2]
-    cur.execute("""
+    cur.execute(f"""
         SELECT sl.agent_username,
                MAX(COALESCE(a.full_name, sl.agent_username)) AS full_name,
                MAX(COALESCE(a.team_leader, '')) AS team_leader,
-               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= CAST(GETDATE() AS DATE)
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= {BERLIN_NOW_DATE_SQL}
                                    THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
-               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-7,{BERLIN_NOW_DATE_SQL})
                                    THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
                COUNT(DISTINCT CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE))
         FROM status_log sl
         LEFT JOIN agents a ON (sl.agent_username = a.windows_username OR sl.agent_id = a.id)
         WHERE sl.status='ON_SHIFT'
-        AND TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+        AND TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-14,{BERLIN_NOW_DATE_SQL})
         GROUP BY sl.agent_username
         ORDER BY sl.agent_username
     """)

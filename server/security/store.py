@@ -34,6 +34,16 @@ def _utcnow() -> datetime:
     return datetime.now(timezone.utc).replace(tzinfo=None)
 
 
+# Time zone (fix 2026-10-12): status_log.agent_timestamp is the kiosk's
+# Europe/Berlin wall clock, while this SQL Server instance runs on a UTC clock,
+# so SYSDATETIME() is UTC. Comparing the two directly shifted "shifts started in
+# the last N minutes" by the Berlin offset (+2 h CEST), so the concurrent-session
+# check looked at a window that was two hours off. This is the same expression
+# server.py uses (BERLIN_NOW_SQL); the stored rows stay untouched.
+BERLIN_NOW_SQL = ("CAST(SYSUTCDATETIME() AT TIME ZONE 'UTC' "
+                  "AT TIME ZONE 'W. Europe Standard Time' AS datetime2)")
+
+
 class SecurityStore:
     def __init__(self, get_conn, log, *, flush_interval: float = 5.0,
                  flush_threshold: int = 500, max_buffer: int = 20_000,
@@ -424,11 +434,11 @@ class SecurityStore:
             conn = self._get_conn()
             cur = conn.cursor()
             cur.execute(
-                """SELECT DISTINCT agent_hostname
+                f"""SELECT DISTINCT agent_hostname
                      FROM status_log
                     WHERE agent_username = ?
                       AND status = 'ON_SHIFT'
-                      AND agent_timestamp >= DATEADD(MINUTE, -?, SYSDATETIME())
+                      AND agent_timestamp >= DATEADD(MINUTE, -?, {BERLIN_NOW_SQL})
                       AND NOT EXISTS (
                             SELECT 1 FROM status_log c
                              WHERE c.agent_username = status_log.agent_username
@@ -438,7 +448,7 @@ class SecurityStore:
                                -- subquery scanned the agent's ENTIRE history on
                                -- every ON_SHIFT. 60 kiosks do that at once at
                                -- shift start.
-                               AND c.agent_timestamp >= DATEADD(MINUTE, -?, SYSDATETIME()))""",
+                               AND c.agent_timestamp >= DATEADD(MINUTE, -?, {BERLIN_NOW_SQL}))""",
                 username, since_minutes, since_minutes)
             rows = cur.fetchall()
             conn.close()
