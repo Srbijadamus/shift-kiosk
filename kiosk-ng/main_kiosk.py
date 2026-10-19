@@ -120,9 +120,9 @@ STRINGS = {
         "btn_home_office":           "Virtueller WIC-Support",
         # Server-driven location dialog (new)
         "loc_error_title":           "Anmeldefehler",
-        "loc_error_unknown":         "Dieser Computer ist nicht im System registriert.\nBitte wenden Sie sich an Ihren Vorgesetzten.",
+        "loc_error_unknown":         "Ihr Benutzer {kid} ist nicht im Kiosk-System hinterlegt. Bitte wenden Sie sich an Ihren Vorgesetzten.",
         "loc_error_server":          "Server nicht erreichbar. Bitte Verbindung prüfen.",
-        "loc_error_conn":            "Verbindung zum Server fehlgeschlagen.\nBitte erneut versuchen.",
+        "loc_error_conn":            "Das System ist gerade nicht erreichbar. Bitte in einigen Minuten erneut versuchen.",
         "loc_select_title":          "Standort wählen",
         "loc_select_prompt":         "Wo arbeiten Sie heute?",
         "loc_confirm_center_title":  "WIC-Zentrum bestätigen",
@@ -206,9 +206,9 @@ STRINGS = {
         "btn_home_office":           "Virtual WIC Support",
         # Server-driven location dialog (new)
         "loc_error_title":           "Login Error",
-        "loc_error_unknown":         "This computer is not registered in the system.\nPlease contact your supervisor.",
+        "loc_error_unknown":         "Your user {kid} is not registered in the kiosk system. Please contact your supervisor.",
         "loc_error_server":          "Server unreachable. Please check your connection.",
-        "loc_error_conn":            "Connection to server failed.\nPlease try again.",
+        "loc_error_conn":            "The system is currently unavailable. Please try again in a few minutes.",
         "loc_select_title":          "Select Location",
         "loc_select_prompt":         "Where are you working today?",
         "loc_confirm_center_title":  "Confirm WIC Center",
@@ -446,22 +446,17 @@ def _resolve_agent_identity():
     """Single lookup attempt. Returns 'ok', 'not_found', or 'error'."""
     global _agent_id
     try:
-        _aid = NGT.agent_lookup(USERNAME)
-        class _R:                      # keep the old control flow intact
-            status_code = 200 if _aid is not None else 404
-            @staticmethod
-            def json(): return {"agent_id": _aid}
-        r = _R()
-        if r.status_code == 200:
-            _agent_id = r.json().get("agent_id")
+        _aid, status = NGT.agent_lookup(USERNAME)
+        if status == 200:
+            _agent_id = _aid
             log(f"Identity resolved: {USERNAME} -> agent_id={_agent_id}")
             return "ok"
-        elif r.status_code == 404:
+        elif status == 404:
             log(f"Identity: username={USERNAME} not in agents table")
             _agent_id = None
             return "not_found"
         else:
-            log(f"Identity resolution: HTTP {r.status_code} for username={USERNAME}")
+            log(f"Identity resolution: HTTP {status} for username={USERNAME}")
             _agent_id = None
             return "error"
     except Exception as e:
@@ -732,7 +727,8 @@ def _ask_work_location_v2(parent):
 
     if _agent_id is None:
         if last_result == "not_found":
-            messagebox.showerror(t("loc_error_title"), t("loc_error_unknown"), parent=parent)
+            messagebox.showerror(t("loc_error_title"),
+                                 t("loc_error_unknown").format(kid=USERNAME), parent=parent)
         else:
             messagebox.showerror(t("loc_error_title"), t("loc_error_conn"), parent=parent)
         return None, None

@@ -43,7 +43,7 @@ class NgRuntimeTests(unittest.TestCase):
              patch.object(ngtransport, "_log") as logger:
             self.assertEqual(ngtransport.send_status({"status": "ON_SHIFT"}), (False, False))
             self.assertFalse(ngtransport.health())
-            self.assertIsNone(ngtransport.agent_lookup())
+            self.assertEqual(ngtransport.agent_lookup(), (None, 0))
             self.assertIsNone(ngtransport.shift_status())
             self.assertIsNone(ngtransport.location_options(1))
             self.assertEqual(ngtransport.today_holiday(), (False, ""))
@@ -240,6 +240,141 @@ class NgRuntimeTests(unittest.TestCase):
         self.assertIn("NGT.set_logger(log)", source)
         self.assertIn('"client_version": NGT.CLIENT_VERSION', source)
         self.assertIn("ShiftKioskNGMutex_v3", source)
+
+    def test_agent_lookup_distinguishes_not_found_from_server_error(self):
+        # Found via broker.
+        with patch.object(ngtransport, "_broker_call",
+                          return_value={"ok": True, "status": 200,
+                                        "body": {"agent_id": 42}}), \
+             patch.object(ngtransport, "_direct") as direct:
+            self.assertEqual(ngtransport.agent_lookup("G23290"), (42, 200))
+            direct.assert_not_called()
+        # Not in agents table (HTTP 404) via broker.
+        with patch.object(ngtransport, "_broker_call",
+                          return_value={"ok": False, "status": 404}), \
+             patch.object(ngtransport, "_direct") as direct:
+            self.assertEqual(ngtransport.agent_lookup("G23290"), (None, 404))
+            direct.assert_not_called()
+        # Upstream unreachable (status 0) via broker.
+        with patch.object(ngtransport, "_broker_call",
+                          return_value={"ok": False, "status": 0}), \
+             patch.object(ngtransport, "_direct") as direct:
+            self.assertEqual(ngtransport.agent_lookup("G23290"), (None, 0))
+            direct.assert_not_called()
+        # Broker unreachable -> legacy direct returns 404.
+        with patch.object(ngtransport, "_broker_call", return_value=None), \
+             patch.object(ngtransport, "_direct", return_value=(404, None)):
+            self.assertEqual(ngtransport.agent_lookup("G23290"), (None, 404))
+        # Broker unreachable -> legacy direct connection error.
+        with patch.object(ngtransport, "_broker_call", return_value=None), \
+             patch.object(ngtransport, "_direct", return_value=(0, "connection refused")):
+            self.assertEqual(ngtransport.agent_lookup("G23290"), (None, 0))
+
+    def test_resolve_agent_identity_maps_status_to_result(self):
+        tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == "_resolve_agent_identity")
+        logs = []
+
+        def run(return_value=None, side_effect=None):
+            ngt = MagicMock()
+            ngt.agent_lookup = MagicMock(return_value=return_value,
+                                         side_effect=side_effect)
+            namespace = {"NGT": ngt, "USERNAME": "G23290",
+                         "log": logs.append, "_agent_id": None}
+            exec(compile(ast.Module(body=[function], type_ignores=[]),
+                         "<resolve_identity>", "exec"), namespace)
+            return namespace
+
+        ns = run(return_value=(42, 200))
+        self.assertEqual(ns["_resolve_agent_identity"](), "ok")
+        self.assertEqual(ns["_agent_id"], 42)
+
+        ns = run(return_value=(None, 404))
+        self.assertEqual(ns["_resolve_agent_identity"](), "not_found")
+        self.assertIsNone(ns["_agent_id"])
+
+        ns = run(return_value=(None, 0))
+        self.assertEqual(ns["_resolve_agent_identity"](), "error")
+        self.assertIsNone(ns["_agent_id"])
+
+        ns = run(return_value=(None, 500))
+        self.assertEqual(ns["_resolve_agent_identity"](), "error")
+
+        ns = run(side_effect=Exception("boom"))
+        self.assertEqual(ns["_resolve_agent_identity"](), "error")
+        self.assertTrue(any("Identity resolution error" in m for m in logs))
+
+    def test_loc_error_strings_are_separated(self):
+        tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
+        strings = next(node for node in tree.body
+                       if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "STRINGS"
+                               for t in node.targets))
+        STRINGS = ast.literal_eval(strings.value)
+        self.assertEqual(
+            STRINGS["de"]["loc_error_unknown"],
+            "Ihr Benutzer {kid} ist nicht im Kiosk-System hinterlegt. Bitte wenden Sie sich an Ihren Vorgesetzten.")
+        self.assertEqual(
+            STRINGS["de"]["loc_error_conn"],
+            "Das System ist gerade nicht erreichbar. Bitte in einigen Minuten erneut versuchen.")
+        self.assertEqual(
+            STRINGS["en"]["loc_error_unknown"],
+            "Your user {kid} is not registered in the kiosk system. Please contact your supervisor.")
+        self.assertEqual(
+            STRINGS["en"]["loc_error_conn"],
+            "The system is currently unavailable. Please try again in a few minutes.")
+        # The old single message must no longer be reachable in either language.
+        for lang in ("de", "en"):
+            self.assertNotIn("Dieser Computer ist nicht im System registriert",
+                             STRINGS[lang]["loc_error_unknown"])
+            self.assertNotIn("This computer is not registered in the system",
+                             STRINGS[lang]["loc_error_unknown"])
+
+    def test_work_location_dialog_shows_correct_error_for_each_case(self):
+        tree = ast.parse((CLIENT / "main_kiosk.py").read_text(encoding="utf-8"))
+        function = next(node for node in tree.body
+                        if isinstance(node, ast.FunctionDef)
+                        and node.name == "_ask_work_location_v2")
+        strings = next(node for node in tree.body
+                       if isinstance(node, ast.Assign)
+                       and any(isinstance(t, ast.Name) and t.id == "STRINGS"
+                               for t in node.targets))
+        STRINGS = ast.literal_eval(strings.value)
+
+        def run(last_results):
+            messagebox = MagicMock()
+            namespace = {
+                "NGT": ngtransport,
+                "USERNAME": "G23290",
+                "parent": "parent",
+                "messagebox": messagebox,
+                "t": lambda key: STRINGS["de"].get(key, f"[{key}]"),
+                "log": MagicMock(),
+                "time": MagicMock(),
+                "_agent_id": None,
+                "_resolve_agent_identity": MagicMock(side_effect=last_results),
+            }
+            exec(compile(ast.Module(body=[function], type_ignores=[]),
+                         "<ask_work_location_v2>", "exec"), namespace)
+            return namespace["_ask_work_location_v2"]("parent"), messagebox
+
+        # Case (a): agent not in the agents table.
+        result, messagebox = run(["not_found"])
+        self.assertEqual(result, (None, None))
+        self.assertEqual(messagebox.showerror.call_args.args[0], "Anmeldefehler")
+        self.assertEqual(
+            messagebox.showerror.call_args.args[1],
+            "Ihr Benutzer G23290 ist nicht im Kiosk-System hinterlegt. Bitte wenden Sie sich an Ihren Vorgesetzten.")
+
+        # Case (b): server/Pulse unreachable (identity lookup keeps failing).
+        result, messagebox = run(["error", "error", "error"])
+        self.assertEqual(result, (None, None))
+        self.assertEqual(messagebox.showerror.call_args.args[0], "Anmeldefehler")
+        self.assertEqual(
+            messagebox.showerror.call_args.args[1],
+            "Das System ist gerade nicht erreichbar. Bitte in einigen Minuten erneut versuchen.")
 
 
 if __name__ == "__main__":

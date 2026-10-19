@@ -214,13 +214,25 @@ def send_status(payload: dict) -> tuple[bool, bool]:
 
 
 def agent_lookup(username: str | None = None):
+    """Resolve a Windows username to an agent_id.
+
+    Returns (agent_id, http_status):
+      * (int, 200)   — found
+      * (None, 404)  — username not in the agents table
+      * (None, 0)    — server/broker unreachable or transport error
+      * (None, N)    — any other upstream HTTP error
+    """
     username = username or USERNAME
     r = _broker_call({"op": "get", "path": "/api/agent-lookup",
                       "params": {"username": username}})
     if r is not None:
-        return (r.get("body") or {}).get("agent_id") if r.get("ok") else None
+        status = int(r.get("status") or 0)
+        agent_id = (r.get("body") or {}).get("agent_id") if r.get("ok") else None
+        return agent_id, status
     st, body = _direct("GET", "/api/agent-lookup", params={"username": username})
-    return (body or {}).get("agent_id") if st == 200 and isinstance(body, dict) else None
+    if st == 200 and isinstance(body, dict):
+        return body.get("agent_id"), st
+    return None, st
 
 
 def shift_status(username: str | None = None):
