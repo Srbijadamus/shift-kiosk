@@ -258,8 +258,31 @@ $operatorSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
 Set-PackageAcl $out $operatorSid
 foreach ($item in Get-ChildItem -LiteralPath $out -Recurse -Force) { Set-PackageAcl $item.FullName $operatorSid }
 
+# --- Keep the latest package in PAKETI\_POSLEDNJI\<Hostname> (same folder name, so the
+#     install command stays identical). _POSLEDNJI is not a package: it is never written
+#     to SPISAK and the "package already exists" check never sees it (a hostname cannot
+#     contain an underscore). It keeps PAKETI's own (open) ACL; the copied package keeps
+#     its restricted ACL so the device token stays SYSTEM/Administrators-only. ---
+$lastDir = Join-Path 'C:\ShiftKiosk\PAKETI' '_POSLEDNJI'
+$lastHost = Join-Path $lastDir $Hostname
+if (Test-Path -LiteralPath $lastDir) {
+    if ((Get-Item -LiteralPath $lastDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw '_POSLEDNJI is a junction/link; refusing changes.'
+    }
+    foreach ($item in @(Get-ChildItem -LiteralPath $lastDir -Force)) {
+        Remove-Item -LiteralPath $item.FullName -Recurse -Force
+    }
+} else {
+    New-Item -ItemType Directory -Path $lastDir -Force | Out-Null
+}
+Copy-Item -LiteralPath $out -Destination $lastHost -Recurse -Force
+foreach ($item in @(Get-Item -LiteralPath $lastHost -Force) + @(Get-ChildItem -LiteralPath $lastHost -Recurse -Force)) {
+    Set-PackageAcl $item.FullName $operatorSid
+}
+
 $hasToken = Test-Path -LiteralPath $tokenFile -PathType Leaf
 Write-Host "Package: $out (database: $database, new enrollment: $enrolled)"
+Write-Host "  Latest copy kept at: C:\ShiftKiosk\PAKETI\_POSLEDNJI\$Hostname"
 if ($hasToken) {
     Write-Host '  Contains this host''s device token: first install or replacement of the old kiosk.'
 } else {

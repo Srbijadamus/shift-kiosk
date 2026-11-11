@@ -208,6 +208,7 @@ try {
     }
 
     Write-Host ''
+    Write-Host "Najnoviji paket je i u: C:\ShiftKiosk\PAKETI\_POSLEDNJI\$name (prvi folder u listi)" -ForegroundColor Green
     Write-Host "GOTOVO. Paket za $name je spreman." -ForegroundColor Green
     Write-Host "  1. Prebaci folder $packageDir na racunar $name - bilo gde gde ima pisanje"
     Write-Host '     (npr. u Downloads tog korisnika). Putanja nije bitna.'

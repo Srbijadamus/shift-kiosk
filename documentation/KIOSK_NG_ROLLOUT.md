@@ -37,6 +37,9 @@ Stara istorija pilota (Prepare/Audit/Retire, laptop testovi, evidencija):
    Nijedan fajl paketa ne sadrži legacy ključ; u `config.ini` je `legacy_fallback = false` i
    nema `api_key`. Dupli uređaj nije moguć: server odbija upis ako za to ime već postoji
    aktivan uređaj (provera i upis su jedna atomska naredba).
+   Posle svakog uspešno napravljenog ili osveženog paketa, njegova kopija se drži i u
+   `C:\ShiftKiosk\PAKETI\_POSLEDNJI\<HOST>` (uvek najnoviji paket, prvi folder u listi);
+   `_POSLEDNJI` nije paket i ne upisuje se u SPISAK.
 
 2. **Prebaci ceo folder** (TeamViewer ili bilo koji drugi način) na ciljni računar bilo
    gde gde operater ima pravo pisanja (npr. u `Downloads` profila tog korisnika). Putanja
