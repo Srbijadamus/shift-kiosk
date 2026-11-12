@@ -76,6 +76,31 @@ Set-ExecutionPolicy -Scope Process Bypass
 
 ---
 
+### 5. Agent sync (Pulse -> ShiftKioskDB)
+
+`ShiftKioskDB.agents` is a **copy** of the Pulse employee list; nothing synchronises it
+automatically. The historical sync (`C:\GSDDashboard_secure\sync_shiftkiosk_agents.ps1`)
+used a hand-maintained list of 118 rows, so a new employee never reached the kiosk.
+
+The supported sync lives here and reads Pulse **read-only**:
+
+```powershell
+python C:\ShiftKiosk_secure\scripts\sync_agents_from_pulse.py --dry-run   # plan only
+python C:\ShiftKiosk_secure\scripts\sync_agents_from_pulse.py             # apply, one transaction
+```
+
+* source `GSDDashboard.dbo.Employees` (read-only) -> target `ShiftKioskDB.dbo.agents`
+* an employee **without a KID** is inserted with `windows_username = employee_id`
+* a kiosk row is matched by `employee_id`, then `primary_kid`, then `windows_username` - never by name
+* a legacy row superseded by a current active Pulse record is left untouched
+* a departed employee is deactivated (`active=0`), never deleted, so attendance history survives
+* `--kiosk-from <snapshot.tsv>` plans against a snapshot instead of the live table
+
+Offline regression (no database): `python -m unittest discover -s tests -p "test_sync_agents_plan.py"`
+
+The kiosk server is not involved, so no server restart or deploy is required.
+
+---
 ## Configuration
 
 ### Server (`server/server_config.ini`)

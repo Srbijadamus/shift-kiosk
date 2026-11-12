@@ -18,17 +18,19 @@ device token. U paketu nema legacy kljuca. Ne ispisuj token ni konfiguracije.
    sqlcmd -S .\SQLEXPRESS -b -i C:\ShiftKiosk_secure\tools\backup_live_db.sql -v DbName="ShiftKioskDB"
 
 1. TeamViewer (ili bilo koji drugi nacin): prebaci CEO folder
-   C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar bilo gde gde operater ima
-   pravo pisanja (npr. u Downloads profila tog korisnika, npr.
-   C:\Users\<korisnik>\Downloads\<HOST>). Putanja nije bitna; radi i iz
-   OneDrive foldera i iz putanje sa razmacima. Bitno je samo da
+   C:\ShiftKiosk\PAKETI\<HOST> na ciljni racunar u Downloads tog korisnika
+   (npr. C:\Users\<korisnik>\Downloads\<HOST>). Komanda ispod trazi paket
+   tacno tamo, pa ga tamo i ostavi; nista se ne zamenjuje. Bitno je da
    install_kiosk.bat postoji u tom folderu.
 
 2. Na ciljnom racunaru, administratorski Windows PowerShell 5.1, pokreni
-   install_kiosk.bat iz foldera u koji je prebacen (putanja zavisi od toga
-   gde je operater spustio folder):
+   ovu gotovu komandu (paket mora biti u Downloads-u tog korisnika):
 
-   & "<putanja do foldera sa paketom>\install_kiosk.bat"
+   & (Get-ChildItem "C:\Users\*\Downloads\$env:COMPUTERNAME\install_kiosk.bat").FullName
+
+   Komanda sama nadje paket u Downloads-u (folder se zove kao racunar);
+   nista se ne zamenjuje. Ako paketa nema u Downloads-u, PowerShell prijavi
+   gresku; sam installer proverava da je paket potpun.
 
    Podsetnik: pre testa, korisnik tog racunara mora vec da postoji kao
    aktivan agent (Dashboard Import/Admin) - u suprotnom kiosk javlja

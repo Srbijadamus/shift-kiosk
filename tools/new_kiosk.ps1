@@ -6,6 +6,7 @@
     Tacno jedno ime racunara po pokretanju. Pre bilo kakve izmene proverava ime,
     postojeci paket i postojeci aktivni uredjaj; zatim svez backup, upis uredjaja
     (device token za taj racunar), paket bez legacy kljuca i dopuna SPISAK.txt/csv.
+    Gotova komanda za operatera je kratka (jedan red) i alat je sam stavi u clipboard.
     Kljucevi i tokeni se nikad ne ispisuju.
     -TestDatabase: samo za testiranje (ShiftKioskTest preko SHIFTKIOSK_* promenljivih),
     bez backup-a i bez izmene spiska.
@@ -58,6 +59,14 @@ function Get-ValidHostname([string] $Raw) {
 
 function Write-Ok([string] $Text) { Write-Host $Text -ForegroundColor Green }
 
+# Gotova komanda za operatera: kratka, u jednom redu (staje u sirinu konzole).
+# Ime paketa je vec unutra - nema mesta za zamenu. Provera "nema fajla / ima ih
+# vise" je izostavljena: sam install_kiosk.bat proverava da je paket potpun, a ako
+# fajla nema, PowerShell na ciljnom racunaru prijavi gresku.
+function Get-InstallCommand([string] $HostName) {
+    return '& (Get-ChildItem ''C:\Users\*\Downloads\' + $HostName + '\install_kiosk.bat'').FullName'
+}
+
 $exitCode = 0
 try {
     $principal = [Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()
@@ -72,6 +81,13 @@ try {
     }
     $name = Get-ValidHostname $Hostname
     $packageDir = Join-Path $PaketiRoot $name
+
+    # Gotova komanda za operatera: ime paketa je vec unutra, nista se ne zamenjuje.
+    $command = Get-InstallCommand $name
+
+    # Komanda odmah ide u clipboard: operater je na ciljnom racunaru samo nalepi.
+    $clipboardOk = $false
+    try { Set-Clipboard -Value $command -ErrorAction Stop; $clipboardOk = $true } catch { $clipboardOk = $false }
 
     if ($TestDatabase) {
         $config = $env:SHIFTKIOSK_CONFIG
@@ -179,9 +195,7 @@ try {
         try {
             $csvPath = Join-Path $PaketiRoot 'SPISAK.csv'
             $txtPath = Join-Path $PaketiRoot 'SPISAK.txt'
-            # Putanja na cilju zavisi od toga gde operater spusti folder (npr. Downloads);
-            # nikad C:\<HOST> - vidi PILOT_STEPS.txt.
-            $command = '& "<putanja do foldera sa paketom>\install_kiosk.bat"'
+            # Komanda za spisak je pripremljena iznad ($command).
             $number = 1
             if (Test-Path -LiteralPath $csvPath) {
                 $rows = @(Import-Csv -LiteralPath $csvPath -Delimiter ';')
@@ -191,7 +205,7 @@ try {
                     Set-Content -LiteralPath $csvPath -Encoding ASCII
             }
             $q = { param($v) '"' + ([string]$v).Replace('"', '""') + '"' }
-            $line = (@($number, 'N', $name, $packageDir, '(Downloads ili drugi folder na cilju - vidi PILOT_STEPS.txt)', $command, '', '', $deviceId, '') |
+            $line = (@($number, 'N', $name, $packageDir, '(Downloads na cilju - vidi PILOT_STEPS.txt)', $command, '', '', $deviceId, '') |
                 ForEach-Object { & $q $_ }) -join ';'
             Add-Content -LiteralPath $csvPath -Value $line -Encoding ASCII
             $txt = if (Test-Path -LiteralPath $txtPath) { Get-Content -LiteralPath $txtPath -Raw } else { '' }
@@ -210,10 +224,18 @@ try {
     Write-Host ''
     Write-Host "Najnoviji paket je i u: C:\ShiftKiosk\PAKETI\_POSLEDNJI\$name (prvi folder u listi)" -ForegroundColor Green
     Write-Host "GOTOVO. Paket za $name je spreman." -ForegroundColor Green
-    Write-Host "  1. Prebaci folder $packageDir na racunar $name - bilo gde gde ima pisanje"
-    Write-Host '     (npr. u Downloads tog korisnika). Putanja nije bitna.'
-    Write-Host '  2. Tamo, u administratorskom Windows PowerShell-u, pokreni:'
-    Write-Host ('       & "C:\Users\KORISNIK\Downloads\' + $name + '\install_kiosk.bat"') -ForegroundColor White
+    Write-Host "  1. Prebaci folder $packageDir na racunar $name u Downloads tog korisnika."
+    Write-Host '     Komanda ispod nalazi paket u Downloads-u bilo kog profila na tom racunaru.'
+    if ($clipboardOk) {
+        Write-Host '  2. Tamo, u administratorskom Windows PowerShell-u, samo nalepi ovu komandu (Ctrl+V):' -ForegroundColor Green
+        Write-Host '     Komanda je vec u clipboard-u; ime paketa je unutra - nista se ne zamenjuje.'
+    } else {
+        Write-Host '  2. Tamo, u administratorskom Windows PowerShell-u, pokreni ovu gotovu komandu'
+        Write-Host '     (ime paketa je vec unutra - nista ne treba da zamenjujes):'
+        Write-Host '     Clipboard nije dostupan; prepisi komandu rucno.' -ForegroundColor Yellow
+    }
+    Write-Host ('       ' + $command) -ForegroundColor White
+    Write-Host '     Ako paketa nema u Downloads-u, PowerShell prijavi gresku.'
     Write-Host '  3. Izlaz 0 / DONE = gotovo; obrisi taj folder na tom racunaru.'
     Write-Host "  Podsetnik: $name mora vec da ima aktivnog agenta (Dashboard Import/Admin)" -ForegroundColor Yellow
     Write-Host '  pre testa, inace kiosk javlja "nicht im System registriert".' -ForegroundColor Yellow
