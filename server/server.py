@@ -527,6 +527,7 @@ def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> li
     q = """WITH daily_events AS (
              SELECT a.id AS resolved_agent_id, s.status, s.agent_timestamp, s.note,
                     s.emergency_acked, s.emergency_acked_by, s.id, s.work_location,
+                    s.wic_center_id,
                     ROW_NUMBER() OVER (
                       PARTITION BY a.id ORDER BY s.agent_timestamp DESC, s.id DESC
                     ) AS rn
@@ -561,14 +562,24 @@ def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> li
            sl.note AS status_note,
            ISNULL(sl.emergency_acked, 0) AS emergency_acked,
            sl.emergency_acked_by, sl.id AS status_log_id,
-           ISNULL(sl.work_location, '') AS work_location
+           ISNULL(sl.work_location, '') AS work_location,
+           -- FIRST ON_SHIFT of the day (the check-in), not the latest event: work_location
+           -- is only written on the ON_SHIFT event, so a completed (DONE) day's latest event
+           -- is OFF with a blank work_location. These day_* fields let Pulse attribute the day
+           -- to the centre the agent actually checked in at (wic_center_id -> wic_centers) and
+           -- exclude a HOME_OFFICE check-in reliably for past days.
+           ISNULL(first_on.work_location, '') AS day_work_location,
+           first_on.wic_center_id AS day_wic_center_id,
+           ISNULL(wc.location, '') AS day_wic_center_location,
+           ISNULL(wc.city, '') AS day_wic_center_city
            FROM agents a
            LEFT JOIN daily_events sl ON a.id=sl.resolved_agent_id AND sl.rn=1
            LEFT JOIN (
-             SELECT resolved_agent_id, MIN(agent_timestamp) AS agent_timestamp
+             SELECT resolved_agent_id, agent_timestamp, work_location, wic_center_id,
+                    ROW_NUMBER() OVER (PARTITION BY resolved_agent_id ORDER BY agent_timestamp ASC, id ASC) AS rn
              FROM daily_events WHERE status='ON_SHIFT'
-             GROUP BY resolved_agent_id
-           ) first_on ON a.id=first_on.resolved_agent_id
+           ) first_on ON a.id=first_on.resolved_agent_id AND first_on.rn=1
+           LEFT JOIN wic_centers wc ON wc.id = first_on.wic_center_id
            LEFT JOIN (
              SELECT resolved_agent_id, MAX(agent_timestamp) AS agent_timestamp
              FROM daily_events WHERE status IN ('OFF','AUTO_LOGOUT')
