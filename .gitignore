@@ -29,3 +29,6 @@ server/server_config.tltest.ini
 server/server_config.e2e.ini
 server/server.tltest.log
 server/server.e2e_*.log
+
+# Graphify knowledge graph output (not committed yet)
+graphify-out/
