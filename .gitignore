@@ -19,3 +19,4 @@ KIOSK_PACKAGE/
 *.bak
 *.bak-*
 *.orig
+deploy/config.ini

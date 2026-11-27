@@ -1,101 +1,79 @@
-"""
-kiosk_selfcheck.py — ShiftKiosk installer self-check (v2.1)
-Infosys - E.ON
-
-Run under the SAME interpreter that the scheduled task will use
-(C:\\Program Files\\Python312\\pythonw.exe), so a passing check means the
-agent's actual runtime environment works, not just the admin's.
-
-Usage:
-    pythonw.exe kiosk_selfcheck.py <result_file> <kiosk_dir>
-
-Writes a single line to <result_file>:
-    PASS
-  or
-    FAIL: <reason>
-
-Never raises — every failure path is caught and written to the result file,
-so the caller (install_kiosk.bat / Deploy-Application.ps1) can read a
-deterministic result even if this script itself is run headless (pythonw.exe
-has no console to show a traceback on).
-"""
 import sys
 import os
+import pathlib
 
-VENDOR_DIR = r"C:\ShiftKiosk\vendor"
+# Everything — including argv access and all imports — runs inside one
+# try/except so that any unhandled exception still writes a readable FAIL
+# line before the process exits.  Under pythonw.exe there is no console;
+# this is the only way to surface crashes.
+result_path = None
+try:
+    result_path = pathlib.Path(sys.argv[1])
+    kiosk_dir   = sys.argv[2]
 
+    # Write a non-empty sentinel immediately.  Any subsequent crash will
+    # leave this text in the file rather than 0 bytes, so the installer
+    # can distinguish a crashed check from a real FAIL.
+    result_path.write_text("FAIL: self-check started but did not complete")
 
-def write_result(path, text):
-    try:
-        with open(path, "w", encoding="utf-8") as f:
-            f.write(text)
-    except Exception:
-        # Nothing more we can do — no console under pythonw.exe.
-        pass
+    # Guard: reject an interpreter living in any user profile.
+    # The task fires as BUILTIN\Users (agent); C:\Users\<admin>\...\pythonw.exe
+    # is not accessible to the agent's Windows session.
+    interp = os.path.abspath(sys.executable)
+    if '\\users\\' in interp.lower():
+        result_path.write_text(
+            f"FAIL: interpreter at {interp} is in a user-profile path.\n"
+            f"The task runs as BUILTIN\\Users (agent). "
+            f"Fix: uninstall per-user Python 3.12 and re-run the installer."
+        )
+        sys.exit(0)
 
+    # Insert vendor directory so self-check uses the same resolution path as
+    # the running app.
+    vendor_dir = pathlib.Path(kiosk_dir).parent / "vendor"
+    if vendor_dir.exists():
+        sys.path.insert(0, str(vendor_dir))
 
-def main():
-    if len(sys.argv) < 3:
-        # Best-effort: still try to leave a result file if a path was given.
-        if len(sys.argv) == 2:
-            write_result(sys.argv[1], "FAIL: missing kiosk_dir argument")
-        return
+    import requests
+    import urllib3
+    import tkinter as tk
+    root = tk.Tk()
+    root.withdraw()
+    root.update_idletasks()
+    root.destroy()
+    sys.path.insert(0, kiosk_dir)
+    from theme import tok
 
-    result_file = sys.argv[1]
-    kiosk_dir = sys.argv[2]
+    req_file = os.path.abspath(requests.__file__)
+    if '\\users\\' in req_file.lower():
+        result_path.write_text(
+            f"FAIL: requests at {req_file} is in a user profile path.\n"
+            f"Packages installed per-user are invisible to agents on other accounts.\n"
+            f"Fix: re-run the installer to populate C:\\ShiftKiosk\\vendor."
+        )
+    else:
+        # ACL readability probe: open a file inside the vendor tree.
+        # Using subprocess (e.g. icacls) is unsafe under pythonw.exe: the
+        # parent has no console handles, so child-process creation can fail
+        # or leave the result file empty mid-write.  A direct open() avoids
+        # all subprocess machinery and directly tests what the agent import
+        # needs to succeed.
+        try:
+            with open(req_file, 'rb'):
+                pass
+        except PermissionError as pe:
+            result_path.write_text(
+                f"FAIL: PermissionError reading {req_file}.\n"
+                f"BUILTIN\\Users likely lacks RX on C:\\ShiftKiosk\\vendor.\n"
+                f"Fix: icacls \"C:\\ShiftKiosk\" /grant \"*S-1-5-32-545:(OI)(CI)RX\" /T\n"
+                f"Detail: {pe}"
+            )
+            sys.exit(0)
+        result_path.write_text(f"PASS: requests={req_file}")
 
-    # Vendor packages take priority — mirrors how main_kiosk.py resolves deps.
-    if VENDOR_DIR not in sys.path:
-        sys.path.insert(0, VENDOR_DIR)
-    if kiosk_dir not in sys.path:
-        sys.path.insert(0, kiosk_dir)
-
-    # 1) requests / urllib3 — and confirm they resolve from vendor, not a
-    #    per-user site-packages directory (which the agent account can't read).
-    try:
-        import requests  # noqa: F401
-        import urllib3  # noqa: F401
-
-        req_path = os.path.normpath(requests.__file__)
-        if req_path.lower().startswith(os.path.normpath(os.path.join(os.environ.get("USERPROFILE", "@@none@@"), "")).lower()):
-            write_result(result_file, f"FAIL: requests at {req_path} is in a user profile path")
-            return
-        if "\\Users\\" in req_path and VENDOR_DIR.lower() not in req_path.lower():
-            write_result(result_file, f"FAIL: requests at {req_path} is in a user profile path")
-            return
-    except ImportError as e:
-        write_result(result_file, f"FAIL: {e}")
-        return
-
-    # 2) tkinter — create and immediately destroy a root window. This is the
-    #    real-world failure mode when Python was installed without Include_tcltk=1.
-    try:
-        import tkinter as tk
-
-        root = tk.Tk()
-        root.withdraw()
-        root.destroy()
-    except Exception as e:
-        write_result(result_file, f"FAIL: {e}")
-        return
-
-    # 3) theme.py — must be importable from the installed kiosk directory.
-    try:
-        import theme  # noqa: F401
-
-        if not hasattr(theme, "tok"):
-            write_result(result_file, "FAIL: theme module missing tok()")
-            return
-    except ImportError as e:
-        write_result(result_file, f"FAIL: {e}")
-        return
-
-    write_result(result_file, "PASS")
-
-
-if __name__ == "__main__":
-    try:
-        main()
-    except Exception as e:  # last-resort safety net — never crash silently
-        if len(sys.argv) >= 2:
-            write_result(sys.argv[1], f"FAIL: unexpected error: {e}")
+except Exception as e:
+    if result_path is not None:
+        try:
+            result_path.write_text(f"FAIL: {type(e).__name__}: {e}")
+        except Exception:
+            pass

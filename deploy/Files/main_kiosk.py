@@ -737,10 +737,9 @@ WH_KEYBOARD_LL = 13
 WM_KEYDOWN     = 0x0100
 WM_SYSKEYDOWN  = 0x0104
 VK_LWIN = 0x5B; VK_RWIN = 0x5C; VK_TAB = 0x09; VK_F4 = 0x73
-_hook_handle = None; _hook_proc_ref = None; _blocking_keys = False
+_hook_handle = None; _hook_proc_ref = None; _blocking_keys = True
 
 def _install_key_hook():
-    return
     global _hook_handle, _hook_proc_ref
     try:
         HOOKPROC = ctypes.WINFUNCTYPE(ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p))
