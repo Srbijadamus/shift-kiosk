@@ -5,3 +5,4 @@
 [2026-06-01 18:54:46] [WARN] Python nije pronađen. Instaliram...
 [2026-06-01 18:54:46] [ERROR] GREŠKA: Python installer nije pronađen: \Files\python-3.12.10-amd64.exe
 [2026-06-01 18:54:46] [ERROR] at <ScriptBlock>, <No file>: line 10
+03.10.2026 12:51:11,77 | CPCS69307-SSJE1 | S69307 | install_kiosk.bat | FAIL: This installer must be run as Administrator. Right-click install_kiosk.bat and select 'Run as administrator'. 

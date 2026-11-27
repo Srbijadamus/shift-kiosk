@@ -112,6 +112,12 @@ The embedded UI uses the current Pulse RGB tokens, an independent dark navigatio
 
 ---
 
+## Identity rule
+
+No agent's shift status may be reported, checked out, or acknowledged under another person's name: for NG kiosks the identity is read from the Windows session by the SYSTEM-owned broker (never from the UI) and the server additionally rejects a device's claim for any username not on record for that specific computer (`sec_user_hosts`); manual dashboard actions remain attributed to the authenticated supervisor session once accounts are provisioned, never to a client-supplied name alone.
+
+---
+
 ## `server/server_config.ini`
 
 **Purpose:** Configuration file for the server. Sections: `[Server]`, `[Database]`, `[Notifications]`, `[Email]`. Read once at startup by `configparser`. Not committed to git (in `.gitignore`).

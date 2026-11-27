@@ -9,3 +9,13 @@ server_config.ini
 *_b_*.py
 *.backup_*.py
 *_backup_*.md
+
+vendor/
+PAKETI/
+deploy_backup/
+KIOSK_PACKAGE/
+*.zip
+*.exe
+*.bak
+*.bak-*
+*.orig

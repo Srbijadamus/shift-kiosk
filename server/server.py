@@ -5,7 +5,7 @@ import asyncio, configparser, csv, hashlib, hmac, io, logging, openpyxl, re, tim
 from datetime import datetime, date as _date, timedelta
 from typing import Optional, List
 import pyodbc, uvicorn
-from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect, Depends, Query, Header, UploadFile, File, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, StreamingResponse
 from pydantic import BaseModel, field_validator
@@ -13,11 +13,18 @@ from pydantic import BaseModel, field_validator
 # ---------------------------------------------------------------------------
 # Logging
 # ---------------------------------------------------------------------------
+# SECURITY/TEST: both paths are overridable so a TEST INSTANCE can never read the
+# live configuration or write the live log. Defaults are unchanged, so production
+# behaviour is identical when the variables are unset.
+import os as _os
+_CONFIG_PATH = _os.environ.get("SHIFTKIOSK_CONFIG", "C:/ShiftKiosk/server/server_config.ini")
+_LOG_PATH    = _os.environ.get("SHIFTKIOSK_LOG",    "C:/ShiftKiosk/server/server.log")
+
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s [%(levelname)s] %(message)s",
     handlers=[
-        logging.FileHandler("C:/ShiftKiosk/server/server.log", encoding="utf-8"),
+        logging.FileHandler(_LOG_PATH, encoding="utf-8"),
         logging.StreamHandler()
     ]
 )
@@ -27,7 +34,9 @@ log = logging.getLogger(__name__)
 # Config
 # ---------------------------------------------------------------------------
 cfg = configparser.ConfigParser()
-cfg.read("C:/ShiftKiosk/server/server_config.ini", encoding="utf-8")
+if not cfg.read(_CONFIG_PATH, encoding="utf-8"):
+    raise SystemExit(f"config not found: {_CONFIG_PATH}")
+log.info("config: %s", _CONFIG_PATH)
 API_KEY       = cfg["Server"]["api_key"]
 DB_SERVER     = cfg["Database"]["server"]
 DB_NAME       = cfg["Database"]["database"]
@@ -43,6 +52,73 @@ SMTP_PORT     = cfg["Email"].getint("smtp_port", 587)
 SENDER_EMAIL  = cfg["Email"].get("sender_email", "")
 SENDER_PASS   = cfg["Email"].get("sender_password", "")
 RECIP_EMAIL   = cfg["Email"].get("recipient_email", "")
+
+# ---------------------------------------------------------------------------
+# Time zone — agent_timestamp is Europe/Berlin, the SQL clock is UTC (fix 2026-10-12)
+# ---------------------------------------------------------------------------
+# The kiosk writes status_log.agent_timestamp as the agent PC's LOCAL wall clock
+# (Europe/Berlin). This SQL Server instance runs on a UTC clock, so GETDATE(),
+# SYSDATETIME() and status_log.server_received (DEFAULT GETDATE()) are plain UTC
+# values with no offset attached. Comparing the two clocks directly shifted every
+# duration and every "today" test by the Berlin UTC offset (+2 h in CEST, +1 h in
+# CET): a running shift showed "-2h 11m" instead of "0h 49m", and between 00:00
+# and 02:00 Berlin the "today" queries still looked at the previous UTC day.
+#
+# BERLIN_NOW_SQL is the current instant as Europe/Berlin wall clock, so it is
+# directly comparable with agent_timestamp. It goes through
+# 'W. Europe Standard Time' (the Windows id for Europe/Berlin), which carries the
+# CET/CEST rule, so summer time is applied by SQL Server and never by hand.
+# SYSUTCDATETIME() is used as the source on purpose: the instance's own time zone
+# then does not matter and this stays correct if that clock is ever changed.
+# The OS time zone, the SQL Server time zone and every existing row stay as they
+# are — only the comparison in the queries changes.
+BERLIN_TZ_SQL       = "'W. Europe Standard Time'"
+BERLIN_NOW_SQL      = ("CAST(SYSUTCDATETIME() AT TIME ZONE 'UTC' "
+                       "AT TIME ZONE 'W. Europe Standard Time' AS datetime2)")
+BERLIN_NOW_DATE_SQL = "CAST(" + BERLIN_NOW_SQL + " AS DATE)"
+
+
+def berlin_from_utc_sql(col: str) -> str:
+    """SQL fragment: a UTC datetime2 column shown as Europe/Berlin wall clock.
+
+    server_received, manual_actions.performed_at, emergency_acked_at and the
+    agents timestamps are server instants and stay UTC in the database; only what
+    the user sees is converted on the way out.
+    """
+    return ("CAST(CAST({c} AS datetime2) AT TIME ZONE 'UTC' "
+            "AT TIME ZONE 'W. Europe Standard Time' AS datetime2)").format(c=col)
+
+
+def _berlin_display(rows: list, *fields: str) -> list:
+    """Swap each UTC field for the Europe/Berlin twin the same query computed.
+
+    The SQL that produced `rows` selects
+    ``berlin_from_utc_sql(f) AS <f>__berlin`` next to the untouched ``<f>``, so
+    the column set the API exposes is unchanged and no SQL column name is
+    duplicated (which would make ORDER BY ambiguous). A field that is NULL or was
+    not selected keeps its original value.
+    """
+    for r in rows:
+        for f in fields:
+            v = r.pop(f + "__berlin", None)
+            if v is not None:
+                r[f] = v
+    return rows
+
+
+def berlin_today() -> _date:
+    """Today's date in Europe/Berlin, taken from SQL Server.
+
+    The database clock is UTC, so the report days the user picks must be
+    Berlin days. Reading the date from the database also keeps the default
+    filters correct if the server process ever runs outside Europe/Berlin,
+    and it cannot drift from the Berlin clock the queries themselves use.
+    """
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT " + BERLIN_NOW_DATE_SQL)
+    d = cur.fetchone()[0]; conn.close()
+    return _date(d.year, d.month, d.day)
+
 
 # ---------------------------------------------------------------------------
 # Session Tokens (HMAC-signed, 8h TTL — dashboard uses these, kiosk uses master key)
@@ -87,7 +163,8 @@ def _rows(cur) -> list:
         rows.append(d)
     return rows
 
-def db_insert_status(payload: dict, ip: str) -> int:
+def db_insert_status(payload: dict, ip: str, client_version: str = None,
+                     device_id: str = None) -> int:
     conn = get_conn(); cur = conn.cursor()
     # resolve agent_id by windows_username
     agent_id = None
@@ -95,14 +172,30 @@ def db_insert_status(payload: dict, ip: str) -> int:
         cur.execute("SELECT id FROM agents WHERE windows_username=? AND active=1", payload["agent_username"])
         row = cur.fetchone()
         if row: agent_id = row[0]
-    cur.execute(
-        """INSERT INTO status_log
-           (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id)
-           OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?)""",
-        payload["agent_username"], payload["agent_hostname"],
-        payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
-        payload.get("work_location", ""),
-        payload.get("wic_center_id", None))
+    # SECURITY (additive): client_version and device_id are persisted so a legacy
+    # kiosk can be told apart from a new one -- the retirement criterion for the
+    # legacy credential. ip_address now carries the SERVER-OBSERVED source address
+    # instead of the empty string the caller used to pass.
+    if HAS_STATUS_EXTRA_COLS:
+        cur.execute(
+            """INSERT INTO status_log
+               (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id,client_version,device_id)
+               OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+            payload["agent_username"], payload["agent_hostname"],
+            payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
+            payload.get("work_location", ""),
+            payload.get("wic_center_id", None),
+            client_version, device_id)
+    else:
+        # Pre-migration (or post-rollback) schema: exactly the original statement.
+        cur.execute(
+            """INSERT INTO status_log
+               (agent_username,agent_hostname,status,note,agent_timestamp,ip_address,agent_id,work_location,wic_center_id)
+               OUTPUT INSERTED.id VALUES (?,?,?,?,?,?,?,?,?)""",
+            payload["agent_username"], payload["agent_hostname"],
+            payload["status"], payload.get("note",""), payload["timestamp"], ip, agent_id,
+            payload.get("work_location", ""),
+            payload.get("wic_center_id", None))
     row = cur.fetchone(); conn.commit(); conn.close()
     return row[0] if row else -1
 
@@ -121,11 +214,24 @@ def db_get_current_status() -> list:
 
 def db_get_history(filter_date, filter_status) -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = "SELECT * FROM status_log WHERE 1=1"; p = []
-    if filter_date: q += " AND CAST(server_received AS DATE)=?"; p.append(filter_date)
+    # server_received and emergency_acked_at are server instants and stay UTC
+    # in the database; the history view and its CSV export show them as
+    # Europe/Berlin wall clock. The __berlin twins sit next to the untouched
+    # columns, so the column set is unchanged and ORDER BY stays unambiguous.
+    q = ("SELECT *, "
+         + berlin_from_utc_sql("server_received") + " AS server_received__berlin, "
+         + berlin_from_utc_sql("emergency_acked_at") + " AS emergency_acked_at__berlin "
+         "FROM status_log WHERE 1=1")
+    p = []
+    if filter_date:
+        # the filter the user picks is a Europe/Berlin calendar day
+        q += " AND CAST(" + berlin_from_utc_sql("server_received") + " AS DATE)=?"
+        p.append(filter_date)
     if filter_status: q += " AND status=?"; p.append(filter_status)
     q += " ORDER BY server_received DESC"
-    cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+    cur.execute(q, *p)
+    rows = _berlin_display(_rows(cur), "server_received", "emergency_acked_at")
+    conn.close(); return rows
 
 def db_get_stats() -> dict:
     conn = get_conn(); cur = conn.cursor()
@@ -133,22 +239,28 @@ def db_get_stats() -> dict:
     stats = {r[0]:r[1] for r in cur.fetchall()}; conn.close(); return stats
 
 def _iso_week_bounds() -> tuple:
-    """Return (monday_iso, today_iso) using ISO week convention (Monday=0)."""
-    today = _date.today()
+    """Return (monday_iso, today_iso) using ISO week convention (Monday=0).
+
+    "Today" is the Europe/Berlin day (berlin_today()), so the default range
+    matches the Berlin days the reports are grouped by.
+    """
+    today = berlin_today()
     monday = today - timedelta(days=today.weekday())
     return monday.isoformat(), today.isoformat()
 
-def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) -> list:
+def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None, filter_group: str = None) -> list:
     conn = get_conn(); cur = conn.cursor()
     q = """
         SELECT s.agent_username,
                COALESCE(ar.full_name, s.agent_username) AS full_name,
                COALESCE(ar.team_leader, '') AS team_leader,
+               ar.agent_group AS agent_group,
                s.work_date, s.shift_start, s.shift_end,
                -- GRC fix (2026-09-15): vw_shift_summary.duration_minutes already correctly
-               -- extends an ongoing (not-yet-closed) shift to GETDATE() for its last
+               -- extends an ongoing (not-yet-closed) shift to the current Europe/Berlin
+               -- wall clock (BERLIN_NOW_SQL) for its last
                -- segment only. The previous override below recomputed
-               -- DATEDIFF(shift_start, GETDATE()) from the day's FIRST ON_SHIFT, which
+               -- DATEDIFF(shift_start, <now>) from the day's FIRST ON_SHIFT, which
                -- reintroduced the same duplicate-ON_SHIFT merge bug for open shifts.
                s.duration_minutes AS duration_minutes,
                s.was_auto_logout,
@@ -156,10 +268,13 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) ->
                     THEN 1 ELSE 0 END AS is_ongoing
         FROM vw_shift_summary s
         OUTER APPLY (
-            SELECT TOP 1 a.full_name, a.team_leader
+            SELECT TOP 1 a.full_name, a.team_leader, a.agent_group
             FROM agents a
-            WHERE a.windows_username = s.agent_username
-               OR a.full_name = s.agent_username
+            -- GRC fix (2026-10-07): a blank agent_username must never resolve to
+            -- an agent (12 active agents have windows_username = '').
+            WHERE LTRIM(RTRIM(ISNULL(s.agent_username,''))) <> ''
+              AND (a.windows_username = s.agent_username
+                   OR a.full_name = s.agent_username)
             ORDER BY CASE WHEN a.windows_username = s.agent_username THEN 0 ELSE 1 END
         ) ar
         WHERE s.work_date BETWEEN ? AND ?"""
@@ -167,11 +282,17 @@ def db_get_shift_summary(date_from: str, date_to: str, filter_tl: str = None) ->
     if filter_tl:
         q += " AND COALESCE(ar.team_leader, '') = ?"
         p.append(filter_tl)
+    if filter_group:
+        if filter_group == 'UNASSIGNED':
+            q += " AND ar.agent_group IS NULL"
+        else:
+            q += " AND ar.agent_group = ?"
+            p.append(filter_group)
     q += " ORDER BY s.work_date DESC, s.shift_start DESC"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
 
-def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) -> list:
-    rows = db_get_shift_summary(date_from, date_to, filter_tl)
+def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None, filter_group: str = None) -> list:
+    rows = db_get_shift_summary(date_from, date_to, filter_tl, filter_group)
     agents: dict = {}
     for r in rows:
         key = r['agent_username']
@@ -180,6 +301,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
                 'agent_username': key,
                 'full_name': r['full_name'],
                 'team_leader': r['team_leader'],
+                'agent_group': r.get('agent_group'),
                 '_days': set(),
                 '_total_min': 0,
                 'auto_logouts': 0,
@@ -198,6 +320,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
             'full_name': a['full_name'],
             'agent_username': a['agent_username'],
             'team_leader': a['team_leader'],
+            'agent_group': a['agent_group'],
             'days_worked': days,
             'total_hours': round(total_min / 60, 2),
             'avg_hours_day': round(avg_min / 60, 2),
@@ -208,7 +331,7 @@ def db_get_worked_report(date_from: str, date_to: str, filter_tl: str = None) ->
 
 def db_get_logout_audit(date_from: str, date_to: str, type_filter: str = 'all') -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = """
+    q = f"""
         WITH arrivals AS (
             SELECT
                 sl.agent_id,
@@ -285,7 +408,7 @@ def db_get_logout_audit(date_from: str, date_to: str, type_filter: str = 'all') 
             ORDER BY d.agent_timestamp ASC, d.id ASC
         ) dep
         WHERE dep.departure_ts IS NOT NULL
-           OR ar.shift_date < CAST(GETDATE() AS DATE)
+           OR ar.shift_date < {BERLIN_NOW_DATE_SQL}
         ORDER BY ar.shift_date DESC, ar.full_name
     """
     cur.execute(q, date_from, date_to)
@@ -361,9 +484,9 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
                             ELSE DATEDIFF(MINUTE, ar.arrival_ts, de.departure_ts)
                                  - ISNULL(pa.pause_minutes, 0) END
                    ELSE
-                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                       CASE WHEN DATEDIFF(MINUTE, ar.arrival_ts, {BERLIN_NOW_SQL})
                                  - ISNULL(pa.pause_minutes, 0) < 0 THEN 0
-                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, GETDATE())
+                            ELSE DATEDIFF(MINUTE, ar.arrival_ts, {BERLIN_NOW_SQL})
                                  - ISNULL(pa.pause_minutes, 0) END
                END AS worked_minutes
         FROM arrivals ar
@@ -381,19 +504,43 @@ def db_get_wic_attendance(date_from: str, date_to: str, filter_center_id=None) -
     rows = _rows(cur); conn.close()
     return rows
 
-def db_get_attendance(filter_date=None, filter_tl=None) -> list:
+def db_get_attendance(filter_date=None, filter_tl=None, filter_group=None) -> list:
     conn = get_conn(); cur = conn.cursor()
     # d is the SQL date expression; when a specific date is given, use a ? parameter
-    # (appears 6 times in subqueries so dp has 6 copies of filter_date -- the 6th is
-    # the vw_shift_summary join added for the GRC fix below)
+    # (it appears in the daily_events CTE, in the output work_date and in the
+    # vw_shift_summary join below -- hence dp carries 3 copies of filter_date).
     if filter_date:
         d = "CAST(? AS DATE)"
-        dp = [filter_date] * 6
+        dp = [filter_date] * 3
     else:
-        d = "CAST(GETDATE() AS DATE)"
+        d = BERLIN_NOW_DATE_SQL
         dp = []
-    q = """SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
-           a.employee_id, a.location,
+    # FIX (duplicate rows, 2026-10-06): every status_log event is resolved to exactly
+    # ONE agent inside daily_events (by agent_id when the client sent one, otherwise by
+    # the agent that owns that windows_username) and every join below is then made on
+    # a.id. The previous version joined agents to subqueries grouped by
+    # (agent_username, agent_id) using a username-OR-id predicate. As soon as one
+    # agent's day contained BOTH legacy rows (agent_id NULL, written by the 2.1.1
+    # client) and rows written by the new 3.0.0-ng client, that agent matched two
+    # different groups and the OR turned into a cross-product: agent 287 got
+    # 2 first_on groups x 2 last_on groups = 4 identical-looking rows.
+    q = """WITH daily_events AS (
+             SELECT a.id AS resolved_agent_id, s.status, s.agent_timestamp, s.note,
+                    s.emergency_acked, s.emergency_acked_by, s.id, s.work_location,
+                    s.wic_center_id,
+                    ROW_NUMBER() OVER (
+                      PARTITION BY a.id ORDER BY s.agent_timestamp DESC, s.id DESC
+                    ) AS rn
+             FROM agents a
+             -- GRC fix (2026-10-07): a blank agent_username must never join to an
+             -- agent (12 active agents have windows_username = '').
+             JOIN status_log s ON (a.id=s.agent_id
+                  OR (a.windows_username=s.agent_username
+                      AND LTRIM(RTRIM(ISNULL(s.agent_username,''))) <> ''))
+             WHERE CAST(s.agent_timestamp AS DATE)={d}
+           )
+           SELECT a.id AS agent_id, a.full_name, a.team_leader, a.windows_username,
+           a.employee_id, a.location, a.agent_group,
            {d} AS work_date,
            sl.status AS current_status, sl.agent_timestamp AS last_event_time,
            first_on.agent_timestamp AS checkin_time,
@@ -409,43 +556,50 @@ def db_get_attendance(filter_date=None, filter_tl=None) -> list:
            -- GRC fix (2026-09-15): use vw_shift_summary's duration_minutes (which excludes
            -- duplicate ON_SHIFT->ON_SHIFT gaps after e.g. a Windows Update restart) instead
            -- of DATEDIFF(first ON_SHIFT, last close), which merged the gap into the total.
-           -- Both this endpoint and vw_shift_summary now use the same duration logic.
+           -- The view holds one row per username/hostname/day, not per agent/day, so the
+           -- day's hosts are summed into the single agent/day row this endpoint returns.
            vws.duration_minutes AS minutes_on_shift,
            sl.note AS status_note,
            ISNULL(sl.emergency_acked, 0) AS emergency_acked,
            sl.emergency_acked_by, sl.id AS status_log_id,
-           ISNULL(sl.work_location, '') AS work_location
+           ISNULL(sl.work_location, '') AS work_location,
+           -- FIRST ON_SHIFT of the day (the check-in), not the latest event: work_location
+           -- is only written on the ON_SHIFT event, so a completed (DONE) day's latest event
+           -- is OFF with a blank work_location. These day_* fields let Pulse attribute the day
+           -- to the centre the agent actually checked in at (wic_center_id -> wic_centers) and
+           -- exclude a HOME_OFFICE check-in reliably for past days.
+           ISNULL(first_on.work_location, '') AS day_work_location,
+           first_on.wic_center_id AS day_wic_center_id,
+           ISNULL(wc.location, '') AS day_wic_center_location,
+           ISNULL(wc.city, '') AS day_wic_center_city
            FROM agents a
+           LEFT JOIN daily_events sl ON a.id=sl.resolved_agent_id AND sl.rn=1
            LEFT JOIN (
-             SELECT agent_username, agent_id, status, agent_timestamp, note,
-                    emergency_acked, emergency_acked_by, id, work_location,
-                    ROW_NUMBER() OVER (PARTITION BY agent_username ORDER BY agent_timestamp DESC, id DESC) AS rn
-             FROM status_log
-             WHERE CAST(agent_timestamp AS DATE) = {d}
-           ) sl ON (a.windows_username=sl.agent_username OR a.id=sl.agent_id) AND sl.rn=1
+             SELECT resolved_agent_id, agent_timestamp, work_location, wic_center_id,
+                    ROW_NUMBER() OVER (PARTITION BY resolved_agent_id ORDER BY agent_timestamp ASC, id ASC) AS rn
+             FROM daily_events WHERE status='ON_SHIFT'
+           ) first_on ON a.id=first_on.resolved_agent_id AND first_on.rn=1
+           LEFT JOIN wic_centers wc ON wc.id = first_on.wic_center_id
            LEFT JOIN (
-             SELECT agent_username, agent_id, MIN(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) first_on ON (a.windows_username=first_on.agent_username OR a.id=first_on.agent_id)
+             SELECT resolved_agent_id, MAX(agent_timestamp) AS agent_timestamp
+             FROM daily_events WHERE status IN ('OFF','AUTO_LOGOUT')
+             GROUP BY resolved_agent_id
+           ) last_off ON a.id=last_off.resolved_agent_id
            LEFT JOIN (
-             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) last_off ON (a.windows_username=last_off.agent_username OR a.id=last_off.agent_id)
-           LEFT JOIN (
-             SELECT agent_username, agent_id, MAX(agent_timestamp) AS agent_timestamp
-             FROM status_log WHERE status='ON_SHIFT'
-             AND CAST(agent_timestamp AS DATE)={d}
-             GROUP BY agent_username, agent_id
-           ) last_on ON (a.windows_username=last_on.agent_username OR a.id=last_on.agent_id)
-           LEFT JOIN vw_shift_summary vws
+             SELECT agent_username, work_date, SUM(duration_minutes) AS duration_minutes
+             FROM vw_shift_summary
+             GROUP BY agent_username, work_date
+           ) vws
              ON vws.agent_username = a.windows_username AND vws.work_date = {d}
+                AND LTRIM(RTRIM(ISNULL(vws.agent_username,''))) <> ''
            WHERE a.active=1""".format(d=d)
     p = dp[:]
     if filter_tl: q += " AND a.team_leader=?"; p.append(filter_tl)
+    if filter_group:
+        if filter_group == 'UNASSIGNED':
+            q += " AND a.agent_group IS NULL"
+        else:
+            q += " AND a.agent_group=?"; p.append(filter_group)
     q += " ORDER BY CASE WHEN first_on.agent_timestamp IS NULL THEN 0 ELSE 1 END, a.full_name"
     cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
 
@@ -456,18 +610,18 @@ def db_get_shift_status(username: str) -> dict:
     duplicate ON_SHIFT, and can base the 9h AUTO_LOGOUT timer on the real shift start."""
     conn = get_conn(); cur = conn.cursor()
     cur.execute(
-        """SELECT TOP 1 status, agent_timestamp
+        f"""SELECT TOP 1 status, agent_timestamp
            FROM status_log
-           WHERE agent_username=? AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+           WHERE agent_username=? AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
            ORDER BY agent_timestamp DESC, id DESC""", username)
     last = cur.fetchone()
     is_open = bool(last) and last[0] not in ("OFF", "AUTO_LOGOUT")
     shift_start = None
     if is_open:
         cur.execute(
-            """SELECT MIN(agent_timestamp) FROM status_log
+            f"""SELECT MIN(agent_timestamp) FROM status_log
                WHERE agent_username=? AND status='ON_SHIFT'
-               AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)""", username)
+               AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}""", username)
         row = cur.fetchone()
         shift_start = str(row[0]) if row and row[0] else None
     conn.close()
@@ -480,20 +634,30 @@ def db_get_teams() -> list:
 
 def db_get_agents(filter_tl=None, active_only=True) -> list:
     conn = get_conn(); cur = conn.cursor()
-    q = "SELECT * FROM agents WHERE 1=1"
+    # created_at / updated_at are server instants stored in UTC; they are the
+    # "Created / Updated" columns of the agents CSV export -> Europe/Berlin.
+    q = ("SELECT *, "
+         + berlin_from_utc_sql("created_at") + " AS created_at__berlin, "
+         + berlin_from_utc_sql("updated_at") + " AS updated_at__berlin "
+         "FROM agents WHERE 1=1")
     p = []
     if active_only: q += " AND active=1"
     if filter_tl: q += " AND team_leader=?"; p.append(filter_tl)
     q += " ORDER BY full_name"
-    cur.execute(q, *p); rows = _rows(cur); conn.close(); return rows
+    cur.execute(q, *p)
+    rows = _berlin_display(_rows(cur), "created_at", "updated_at")
+    conn.close(); return rows
 
 def db_get_audit_log() -> list:
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("""SELECT ma.*, a.full_name AS agent_full_name
-                   FROM manual_actions ma
-                   JOIN agents a ON ma.agent_id=a.id
-                   ORDER BY ma.performed_at DESC""")
-    rows = _rows(cur); conn.close(); return rows
+    # performed_at is a server instant stored in UTC and is the "who changed
+    # what, and when" column the Audit Log shows -> Europe/Berlin on the way out.
+    cur.execute("SELECT ma.*, a.full_name AS agent_full_name, "
+                + berlin_from_utc_sql("ma.performed_at") + " AS performed_at__berlin "
+                "FROM manual_actions ma JOIN agents a ON ma.agent_id=a.id "
+                "ORDER BY ma.performed_at DESC")
+    rows = _berlin_display(_rows(cur), "performed_at")
+    conn.close(); return rows
 
 # ---------------------------------------------------------------------------
 # WIC Centers
@@ -576,12 +740,12 @@ def db_get_wic_agents() -> list:
     has_wic_col = cur.fetchone()[0] > 0
     if has_wic_col:
         actual_sel = "last_on.wic_center_id AS actual_wic_center_id, ISNULL(last_on.work_location,'') AS actual_work_location"
-        actual_join = """
+        actual_join = f"""
         LEFT JOIN (
             SELECT agent_id, wic_center_id, work_location,
                    ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
             FROM status_log
-            WHERE status='ON_SHIFT' AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            WHERE status='ON_SHIFT' AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
         ) last_on ON a.id=last_on.agent_id AND last_on.rn=1"""
     else:
         actual_sel = "NULL AS actual_wic_center_id, '' AS actual_work_location"
@@ -603,20 +767,20 @@ def db_get_wic_agents() -> list:
         LEFT JOIN (
             SELECT agent_id, MIN(agent_timestamp) AS agent_timestamp
             FROM status_log WHERE status='ON_SHIFT'
-            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
             GROUP BY agent_id
         ) first_on ON a.id=first_on.agent_id
         LEFT JOIN (
             SELECT agent_id, MAX(agent_timestamp) AS agent_timestamp
             FROM status_log WHERE status IN ('OFF','AUTO_LOGOUT')
-            AND CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            AND CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
             GROUP BY agent_id
         ) last_off ON a.id=last_off.agent_id
         LEFT JOIN (
             SELECT agent_id, status,
                    ROW_NUMBER() OVER (PARTITION BY agent_id ORDER BY agent_timestamp DESC, id DESC) AS rn
             FROM status_log
-            WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE)
+            WHERE CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL}
         ) last_ev ON a.id=last_ev.agent_id AND last_ev.rn=1
         {actual_join}
         LEFT JOIN (
@@ -626,7 +790,7 @@ def db_get_wic_agents() -> list:
                 SELECT agent_id, agent_timestamp,
                        LEAD(agent_timestamp) OVER (PARTITION BY agent_id ORDER BY agent_timestamp) AS next_ts
                 FROM status_log
-                WHERE CAST(agent_timestamp AS DATE)=CAST(GETDATE() AS DATE) AND status='PAUSE'
+                WHERE CAST(agent_timestamp AS DATE)={BERLIN_NOW_DATE_SQL} AND status='PAUSE'
             ) p WHERE next_ts IS NOT NULL
             GROUP BY agent_id
         ) pause_calc ON a.id=pause_calc.agent_id
@@ -791,11 +955,13 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
         idx_loc   = col(['wic location', 'location'])
         idx_eng   = col(['engagement'])
         idx_win   = col(['windows_username', 'windows username', 'username'])
+        idx_grp   = col(['agent_group', 'agent group', 'group', 'grupa'])
 
         if idx_name is None or idx_tl is None:
             errors.append(f"Sheet '{sheet_name}': Missing required columns (name/team leader)")
             continue
 
+        _VALID_GROUPS = {'WIC', 'VOICE', 'VWIC', 'BO'}
         for row_num, row in enumerate(rows[header_idx+1:], start=header_idx+2):
             try:
                 name = str(row[idx_name]).strip() if row[idx_name] else ''
@@ -815,6 +981,7 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                 loc     = str(row[idx_loc]).strip()  if idx_loc  is not None and row[idx_loc]  else ''
                 eng     = str(row[idx_eng]).strip()  if idx_eng  is not None and row[idx_eng]  else ''
                 win_usr = str(row[idx_win]).strip()  if idx_win  is not None and row[idx_win]  else ''
+                grp     = str(row[idx_grp]).strip().upper() if idx_grp is not None and row[idx_grp] else ''
 
                 # Clean up N/A values
                 _na = ('#N/A', 'N/A', 'None', 'nan', '')
@@ -822,6 +989,7 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                 if loc     in _na: loc     = ''
                 if eng     in _na: eng     = ''
                 if win_usr in _na: win_usr = ''
+                if grp not in _VALID_GROUPS: grp = ''
 
                 # Check if agent exists
                 existing = None
@@ -833,17 +1001,21 @@ def import_agents_from_excel(file_bytes: bytes) -> dict:
                     existing = cur.fetchone()
 
                 if existing:
+                    # agent_group is only overwritten when the sheet provides a recognized
+                    # value (grp<>''), so existing classifications are never wiped out by
+                    # a re-import that lacks the optional column.
                     cur.execute("""UPDATE agents SET team_leader=?,location=?,engagement=?,
                                    windows_username=CASE WHEN ?<>'' THEN ? ELSE windows_username END,
+                                   agent_group=CASE WHEN ?<>'' THEN ? ELSE agent_group END,
                                    updated_at=GETDATE() WHERE id=?""",
-                                tl, loc, eng, win_usr, win_usr, existing[0])
+                                tl, loc, eng, win_usr, win_usr, grp, grp, existing[0])
                     updated += 1
                 else:
                     cur.execute("""INSERT INTO agents
                                    (first_name,last_name,team_leader,employee_id,
-                                    windows_username,location,engagement,active)
-                                   VALUES (?,?,?,?,?,?,?,1)""",
-                                first, last, tl, emp_id, win_usr, loc, eng)
+                                    windows_username,location,engagement,agent_group,active)
+                                   VALUES (?,?,?,?,?,?,?,?,1)""",
+                                first, last, tl, emp_id, win_usr, loc, eng, grp or None)
                     inserted += 1
 
             except Exception as e:
@@ -953,13 +1125,67 @@ app = FastAPI(title="Shift Kiosk Server", version="2.0.0")
 app.add_middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])
 
 async def verify_api_key(
+    request: Request,
     x_api_key: Optional[str] = Header(None),
     token: Optional[str] = Query(None)
 ):
+    # SECURITY: the security middleware has already classified the credential and
+    # put the result on request.state. A valid DEVICE TOKEN or a supervisor
+    # session is accepted here too, so the new kiosk client does not need the
+    # legacy shared key. Everything else is unchanged: the legacy key and the
+    # session token keep working exactly as before, which is what keeps the 60
+    # installed kiosks alive.
+    kind = getattr(request.state, "sec_kind", None)
+    if kind in ("device_token", "supervisor"):
+        return
     key = x_api_key or token
     if key and (key == API_KEY or _verify_session_token(key)):
         return
     raise HTTPException(status_code=401, detail="Invalid API key")
+
+# ---------------------------------------------------------------------------
+# SCHEMA PROBE (independent review, finding 3).
+# The new columns are added by sql/001_security_additive.sql. If the code is
+# restarted BEFORE that migration runs -- or if the rollback script drops the
+# columns while this code is still running -- an unconditional INSERT naming
+# them raises and /api/status returns 500, i.e. no kiosk can start a shift.
+# So the column set is probed once at startup and the INSERT adapts. Both
+# deployment orders are now safe, and the flags have nothing to do with it.
+# ---------------------------------------------------------------------------
+HAS_STATUS_EXTRA_COLS = False
+HAS_ACTOR_COLS = False
+
+
+def _probe_optional_columns():
+    global HAS_STATUS_EXTRA_COLS, HAS_ACTOR_COLS
+    try:
+        conn = get_conn(); cur = conn.cursor()
+        cur.execute("""SELECT
+            (SELECT COUNT(*) FROM sys.columns
+              WHERE object_id=OBJECT_ID('status_log') AND name IN ('client_version','device_id')),
+            (SELECT COUNT(*) FROM sys.columns
+              WHERE object_id=OBJECT_ID('manual_actions') AND name IN ('actor_account','actor_role','actor_ip'))""")
+        r = cur.fetchone(); conn.close()
+        HAS_STATUS_EXTRA_COLS = bool(r and r[0] == 2)
+        HAS_ACTOR_COLS = bool(r and r[1] == 3)
+    except Exception as exc:
+        log.warning("column probe failed, assuming the pre-migration schema: %s", exc)
+        HAS_STATUS_EXTRA_COLS = HAS_ACTOR_COLS = False
+    log.info("schema probe: status_log extra columns=%s, manual_actions actor columns=%s",
+             HAS_STATUS_EXTRA_COLS, HAS_ACTOR_COLS)
+
+
+_probe_optional_columns()
+
+# ---------------------------------------------------------------------------
+# Security layer (additive). Everything it does is governed by [Security] flags
+# in server_config.ini; with every flag "off" the server behaves exactly as
+# before. See documentation/KIOSK_HARDENING_DEPLOY_NOTE.md.
+# ---------------------------------------------------------------------------
+import security as _securitypkg
+SEC = _securitypkg.install(app, cfg=cfg, get_conn=get_conn, api_key=API_KEY,
+                           verify_session_token=_verify_session_token, log=log)
+
 
 class StatusPayload(BaseModel):
     agent_username: str; agent_hostname: str; status: str
@@ -1013,15 +1239,44 @@ async def get_session():
     return {"token": _issue_session_token(), "expires_in": SESSION_TTL}
 
 @app.post("/api/status", dependencies=[Depends(verify_api_key)])
-async def receive_status(payload: StatusPayload):
+async def receive_status(payload: StatusPayload, request: Request):
     if payload.status not in VALID_STATUSES:
         raise HTTPException(400, f"Invalid status: {payload.status}")
+    # GRC fix (2026-10-07): an empty/whitespace agent_username must never be
+    # accepted. Before this check the request was stored, get_agent_info() matched
+    # the active agents whose windows_username is the empty string (12 rows, e.g.
+    # ids 201/281) and the event was attributed to a random one of them; an
+    # attacker holding a device token could also skip the username half of the
+    # device-binding check by sending nothing. EMERGENCY is never rejected
+    # (safety first), but a blank username is then resolved to NO agent: the
+    # lookup is skipped here and the read queries ignore blank usernames.
+    _claimed = (payload.agent_username or "").strip()
+    if not _claimed and payload.status != "EMERGENCY":
+        raise HTTPException(400, "agent_username must not be empty")
     data = payload.dict()
-    agent_info = get_agent_info(payload.agent_username)
+    if _claimed:
+        agent_info = get_agent_info(payload.agent_username)
+    else:
+        # Blank-username EMERGENCY: record it, attach no agent to it.
+        agent_info = {"full_name": "", "team_leader": ""}
     data.update(agent_info)
-    row_id = db_insert_status(data, "")
+    # SECURITY: device binding is checked (log-only in shadow) and the
+    # server-observed facts are captured. A legitimate legacy request is never
+    # rejected here -- check_device_binding only applies when a device token was
+    # presented, which no installed kiosk does.
+    _dev = getattr(request.state, "sec_device", None)
+    _bind = SEC.layer.check_device_binding(_dev, payload.agent_username,
+                                           payload.agent_hostname,
+                                           SEC.layer.client_ip(request),
+                                           status=payload.status)
+    if not _bind.allowed:
+        raise HTTPException(403, _bind.reason or "device binding mismatch")
+    _cv, _did, _ip = SEC.on_status(request, data,
+                                   agent_known=bool(agent_info.get("team_leader")) or
+                                   agent_info.get("full_name") != payload.agent_username)
+    row_id = db_insert_status(data, _ip or "", _cv, _did)
     log.info(f"Status: {payload.agent_username} -> {payload.status}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"update","agents":attendance,"stats":db_get_stats()})
     if should_notify(payload.status):
         subj = None
@@ -1050,23 +1305,56 @@ async def import_agents(file: UploadFile = File(...)):
     return result
 
 @app.get("/api/agents")
-async def get_agents(tl: Optional[str]=Query(None), active: bool=Query(True)):
-    return db_get_agents(tl, active)
+async def get_agents(request: Request, tl: Optional[str]=Query(None), active: bool=Query(True)):
+    # SECURITY: employee_id / primary_kid / secondary_kid are accepted by Pulse as
+    # a complete sign-in (Backend/Services/AuthService.cs:63-86). They are removed
+    # for unauthenticated callers.
+    # TEAM_LEAD sees only their own team. RTM/DEV unrestricted.
+    tl = SEC.tl_of(request) or tl
+    return SEC.scrub_for(request, SEC.tl_filter(request, db_get_agents(tl, active)))
+
+class AgentGroupUpdate(BaseModel):
+    agent_group: Optional[str] = None
+
+@app.patch("/api/agents/{agent_id}/group", dependencies=[Depends(verify_api_key)])
+async def set_agent_group(agent_id: int, body: AgentGroupUpdate):
+    """Admin-only reclassification of an agent's group (WIC/VOICE/VWIC/BO or
+    NULL for 'Unassigned'). Only this single column is touched; every other
+    agent field, status_log and ShiftEntries row is left untouched."""
+    grp = (body.agent_group or '').strip().upper() or None
+    if grp is not None and grp not in ('WIC', 'VOICE', 'VWIC', 'BO'):
+        raise HTTPException(400, "agent_group must be one of WIC, VOICE, VWIC, BO, or empty")
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute("SELECT id FROM agents WHERE id=?", agent_id)
+    if not cur.fetchone():
+        conn.close(); raise HTTPException(404, f"Agent {agent_id} not found")
+    cur.execute("UPDATE agents SET agent_group=?, updated_at=GETDATE() WHERE id=?", grp, agent_id)
+    conn.commit(); conn.close()
+    return {"agent_id": agent_id, "agent_group": grp}
 
 @app.get("/api/teams")
-async def get_teams():
-    return db_get_teams()
+async def get_teams(request: Request):
+    _tl = SEC.tl_of(request)
+    teams = db_get_teams()
+    return [t for t in teams if t == _tl] if _tl else teams
 
 @app.get("/api/attendance")
-async def get_attendance(date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
+async def get_attendance(request: Request, date: Optional[str]=Query(None), tl: Optional[str]=Query(None)):
     try:
-        return db_get_attendance(date, tl)
+        tl = SEC.tl_of(request) or tl
+        return SEC.scrub_for(request, SEC.tl_filter(request, db_get_attendance(date, tl)))
     except Exception as e:
         log.error(f"get_attendance error: {e}")
         return []
 
 @app.post("/api/manual-checkin", dependencies=[Depends(verify_api_key)])
-async def manual_checkin(payload: ManualActionPayload):
+async def manual_checkin(payload: ManualActionPayload, request: Request = None):
+    # SECURITY: performed_by keeps its column and meaning (db_get_audit_log reads
+    # it, server.py:490-496) but is filled FROM THE SESSION when a supervisor is
+    # authenticated, next to the server-observed account/role/ip.
+    _pb, _acct, _role, _ip = SEC.actor_for(request, payload.performed_by) if request         else (payload.performed_by, None, None, None)
+    if _pb:
+        payload = payload.copy(update={"performed_by": _pb})
     conn = get_conn(); cur = conn.cursor()
     cur.execute("SELECT full_name, windows_username, team_leader FROM agents WHERE id=? AND active=1", payload.agent_id)
     agent = cur.fetchone()
@@ -1077,16 +1365,26 @@ async def manual_checkin(payload: ManualActionPayload):
                    VALUES (?,?,?,?,?,?,?,?)""",
                 win_usr or full_name, 'MANUAL', 'ON_SHIFT', note, datetime.now(),
                 payload.agent_id, payload.work_location, payload.wic_center_id)
-    cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
-                payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
+    if HAS_ACTOR_COLS:
+        cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                                   actor_account,actor_role,actor_ip)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note,
+                    _acct, _role, _ip)
+    else:
+        cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
+                    payload.agent_id, 'MANUAL_CHECKIN', payload.performed_by, note)
     conn.commit(); conn.close()
     log.info(f"Manual checkin: {full_name} by {payload.performed_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"manual_action","data":{"agent_id":payload.agent_id,"action":"MANUAL_CHECKIN"},"agents":attendance,"stats":db_get_stats()})
     return {"success":True}
 
 @app.post("/api/manual-logout", dependencies=[Depends(verify_api_key)])
-async def manual_logout(payload: ManualActionPayload):
+async def manual_logout(payload: ManualActionPayload, request: Request = None):
+    _pb, _acct, _role, _ip = SEC.actor_for(request, payload.performed_by) if request         else (payload.performed_by, None, None, None)
+    if _pb:
+        payload = payload.copy(update={"performed_by": _pb})
     conn = get_conn(); cur = conn.cursor()
     cur.execute("SELECT full_name, windows_username, team_leader FROM agents WHERE id=? AND active=1", payload.agent_id)
     agent = cur.fetchone()
@@ -1095,16 +1393,27 @@ async def manual_logout(payload: ManualActionPayload):
     note = f"Manual logout by {payload.performed_by} / Manuell durch {payload.performed_by}"
     cur.execute("""INSERT INTO status_log (agent_username,agent_hostname,status,note,agent_timestamp,agent_id)
                    VALUES (?,?,?,?,?,?)""", win_usr or full_name, 'MANUAL', 'OFF', note, datetime.now(), payload.agent_id)
-    cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
-                payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
+    if HAS_ACTOR_COLS:
+        cur.execute("""INSERT INTO manual_actions (agent_id,action,performed_by,note,
+                                                   actor_account,actor_role,actor_ip)
+                       VALUES (?,?,?,?,?,?,?)""",
+                    payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note,
+                    _acct, _role, _ip)
+    else:
+        cur.execute("INSERT INTO manual_actions (agent_id,action,performed_by,note) VALUES (?,?,?,?)",
+                    payload.agent_id, 'MANUAL_LOGOUT', payload.performed_by, note)
     conn.commit(); conn.close()
     log.info(f"Manual logout: {full_name} by {payload.performed_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"manual_action","data":{"agent_id":payload.agent_id,"action":"MANUAL_LOGOUT"},"agents":attendance,"stats":db_get_stats()})
     return {"success":True}
 
 @app.post("/api/emergency/ack/{status_log_id}", dependencies=[Depends(verify_api_key)])
-async def ack_emergency(status_log_id: int, payload: AckPayload):
+async def ack_emergency(status_log_id: int, payload: AckPayload, request: Request = None):
+    # SECURITY: forward `request` so manual_logout's SEC.actor_for() can resolve
+    # the real authenticated actor (once supervisor accounts are in use) instead
+    # of silently falling back to the client-claimed acked_by with no identity
+    # check attached (request was previously dropped on this internal call).
     conn = get_conn(); cur = conn.cursor()
     cur.execute("""UPDATE status_log SET emergency_acked=1, emergency_acked_by=?, emergency_acked_at=GETDATE()
                    WHERE id=?""", payload.acked_by, status_log_id)
@@ -1113,9 +1422,9 @@ async def ack_emergency(status_log_id: int, payload: AckPayload):
     conn.commit(); conn.close()
     if row and row[0]:
         manual_payload = ManualActionPayload(agent_id=row[0], performed_by=payload.acked_by, note="Emergency acknowledged")
-        await manual_logout(manual_payload)
+        await manual_logout(manual_payload, request=request)
     log.info(f"Emergency acked: id={status_log_id} by {payload.acked_by}")
-    attendance = db_get_attendance()
+    attendance = SEC.scrub_always(db_get_attendance())
     await manager.broadcast({"type":"emergency_acked","data":{"id":status_log_id,"acked_by":payload.acked_by},"agents":attendance,"stats":db_get_stats()})
     data = {"agent_username":"","status":"EMERGENCY_ACKED","timestamp":datetime.now().isoformat(),
             "note":f"Acknowledged by {payload.acked_by}","full_name":"","team_leader":""}
@@ -1123,27 +1432,31 @@ async def ack_emergency(status_log_id: int, payload: AckPayload):
     return {"success":True}
 
 @app.get("/api/audit-log", dependencies=[Depends(verify_api_key)])
-async def get_audit_log(): return db_get_audit_log()
+async def get_audit_log(request: Request):
+    return SEC.tl_filter(request, db_get_audit_log())
 
 @app.get("/api/history", dependencies=[Depends(verify_api_key)])
-async def get_history(date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
-    return db_get_history(date, status)
+async def get_history(request: Request, date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
+    return SEC.tl_filter(request, db_get_history(date, status))
 
 @app.get("/api/stats", dependencies=[Depends(verify_api_key)])
 async def get_stats(): return db_get_stats()
 
 @app.get("/api/summary", dependencies=[Depends(verify_api_key)])
 async def get_summary(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
-    return db_get_shift_summary(date_from or mon, date_to or today, tl)
+    tl = SEC.tl_of(request) or tl
+    return SEC.tl_filter(request, db_get_shift_summary(date_from or mon, date_to or today, tl, group))
 
 @app.get("/api/export/csv", dependencies=[Depends(verify_api_key)])
-async def export_csv(date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
-    rows = db_get_history(date, status)
+async def export_csv(request: Request, date: Optional[str]=Query(None), status: Optional[str]=Query(None)):
+    rows = SEC.tl_filter(request, db_get_history(date, status))
     out = io.StringIO()
     if rows:
         w = csv.DictWriter(out, fieldnames=rows[0].keys())
@@ -1154,8 +1467,9 @@ async def export_csv(date: Optional[str]=Query(None), status: Optional[str]=Quer
         media_type="text/csv", headers={"Content-Disposition":f"attachment; filename={fn}"})
 
 @app.get("/api/export/attendance/csv", dependencies=[Depends(verify_api_key)])
-async def export_attendance_csv(tl: Optional[str]=Query(None)):
-    rows = db_get_attendance(filter_tl=tl)
+async def export_attendance_csv(request: Request, tl: Optional[str]=Query(None), group: Optional[str]=Query(None)):
+    tl = SEC.tl_of(request) or tl
+    rows = SEC.tl_filter(request, db_get_attendance(filter_tl=tl, filter_group=group))
     out = io.StringIO()
     if rows:
         w = csv.DictWriter(out, fieldnames=rows[0].keys())
@@ -1169,15 +1483,16 @@ async def export_summary_csv(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
     lang:      str           = Query('de'),
 ):
     mon, today = _iso_week_bounds()
-    rows = db_get_shift_summary(date_from or mon, date_to or today, tl)
+    rows = db_get_shift_summary(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
-        'en': ['Date', 'Full Name', 'Team Leader', 'Login', 'Logout', 'Hours', 'Remark'],
-    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
+        'de': ['Datum', 'Name', 'Teamleiter', 'Gruppe', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'],
+        'en': ['Date', 'Full Name', 'Team Leader', 'Group', 'Login', 'Logout', 'Hours', 'Remark'],
+    }.get(lang, ['Datum', 'Name', 'Teamleiter', 'Gruppe', 'Anmeldung', 'Abmeldung', 'Stunden', 'Anmerkung'])
     _R = {
         'de': {'normal': 'Normal', 'auto': 'Auto-Abmeldung', 'ongoing': 'laufend'},
         'en': {'normal': 'Normal', 'auto': 'Auto Logout', 'ongoing': 'ongoing'},
@@ -1198,6 +1513,7 @@ async def export_summary_csv(
             r.get('work_date', ''),
             r.get('full_name') or r.get('agent_username', ''),
             r.get('team_leader', ''),
+            r.get('agent_group') or '',
             _fmt_time(r.get('shift_start')),
             logout_val,
             _fmt_hours(r.get('duration_minutes')),
@@ -1209,8 +1525,9 @@ async def export_summary_csv(
         media_type="text/csv", headers={"Content-Disposition": f"attachment; filename={fn}"})
 
 @app.get("/api/agents/export/csv", dependencies=[Depends(verify_api_key)])
-async def export_agents_csv(tl: Optional[str]=Query(None), active: bool=Query(True)):
-    rows = db_get_agents(tl, active)
+async def export_agents_csv(request: Request, tl: Optional[str]=Query(None), active: bool=Query(True)):
+    tl = SEC.tl_of(request) or tl
+    rows = SEC.tl_filter(request, db_get_agents(tl, active))
     _LABELS = {
         "id": "ID",
         "first_name": "First Name / Vorname",
@@ -1221,6 +1538,7 @@ async def export_agents_csv(tl: Optional[str]=Query(None), active: bool=Query(Tr
         "windows_username": "Windows Username / Benutzername",
         "location": "Location / Standort",
         "engagement": "Engagement / Einsatz",
+        "agent_group": "Group / Gruppe",
         "active": "Active / Aktiv",
         "created_at": "Created / Erstellt",
         "updated_at": "Updated / Aktualisiert",
@@ -1272,15 +1590,180 @@ async def delete_wic_center(wic_id: int):
     log.info(f"WIC center soft-deleted: id={wic_id}")
     return {"success": True}
 
+# ---------------------------------------------------------------------------
+# Pulse "Kiosk Tools" admin endpoints (service-token only)
+# ---------------------------------------------------------------------------
+# Two server-side endpoints behind Pulse's "Kiosk Tools" page (GSDDashboard_secure).
+# They are the HTTP twins of the local admin tools (tools/NOVI_AGENT.bat ->
+# new_agent.ps1 -> admin_cli.py agent create, and tools/build_kiosk_package.ps1 ->
+# admin_cli.py device enroll). They are reachable ONLY with the Pulse service device
+# token (hostname "pulse-backend", enrolled by
+# tools/admin_cli.py device enroll --hostname pulse-backend) -- the same token Pulse
+# already sends as X-Device-Token for /api/attendance and /api/agents. They are never
+# reachable from a kiosk or a browser: the token lives only in Pulse's backend
+# configuration (Kiosk:ServiceToken).
+#
+# SECURITY: the enrolled device token is returned ONCE and is never logged. Only its
+# SHA-256 hash is stored (sec_devices.token_hash); the observation middleware logs
+# device_id/method/path, never the token or the request body.
+PULSE_SERVICE_HOSTNAME = "pulse-backend"
+
+
+def _is_pulse_service(request: Request) -> bool:
+    try:
+        if getattr(request.state, "sec_kind", None) != "device_token":
+            return False
+        dev = getattr(request.state, "sec_device", None) or {}
+        return (dev.get("hostname") or "").strip().lower() == PULSE_SERVICE_HOSTNAME
+    except Exception:
+        return False
+
+
+async def require_pulse_service(request: Request):
+    if not _is_pulse_service(request):
+        raise HTTPException(status_code=403, detail="Pulse service token required")
+
+
+class CreateAgentBody(BaseModel):
+    windows_username: str
+    first_name: str
+    last_name: str
+    team_leader: str
+    agent_group: str
+    employee_id: Optional[str] = None
+    engagement: Optional[str] = None
+    infosys_email: Optional[str] = None
+    eon_email: Optional[str] = None
+    wic_centers: List[int] = []
+
+    @field_validator("windows_username")
+    @classmethod
+    def _validate_username(cls, v: str) -> str:
+        v = (v or "").strip().strip('"').strip()
+        if not v:
+            raise ValueError("windows_username is required")
+        if any(ch in v for ch in " \t,;"):
+            raise ValueError("exactly one windows_username is allowed")
+        return v.upper()
+
+    @field_validator("agent_group")
+    @classmethod
+    def _validate_group(cls, v: str) -> str:
+        v = (v or "").strip().upper()
+        if v not in ("WIC", "VOICE", "VWIC", "BO"):
+            raise ValueError("agent_group must be one of WIC, VOICE, VWIC, BO")
+        return v
+
+
+class EnrollDeviceBody(BaseModel):
+    hostname: str
+
+    @field_validator("hostname")
+    @classmethod
+    def _validate_hostname(cls, v: str) -> str:
+        v = (v or "").strip().strip('"').strip().upper()
+        if not v:
+            raise ValueError("hostname is required")
+        if not re.match(r"^(?![0-9]+$)[A-Za-z0-9](?:[A-Za-z0-9-]{0,13}[A-Za-z0-9])?$", v):
+            raise ValueError("hostname must be a single Windows computer name")
+        return v
+
+
+@app.post("/api/admin/create-agent", dependencies=[Depends(require_pulse_service)])
+async def admin_create_agent(body: CreateAgentBody):
+    username = body.windows_username
+    conn = get_conn(); cur = conn.cursor()
+    try:
+        cur.execute("SELECT id, active FROM agents WHERE windows_username = ?", username)
+        existing = cur.fetchone()
+        if existing:
+            raise HTTPException(status_code=409,
+                detail=f"windows_username {username} already exists (agents.id={existing[0]})")
+        cur.execute(
+            """INSERT INTO agents (first_name, last_name, team_leader, employee_id,
+                                   windows_username, location, engagement, active,
+                                   created_at, updated_at, primary_kid, secondary_kid,
+                                   infosys_email, eon_email, wic_location, agent_group)
+               OUTPUT INSERTED.id
+               VALUES (?,?,?,?,?,?,?,1,GETDATE(),GETDATE(),?,?,?,?,?,?)""",
+            body.first_name.strip(), body.last_name.strip(), body.team_leader.strip(),
+            (body.employee_id or "").strip() or None,
+            username, "", (body.engagement or "").strip() or "",
+            username, None, body.infosys_email, body.eon_email, None, body.agent_group)
+        new_id = cur.fetchone()[0]
+        roles_created = 0
+        for wic_id in body.wic_centers or []:
+            cur.execute("SELECT id FROM wic_centers WHERE id=? AND active=1", wic_id)
+            if not cur.fetchone():
+                continue
+            cur.execute("""SELECT COUNT(*) FROM wic_agent_roles
+                            WHERE wic_center_id=? AND agent_id=? AND role='MAIN'""",
+                        wic_id, new_id)
+            if cur.fetchone()[0] == 0:
+                cur.execute("""INSERT INTO wic_agent_roles (wic_center_id, agent_id, role, active)
+                               VALUES (?,?,?,1)""", wic_id, new_id, "MAIN")
+                roles_created += 1
+        conn.commit()
+    except HTTPException:
+        conn.close()
+        raise
+    except Exception:
+        try: conn.rollback()
+        except Exception: pass
+        conn.close()
+        raise
+    conn.close()
+    log.info("Pulse Kiosk Tools: agent created id=%s username=%s group=%s wic_roles=%s",
+             new_id, username, body.agent_group, roles_created)
+    return {"success": True, "agent_id": new_id, "windows_username": username,
+            "wic_roles_created": roles_created}
+
+
+@app.post("/api/admin/enroll-device", dependencies=[Depends(require_pulse_service)])
+async def admin_enroll_device(body: EnrollDeviceBody):
+    hostname = body.hostname
+    device_id = _securitypkg.crypto.random_token(12)
+    token = _securitypkg.crypto.random_token(32)
+    conn = get_conn(); cur = conn.cursor()
+    cur.execute(
+        """INSERT INTO sec_devices (device_id, hostname, token_hash, created_by, note)
+           SELECT ?,?,?,?,?
+            WHERE NOT EXISTS (SELECT 1 FROM sec_devices WITH (UPDLOCK, HOLDLOCK)
+                               WHERE UPPER(hostname) = UPPER(?) AND revoked_at IS NULL)""",
+        device_id, hostname, _securitypkg.crypto.sha256_hex(token),
+        "pulse-backend", "Pulse Kiosk Tools", hostname)
+    inserted = cur.rowcount
+    conn.commit(); conn.close()
+    if inserted != 1:
+        raise HTTPException(status_code=409,
+            detail=f"hostname {hostname} already has an active device")
+    try:
+        SEC.store.auth_event("device_enrol", username="pulse-backend",
+                             detail=f"device_id={device_id} hostname={hostname}")
+    except Exception:
+        pass
+    legacy_key_fingerprint = _securitypkg.crypto.sha256_hex(API_KEY)
+    log.info("Pulse Kiosk Tools: device enrolled device_id=%s hostname=%s",
+             device_id, hostname)
+    return {"device_id": device_id, "device_token": token, "hostname": hostname,
+            "legacy_key_fingerprint": legacy_key_fingerprint}
+
 @app.get("/api/wic-coverage", dependencies=[Depends(verify_api_key)])
-async def get_wic_coverage(date: str = Query(...), wic_id: int = Query(...)):
+async def get_wic_coverage(request: Request, date: str = Query(...), wic_id: int = Query(...)):
     result = db_get_wic_coverage(date, wic_id)
     if result is None: raise HTTPException(404, "WIC center not found")
+    # The payload is a dict with an agent list; scope the list, keep the shape.
+    if isinstance(result, dict):
+        for key in ("agents", "rows"):
+            if isinstance(result.get(key), list):
+                result[key] = SEC.tl_filter(request, result[key])
+    elif isinstance(result, list):
+        result = SEC.tl_filter(request, result)
     return result
 
 @app.get("/api/wic-agents", dependencies=[Depends(verify_api_key)])
-async def get_wic_agents():
-    return db_get_wic_agents()
+async def get_wic_agents(request: Request):
+    return SEC.tl_filter(request, db_get_wic_agents())
 
 @app.get("/api/agent-lookup", dependencies=[Depends(verify_api_key)])
 async def agent_lookup(username: str = Query(...)):
@@ -1320,11 +1803,21 @@ async def get_agent_location_options(agent_id: int = Query(...)):
 @app.get("/api/today-holiday")
 async def get_today_holiday():
     import urllib.request, json as _json
-    today = datetime.today().strftime("%Y-%m-%d")
+    _today = berlin_today()
+    today = _today.isoformat()
     try:
-        year = datetime.today().year
+        year = _today.year
         def _fetch():
-            with urllib.request.urlopen(f"http://localhost:5000/api/publicholidays?year={year}", timeout=3) as resp:
+            # TEST FENCE: this is a server-side call into the Pulse backend, which
+            # reads the LIVE Pulse database. It must be redirectable or a test
+            # instance silently touches production. Default is unchanged.
+            _hsrc = cfg["Server"].get("holiday_source_url", "http://localhost:5000").rstrip("/")
+            if not _hsrc:
+                # No source configured: return an EMPTY LIST, because the caller
+                # iterates this value. Returning a dict here made the caller raise
+                # AttributeError on every call (independent review, finding 10).
+                return []
+            with urllib.request.urlopen(f"{_hsrc}/api/publicholidays?year={year}", timeout=3) as resp:
                 return _json.loads(resp.read())
         holidays = await asyncio.to_thread(_fetch)
         for h in holidays:
@@ -1362,32 +1855,32 @@ async def export_wic_coverage_xlsx(date: str = Query(...), wic_id: int = Query(.
 async def export_worked_report_xlsx(lang: str = Query('de')):
     from openpyxl.styles import Font
     conn = get_conn(); cur = conn.cursor()
-    cur.execute("""
+    cur.execute(f"""
         SELECT
-          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= CAST(GETDATE() AS DATE)
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= {BERLIN_NOW_DATE_SQL}
                               THEN agent_username END),
-          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+          COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-7,{BERLIN_NOW_DATE_SQL})
                               THEN agent_username END),
           COUNT(DISTINCT agent_username)
         FROM status_log
         WHERE status='ON_SHIFT'
-        AND TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+        AND TRY_CONVERT(datetime2, agent_timestamp) >= DATEADD(DAY,-14,{BERLIN_NOW_DATE_SQL})
     """)
     r = cur.fetchone()
     today_n, d7_n, d14_n = r[0], r[1], r[2]
-    cur.execute("""
+    cur.execute(f"""
         SELECT sl.agent_username,
                MAX(COALESCE(a.full_name, sl.agent_username)) AS full_name,
                MAX(COALESCE(a.team_leader, '')) AS team_leader,
-               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= CAST(GETDATE() AS DATE)
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= {BERLIN_NOW_DATE_SQL}
                                    THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
-               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-7,CAST(GETDATE() AS DATE))
+               COUNT(DISTINCT CASE WHEN TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-7,{BERLIN_NOW_DATE_SQL})
                                    THEN CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE) END),
                COUNT(DISTINCT CAST(TRY_CONVERT(datetime2, sl.agent_timestamp) AS DATE))
         FROM status_log sl
         LEFT JOIN agents a ON (sl.agent_username = a.windows_username OR sl.agent_id = a.id)
         WHERE sl.status='ON_SHIFT'
-        AND TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-14,CAST(GETDATE() AS DATE))
+        AND TRY_CONVERT(datetime2, sl.agent_timestamp) >= DATEADD(DAY,-14,{BERLIN_NOW_DATE_SQL})
         GROUP BY sl.agent_username
         ORDER BY sl.agent_username
     """)
@@ -1418,34 +1911,38 @@ async def export_worked_report_xlsx(lang: str = Query('de')):
     for row in detail:
         ws2.append([row[0], row[1] or "", row[2] or "", row[3], row[4], row[5]])
     out = io.BytesIO(); wb.save(out); out.seek(0)
-    fn = f"Worked_Report_{datetime.now().strftime('%Y-%m-%d')}.xlsx"
+    fn = f"Worked_Report_{berlin_today().isoformat()}.xlsx"
     return StreamingResponse(out,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename={fn}"})
 
 @app.get("/api/worked-report", dependencies=[Depends(verify_api_key)])
 async def get_worked_report(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
 ):
     mon, today = _iso_week_bounds()
-    return db_get_worked_report(date_from or mon, date_to or today, tl)
+    tl = SEC.tl_of(request) or tl
+    return SEC.tl_filter(request, db_get_worked_report(date_from or mon, date_to or today, tl, group))
 
 @app.get("/api/worked-report/csv", dependencies=[Depends(verify_api_key)])
 async def export_worked_report_csv(
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     tl:        Optional[str] = Query(None),
+    group:     Optional[str] = Query(None),
     lang:      str           = Query('de'),
 ):
     mon, today = _iso_week_bounds()
-    rows = db_get_worked_report(date_from or mon, date_to or today, tl)
+    rows = db_get_worked_report(date_from or mon, date_to or today, tl, group)
     sep = ';' if lang == 'de' else ','
     _H = {
-        'de': ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
-        'en': ['Full Name', 'Team Leader', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
-    }.get(lang, ['Name', 'Teamleiter', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
+        'de': ['Name', 'Teamleiter', 'Gruppe', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'],
+        'en': ['Full Name', 'Team Leader', 'Group', 'Days Worked', 'Total Hours', 'Avg Hours/Day', 'Auto-Logouts'],
+    }.get(lang, ['Name', 'Teamleiter', 'Gruppe', 'Arbeitstage', 'Gesamtstunden', '\xd8 Stunden/Tag', 'Auto-Abmeldungen'])
     out = io.StringIO()
     w = csv.writer(out, delimiter=sep)
     w.writerow(_H)
@@ -1453,6 +1950,7 @@ async def export_worked_report_csv(
         w.writerow([
             r.get('full_name') or r.get('agent_username', ''),
             r.get('team_leader', ''),
+            r.get('agent_group') or '',
             r.get('days_worked', 0),
             r.get('total_hours', 0),
             r.get('avg_hours_day', 0),
@@ -1465,13 +1963,15 @@ async def export_worked_report_csv(
 
 @app.get("/api/logout-audit", dependencies=[Depends(verify_api_key)])
 async def get_logout_audit(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     type:      str           = Query('all'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
-    return db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
+    return SEC.tl_filter(request, db_get_logout_audit(date_from or thirty_ago, date_to or today, type))
 
 @app.get("/api/logout-audit/csv", dependencies=[Depends(verify_api_key)])
 async def export_logout_audit_csv(
@@ -1480,8 +1980,9 @@ async def export_logout_audit_csv(
     type:      str           = Query('all'),
     lang:      str           = Query('de'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
     rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
     is_de = lang == 'de'
     _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
@@ -1517,8 +2018,9 @@ async def export_logout_audit_xlsx(
     type:      str           = Query('all'),
     lang:      str           = Query('de'),
 ):
-    today = _date.today().isoformat()
-    thirty_ago = (_date.today() - timedelta(days=30)).isoformat()
+    _today = berlin_today()
+    today = _today.isoformat()
+    thirty_ago = (_today - timedelta(days=30)).isoformat()
     rows = db_get_logout_audit(date_from or thirty_ago, date_to or today, type)
     is_de = lang == 'de'
     _TL = {'SELF': ('Selbst','Self'), 'MANUAL': ('Manuell','Manual'),
@@ -1553,12 +2055,13 @@ async def export_logout_audit_xlsx(
 
 @app.get("/api/wic-attendance", dependencies=[Depends(verify_api_key)])
 async def get_wic_attendance(
+    request: Request,
     date_from: Optional[str] = Query(None),
     date_to:   Optional[str] = Query(None),
     center_id: Optional[int] = Query(None),
 ):
     _, today = _iso_week_bounds()
-    return db_get_wic_attendance(date_from or today, date_to or today, center_id)
+    return SEC.tl_filter(request, db_get_wic_attendance(date_from or today, date_to or today, center_id))
 
 @app.get("/api/wic-attendance/csv", dependencies=[Depends(verify_api_key)])
 async def export_wic_attendance_csv(
@@ -1640,8 +2143,8 @@ async def export_wic_attendance_xlsx(
 async def agents_template():
     wb = openpyxl.Workbook()
     ws = wb.active; ws.title = "Agents"
-    ws.append(["first_name","last_name","team_leader","employee_id","windows_username","active"])
-    ws.append(["John","Doe","Maria Schmidt","EMP-0001","john.doe",1])
+    ws.append(["first_name","last_name","team_leader","employee_id","windows_username","agent_group","active"])
+    ws.append(["John","Doe","Maria Schmidt","EMP-0001","john.doe","WIC",1])
     out = io.BytesIO(); wb.save(out); out.seek(0)
     return StreamingResponse(out, media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition":"attachment; filename=agents_template.xlsx"})
@@ -1650,7 +2153,9 @@ async def agents_template():
 async def websocket_endpoint(ws: WebSocket):
     await manager.connect(ws)
     try:
-        attendance = db_get_attendance()
+        # SECURITY: /ws has no per-message credential, so it is always treated as
+        # an anonymous caller and identifiers are stripped when the flag enforces.
+        attendance = SEC.scrub_always(db_get_attendance())
         await ws.send_json({"type":"initial_state","agents":attendance,"stats":db_get_stats(),"teams":db_get_teams()})
     except WebSocketDisconnect:
         log.info("WS init: client disconnected before initial state was sent")
@@ -1773,6 +2278,8 @@ table,time,input[type=number]{font-variant-numeric:tabular-nums}
 .counter.active,.la-kpi.active{background:rgb(var(--surface-active));box-shadow:inset 0 0 0 1px rgb(var(--border-strong))}
 .counter [id^=cnt-]{font:700 30px/38px var(--font-mono);color:var(--metric-color)}
 .counter [data-i18n]{font-size:11px;line-height:16px;font-weight:500;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--text-tertiary))}
+.group-tab .group-tab-label{font-size:11px;line-height:16px;font-weight:500;text-transform:uppercase;letter-spacing:.04em;color:rgb(var(--text-tertiary))}
+.group-tab .group-count{font:700 24px/30px var(--font-mono);color:rgb(var(--text-secondary))}
 .live-dot{display:inline-block;flex-shrink:0;width:8px;height:8px;border-radius:50%;background:rgb(var(--signal-live));vertical-align:middle;animation:pulse-live 2s infinite}
 @keyframes pulse-live{0%,100%{box-shadow:0 0 0 0 rgb(var(--signal-live) / .35)}50%{box-shadow:0 0 0 4px rgb(var(--signal-live) / 0)}}
 .seg-ctrl{display:inline-flex;padding:2px;background:rgb(var(--surface-sunken));border:1px solid rgb(var(--border-subtle));border-radius:var(--radius-md);gap:2px}
@@ -1950,7 +2457,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 </style>
 </head>
 <body>
-<a class="skip-link" href="#main-content" data-i18n="skip_content">Zum Inhalt</a>
+<a class="skip-link" href="#main-content" data-i18n="skip_content">Skip to content</a>
 <div class="app-shell">
 <button class="nav-backdrop" onclick="setMobileNav(false)" tabindex="-1" data-i18n-aria="nav_close"></button>
 <aside class="sidebar" id="sidebar" data-i18n-aria="nav_main">
@@ -1959,19 +2466,19 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
     <span class="nav-text">ShiftKiosk <span style="color:rgb(var(--nav-muted));font-weight:400">/ Pulse</span></span>
   </div>
   <nav class="nav-scroll" data-i18n-aria="nav_main">
-    <div class="nav-group" id="navOperations"><p class="nav-label" data-i18n="nav_operations">Betrieb</p></div>
+    <div class="nav-group" id="navOperations"><p class="nav-label" data-i18n="nav_operations">Operations</p></div>
     <div class="nav-group" id="navWic"><p class="nav-label" data-i18n="nav_wic">WIC Management</p></div>
-    <div class="nav-group" id="navAdmin"><p class="nav-label" data-i18n="nav_administration">Verwaltung</p></div>
+    <div class="nav-group" id="navAdmin"><p class="nav-label" data-i18n="nav_administration">Administration</p></div>
   </nav>
   <div class="sidebar-footer">
-    <button id="collapseBtn" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="true"><svg id="collapseIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m14 6-6 6 6 6"/></svg><span class="nav-text" data-i18n="nav_collapse">Einklappen</span></button>
+    <button id="collapseBtn" onclick="toggleSidebar()" aria-controls="sidebar" aria-expanded="true"><svg id="collapseIcon" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="m14 6-6 6 6 6"/></svg><span class="nav-text" data-i18n="nav_collapse">Collapse sidebar</span></button>
     <p>Infosys E.ON · GSD / WIC</p>
   </div>
 </aside>
 <div class="app-column">
 <header class="topbar">
   <button class="mobile-menu icon-btn" id="menuBtn" onclick="setMobileNav(!document.body.classList.contains('nav-open'))" aria-controls="sidebar" aria-expanded="false" data-i18n-aria="nav_open"><svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
-  <span class="topbar-title" id="topbarTitle" data-i18n="tab_live">Anwesenheit</span>
+  <span class="topbar-title" id="topbarTitle" data-i18n="tab_live">Live</span>
   <div class="header-right">
     <time id="clock"></time>
     <span class="topbar-divider" aria-hidden="true"></span>
@@ -1980,8 +2487,8 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
       <button class="seg-btn" id="btnEN" onclick="setLang('en')">EN</button>
     </div>
     <div class="seg-ctrl" id="themeCtrl">
-      <button class="seg-btn" id="btnLight" onclick="setThemeMode('light')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg><span data-i18n="lbl_light">Hell</span></button>
-      <button class="seg-btn active" id="btnDark" onclick="setThemeMode('dark')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span data-i18n="lbl_dark">Dunkel</span></button>
+      <button class="seg-btn" id="btnLight" onclick="setThemeMode('light')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg><span data-i18n="lbl_light">Light</span></button>
+      <button class="seg-btn active" id="btnDark" onclick="setThemeMode('dark')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg><span data-i18n="lbl_dark">Dark</span></button>
     </div>
     <button class="mute-btn" id="muteBtn" onclick="toggleMute()" aria-pressed="false"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"/><path d="M19.07 4.93a10 10 0 0 1 0 14.14"/><path d="M15.54 8.46a5 5 0 0 1 0 7.07"/></svg><span class="control-label" id="muteBtnText"></span></button>
     <button class="icon-btn" id="refreshBtn" onclick="refreshData()" data-i18n-aria="btn_refresh_hdr"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg><span class="control-label" data-i18n="btn_refresh_hdr"></span></button>
@@ -1993,63 +2500,72 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <button id="emerg-banner" onclick="switchTab('live')" aria-live="assertive"></button>
 <div id="reconnect-banner" role="status"></div>
 <div class="page-heading">
-  <div><div class="eyebrow" id="pageGroup" data-i18n="nav_operations">Betrieb</div><h1 id="pageTitle" data-i18n="tab_live">Anwesenheit</h1><p id="pageDescription" data-i18n="desc_live"></p></div>
+  <div><div class="eyebrow" id="pageGroup" data-i18n="nav_operations">Operations</div><h1 id="pageTitle" data-i18n="tab_live">Live</h1><p id="pageDescription" data-i18n="desc_live"></p></div>
   <span class="connection-state" id="connectionState" role="status"><span class="live-dot"></span><span id="connectionText" data-i18n="connection_connecting"></span></span>
 </div>
 <div class="counters">
-  <button class="counter c-on" data-status="ACTIVE" onclick="filterByStatus('ACTIVE')"><span data-i18n="cnt_on_lbl">Im Dienst</span><span id="cnt-on">0</span></button>
-  <button class="counter c-sick" data-status="SICK" onclick="filterByStatus('SICK')"><span data-i18n="cnt_sick_lbl">Krank</span><span id="cnt-sick">0</span></button>
-  <button class="counter c-off" data-status="DONE" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Abwesend</span><span id="cnt-off">0</span></button>
-  <button class="counter c-emerg" data-status="EMERGENCY" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Notfall</span><span id="cnt-emerg">0</span></button>
-  <button class="counter c-notchecked" data-status="NOT_CHECKED_IN" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Nicht eingecheckt</span><span id="cnt-notchecked">0</span></button>
+  <button class="counter c-on" data-status="ACTIVE" onclick="filterByStatus('ACTIVE')"><span data-i18n="cnt_on_lbl">On Shift</span><span id="cnt-on">0</span></button>
+  <button class="counter c-sick" data-status="SICK" onclick="filterByStatus('SICK')"><span data-i18n="cnt_sick_lbl">Sick</span><span id="cnt-sick">0</span></button>
+  <button class="counter c-off" data-status="DONE" onclick="filterByStatus('DONE')"><span data-i18n="cnt_off_lbl">Off</span><span id="cnt-off">0</span></button>
+  <button class="counter c-emerg" data-status="EMERGENCY" onclick="filterByStatus('EMERGENCY')"><span data-i18n="cnt_emerg_lbl">Emergency</span><span id="cnt-emerg">0</span></button>
+  <button class="counter c-notchecked" data-status="NOT_CHECKED_IN" onclick="filterByStatus('NOT_CHECKED_IN')"><span data-i18n="cnt_notchecked_lbl">Not checked in</span><span id="cnt-notchecked">0</span></button>
   <button class="counter c-pause" data-status="PAUSE" onclick="filterByStatus('PAUSE')"><span data-i18n="cnt_pause_lbl">Pause</span><span id="cnt-pause">0</span></button>
 </div>
 <div class="tabs" id="navigationSource" hidden>
-  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')"><span class="live-dot"></span><span data-i18n="tab_live">Anwesenheit</span></div>
-  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span data-i18n="tab_summary">Schichtübersicht</span></div>
+  <div class="tab active" id="tab-btn-live" onclick="switchTab('live')"><span class="live-dot"></span><span data-i18n="tab_live">Live</span></div>
+  <div class="tab" id="tab-btn-summary" onclick="switchTab('summary')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><rect x="3" y="4" width="18" height="18" rx="2" ry="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/></svg><span data-i18n="tab_summary">Shift Summary</span></div>
   <div class="tab" id="tab-btn-import" onclick="switchTab('import')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="17 8 12 3 7 8"/><line x1="12" y1="3" x2="12" y2="15"/></svg><span data-i18n="tab_import">Import / Admin</span></div>
-  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span data-i18n="tab_audit">Protokoll</span></div>
-  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="tab_wic">WIC-Bericht</span></div>
-  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span data-i18n="tab_wicagents">WIC Agenten</span></div>
-  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span data-i18n="tab_wicreport">WIC Anwesenheit</span></div>
-  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="tab_worked">Arbeitsstunden</span></div>
+  <div class="tab" id="tab-btn-audit" onclick="switchTab('audit')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/></svg><span data-i18n="tab_audit">Audit Log</span></div>
+  <div class="tab" id="tab-btn-wic" onclick="switchTab('wic')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="tab_wic">WIC Coverage</span></div>
+  <div class="tab" id="tab-btn-wicagents" onclick="switchTab('wicagents')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg><span data-i18n="tab_wicagents">WIC Agents</span></div>
+  <div class="tab" id="tab-btn-wicreport" onclick="switchTab('wicreport')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"/><circle cx="12" cy="10" r="3"/></svg><span data-i18n="tab_wicreport">WIC Attendance</span></div>
+  <div class="tab" id="tab-btn-worked" onclick="switchTab('worked')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="margin-right:4px;vertical-align:middle"><circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/></svg><span data-i18n="tab_worked">Hours Report</span></div>
 </div>
 
 <!-- LIVE TAB -->
 <div id="tab-live" class="tab-content active">
+  <div class="group-tabs" id="groupTabs" style="display:flex;gap:6px;margin-bottom:12px;flex-wrap:wrap">
+    <button class="counter group-tab active" data-group="" onclick="setGroupFilter('')"><span class="group-tab-label" data-i18n="grp_all">All</span><span class="group-count" data-count-group="">0</span></button>
+    <button class="counter group-tab" data-group="WIC" onclick="setGroupFilter('WIC')"><span class="group-tab-label">WIC</span><span class="group-count" data-count-group="WIC">0</span></button>
+    <button class="counter group-tab" data-group="VOICE" onclick="setGroupFilter('VOICE')"><span class="group-tab-label" data-i18n="grp_voice">Voice</span><span class="group-count" data-count-group="VOICE">0</span></button>
+    <button class="counter group-tab" data-group="VWIC" onclick="setGroupFilter('VWIC')"><span class="group-tab-label">VWIC</span><span class="group-count" data-count-group="VWIC">0</span></button>
+    <button class="counter group-tab" data-group="BO" onclick="setGroupFilter('BO')"><span class="group-tab-label">BO</span><span class="group-count" data-count-group="BO">0</span></button>
+    <button class="counter group-tab" data-group="UNASSIGNED" onclick="setGroupFilter('UNASSIGNED')"><span class="group-tab-label" data-i18n="grp_unassigned">Unassigned</span><span class="group-count" data-count-group="UNASSIGNED">0</span></button>
+  </div>
   <div class="toolbar">
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="tlFilter" onchange="applyTLFilter(this.value)">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
     <label><span data-i18n="lbl_status">Status</span>: <select id="statusFilter" onchange="applyStatusFilter(this.value)">
-      <option value="" data-i18n="opt_all">Alle</option>
-      <option value="NOT_CHECKED_IN" data-i18n="opt_not_checked">Nicht eingecheckt</option>
-      <option value="ACTIVE" data-i18n="opt_active">Aktiv</option>
-      <option value="SICK" data-i18n="opt_sick">Krank</option>
-      <option value="DONE" data-i18n="opt_off">Abwesend</option>
-      <option value="EMERGENCY" data-i18n="opt_emergency">Notfall</option>
-      <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto-Abmeldung</option>
+      <option value="" data-i18n="opt_all">All</option>
+      <option value="NOT_CHECKED_IN" data-i18n="opt_not_checked">Not Checked In</option>
+      <option value="ACTIVE" data-i18n="opt_active">Active</option>
+      <option value="SICK" data-i18n="opt_sick">Sick</option>
+      <option value="DONE" data-i18n="opt_off">Off</option>
+      <option value="EMERGENCY" data-i18n="opt_emergency">Emergency</option>
+      <option value="AUTO_LOGOUT" data-i18n="opt_auto_logout">Auto Logout</option>
       <option value="PAUSE" data-i18n="opt_pause">Pause</option>
     </select></label>
     <label><span data-i18n="lbl_agent">Agent</span>: <input type="text" id="agentFilter" oninput="applyAgentFilter(this.value)" data-i18n-ph="ph_search_name" placeholder="Name suchen" style="width:160px"></label>
-    <label><span data-i18n="lbl_performed_by">Durchgeführt von</span>:
+    <label><span data-i18n="lbl_performed_by">Performed by</span>:
       <input class="performed-by-input" id="performedBy" data-i18n-ph="ph_your_name" placeholder="Ihr Name" value="">
     </label>
     <button onclick="exportAttendanceCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
-    <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Arbeits-Bericht</span></button>
+    <button onclick="exportWorkedReport()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_worked_report">Hours Report</span></button>
     <button onclick="showLive()" class="btn-primary"><span class="live-dot"></span><span data-i18n="btn_live">Live</span></button>
     <span id="last-update" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
   <div class="table-wrap"><table>
     <thead id="liveHead"><tr>
-      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_full_name">Full Name</th>
       <th data-i18n="th_tl">Team Leader</th>
+      <th data-i18n="th_group">Group</th>
       <th data-i18n="th_status">Status</th>
-      <th data-i18n="th_checkin">Einchecken</th>
-      <th data-i18n="th_on_shift">Im Dienst</th>
-      <th data-i18n="th_checkout">Abmelden</th>
-      <th data-i18n="th_note">Notiz</th>
-      <th data-i18n="th_actions">Aktionen</th>
+      <th data-i18n="th_checkin">Check-in</th>
+      <th data-i18n="th_on_shift">On Shift</th>
+      <th data-i18n="th_checkout">Check-out</th>
+      <th data-i18n="th_note">Note</th>
+      <th data-i18n="th_actions">Actions</th>
     </tr></thead>
     <tbody id="liveBody"></tbody>
   </table></div>
@@ -2058,77 +2574,95 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- SUMMARY TAB -->
 <div id="tab-summary" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="summaryFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="summaryTo"></label>
-    <button onclick="setThisWeek();loadSummary();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="summaryFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="summaryTo"></label>
+    <button onclick="setThisWeek();loadSummary();" data-i18n="btn_this_week">This Week</button>
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="summaryTLFilter" onchange="loadSummary()">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
-    <button onclick="loadSummary()" data-i18n="btn_filter">Filtern</button>
+    <label><span data-i18n="lbl_group_filter">Group</span>: <select id="summaryGroupFilter" onchange="loadSummary()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="All">All</option>
+      <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
+      <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
+      <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
+      <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Unassigned">Unassigned</option>
+    </select></label>
+    <button onclick="loadSummary()" data-i18n="btn_filter">Filter</button>
     <button onclick="exportSummaryCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="lbl_date">Datum</th>
-    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="lbl_date">Date</th>
+    <th data-i18n="th_full_name">Full Name</th>
     <th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_login">Anmeldung</th>
-    <th data-i18n="th_logout">Abmeldung</th>
-    <th data-i18n="th_hours">Stunden</th>
-    <th data-i18n="th_remark">Anmerkung</th>
+    <th data-i18n="th_group">Group</th>
+    <th data-i18n="th_login">Login</th>
+    <th data-i18n="th_logout">Logout</th>
+    <th data-i18n="th_hours">Hours</th>
+    <th data-i18n="th_remark">Remark</th>
   </tr></thead><tbody id="summaryBody"></tbody></table></div>
 </div>
 
 <!-- WORKED REPORT TAB -->
 <div id="tab-worked" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="workedFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="workedTo"></label>
-    <button onclick="setWorkedThisWeek();loadWorkedReport();loadLogoutAudit();" data-i18n="btn_this_week">Diese Woche</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="workedFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="workedTo"></label>
+    <button onclick="setWorkedThisWeek();loadWorkedReport();loadLogoutAudit();" data-i18n="btn_this_week">This Week</button>
     <label><span data-i18n="lbl_tl_filter">TL Filter</span>: <select id="workedTLFilter" onchange="loadWorkedReport()">
-      <option value="" data-i18n="opt_all_teams">Alle Teams</option>
+      <option value="" data-i18n="opt_all_teams">All Teams</option>
     </select></label>
-    <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filtern</button>
+    <label><span data-i18n="lbl_group_filter">Group</span>: <select id="workedGroupFilter" onchange="loadWorkedReport()">
+      <option value="" data-group-opt="" data-i18n="grp_all" data-glabel="All">All</option>
+      <option value="WIC" data-group-opt="WIC" data-glabel="WIC">WIC</option>
+      <option value="VOICE" data-group-opt="VOICE" data-i18n="grp_voice" data-glabel="Voice">Voice</option>
+      <option value="VWIC" data-group-opt="VWIC" data-glabel="VWIC">VWIC</option>
+      <option value="BO" data-group-opt="BO" data-glabel="BO">BO</option>
+      <option value="UNASSIGNED" data-group-opt="UNASSIGNED" data-i18n="grp_unassigned" data-glabel="Unassigned">Unassigned</option>
+    </select></label>
+    <button onclick="loadWorkedReport();loadLogoutAudit();" data-i18n="btn_filter">Filter</button>
     <button onclick="exportWorkedCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th>
+    <th data-i18n="th_full_name">Full Name</th>
     <th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_days_worked">Arbeitstage</th>
-    <th data-i18n="th_total_hours">Gesamtstunden</th>
-    <th data-i18n="th_avg_hours">\xD8 Std/Tag</th>
-    <th data-i18n="th_auto_logouts">Auto-Abmeldungen</th>
+    <th data-i18n="th_group">Group</th>
+    <th data-i18n="th_days_worked">Days Worked</th>
+    <th data-i18n="th_total_hours">Total Hours</th>
+    <th data-i18n="th_avg_hours">Avg h/Day</th>
+    <th data-i18n="th_auto_logouts">Auto-Logouts</th>
   </tr></thead><tbody id="workedBody"></tbody></table></div>
 
   <!-- LOGOUT AUDIT SECTION -->
   <div class="la-section">
-    <div class="la-section-title" data-i18n="la_title">Abmelde-Prüfung</div>
+    <div class="la-section-title" data-i18n="la_title">Logout Audit</div>
     <div style="display:flex;align-items:center;gap:12px;margin-bottom:10px;flex-wrap:wrap">
       <div class="seg-ctrl" id="laTypeCtrl">
-        <button class="seg-btn active" data-type="all" onclick="setLaType('all')" data-i18n="la_all">Alle</button>
-        <button class="seg-btn" data-type="SELF" onclick="setLaType('SELF')" data-i18n="la_self">Selbst</button>
-        <button class="seg-btn" data-type="MANUAL" onclick="setLaType('MANUAL')" data-i18n="la_manual">Manuell</button>
-        <button class="seg-btn" data-type="AUTO" onclick="setLaType('AUTO')" data-i18n="la_auto">Automatisch</button>
-        <button class="seg-btn" data-type="OPEN" onclick="setLaType('OPEN')" data-i18n="la_open">Offen</button>
+        <button class="seg-btn active" data-type="all" onclick="setLaType('all')" data-i18n="la_all">All</button>
+        <button class="seg-btn" data-type="SELF" onclick="setLaType('SELF')" data-i18n="la_self">Self</button>
+        <button class="seg-btn" data-type="MANUAL" onclick="setLaType('MANUAL')" data-i18n="la_manual">Manual</button>
+        <button class="seg-btn" data-type="AUTO" onclick="setLaType('AUTO')" data-i18n="la_auto">Automatic</button>
+        <button class="seg-btn" data-type="OPEN" onclick="setLaType('OPEN')" data-i18n="la_open">Open</button>
       </div>
       <button onclick="exportLaCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>CSV</button>
       <button onclick="exportLaXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>XLSX</button>
     </div>
     <div class="la-kpi-row" id="laKpiRow">
-      <div class="la-kpi la-SELF" id="laKpiSelf" onclick="setLaType('SELF')"><div id="laKpiSelfN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_self">Selbst</div></div>
-      <div class="la-kpi la-MANUAL" id="laKpiManual" onclick="setLaType('MANUAL')"><div id="laKpiManualN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_manual">Manuell</div></div>
-      <div class="la-kpi la-AUTO" id="laKpiAuto" onclick="setLaType('AUTO')"><div id="laKpiAutoN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_auto">Automatisch</div></div>
-      <div class="la-kpi la-OPEN" id="laKpiOpen" onclick="setLaType('OPEN')"><div id="laKpiOpenN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_open">Offen</div></div>
+      <div class="la-kpi la-SELF" id="laKpiSelf" onclick="setLaType('SELF')"><div id="laKpiSelfN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_self">Self</div></div>
+      <div class="la-kpi la-MANUAL" id="laKpiManual" onclick="setLaType('MANUAL')"><div id="laKpiManualN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_manual">Manual</div></div>
+      <div class="la-kpi la-AUTO" id="laKpiAuto" onclick="setLaType('AUTO')"><div id="laKpiAutoN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_auto">Automatic</div></div>
+      <div class="la-kpi la-OPEN" id="laKpiOpen" onclick="setLaType('OPEN')"><div id="laKpiOpenN">0</div><div style="font-size:.74rem;font-weight:400" data-i18n="la_open">Open</div></div>
     </div>
     <div class="table-wrap"><table><thead><tr>
-      <th data-i18n="th_date">Datum</th>
-      <th data-i18n="th_full_name">Name</th>
+      <th data-i18n="th_date">Date</th>
+      <th data-i18n="th_full_name">Full Name</th>
       <th data-i18n="th_tl">Team Leader</th>
       <th>WIC</th>
-      <th data-i18n="la_checkin">Anmeldung</th>
-      <th data-i18n="la_checkout">Abmeldung</th>
-      <th data-i18n="la_hours">Stunden</th>
-      <th data-i18n="la_logout_type">Abmeldeart</th>
-      <th data-i18n="la_closed_by">Geschlossen von</th>
+      <th data-i18n="la_checkin">Check-in</th>
+      <th data-i18n="la_checkout">Check-out</th>
+      <th data-i18n="la_hours">Hours</th>
+      <th data-i18n="la_logout_type">Logout Type</th>
+      <th data-i18n="la_closed_by">Closed By</th>
     </tr></thead><tbody id="laBody"></tbody></table></div>
   </div>
 </div>
@@ -2136,82 +2670,83 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- IMPORT TAB -->
 <div id="tab-import" class="tab-content">
   <form class="import-box" id="agentImportForm" onsubmit="importAgents(event)">
-    <h3 data-i18n="import_title">Agenten importieren</h3>
+    <h3 data-i18n="import_title">Import agents</h3>
     <p data-i18n="import_description"></p>
-    <label for="agentImportFile" data-i18n="import_file">Excel-Datei (.xlsx)</label>
+    <label for="agentImportFile" data-i18n="import_file">Excel file (.xlsx)</label>
     <input type="file" id="agentImportFile" accept=".xlsx" required>
     <div class="dialog-actions">
-      <button type="button" onclick="window.open('/api/agents-template','_blank')" data-i18n="import_template">Vorlage herunterladen</button>
-      <button type="submit" id="agentImportBtn" class="btn-primary" data-i18n="import_submit">Importieren</button>
+      <button type="button" onclick="window.open('/api/agents-template','_blank')" data-i18n="import_template">Download template</button>
+      <button type="submit" id="agentImportBtn" class="btn-primary" data-i18n="import_submit">Import</button>
     </div>
     <div id="importResult" class="result-box" role="status" hidden></div>
   </form>
-  <div class="section-title" data-i18n="sec_agent_list">Agentenliste</div>
+  <div class="section-title" data-i18n="sec_agent_list">Agent List</div>
   <div class="toolbar">
     <label><span data-i18n="lbl_tl">TL</span>: <select id="agentTLFilter" onchange="loadAgentList()">
-      <option value="" data-i18n="opt_all_simple">Alle</option>
+      <option value="" data-i18n="opt_all_simple">All</option>
     </select></label>
-    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Inaktive anzeigen</span></label>
+    <label><input type="checkbox" id="showInactive" onchange="loadAgentList()"> <span data-i18n="lbl_show_inactive">Show inactive</span></label>
     <button onclick="exportAgentsCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Mitarb.-Nr.</th>
-    <th data-i18n="th_windows_username">Benutzername</th><th data-i18n="th_location">Standort</th><th data-i18n="th_active_hdr">Aktiv</th>
+    <th data-i18n="th_full_name">Full Name</th><th data-i18n="th_tl">Team Leader</th><th data-i18n="th_employee_id">Employee ID</th>
+    <th data-i18n="th_windows_username">Windows Username</th><th data-i18n="th_location">Location</th>
+    <th data-i18n="th_group">Group</th><th data-i18n="th_active_hdr">Active</th>
   </tr></thead><tbody id="agentListBody"></tbody></table></div>
-  <div class="section-title" data-i18n="sec_wic_centers">WIC-Zentren</div>
+  <div class="section-title" data-i18n="sec_wic_centers">WIC Centers</div>
   <div class="toolbar">
-    <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ WIC-Zentrum hinzufügen</button>
+    <button onclick="showWicForm()" class="btn-primary" data-i18n="btn_add_wic">+ Add WIC Center</button>
   </div>
   <dialog id="wicForm" class="dialog wic-form-panel" aria-labelledby="wicFormTitle">
-    <div class="dialog-heading"><h2 id="wicFormTitle" data-i18n="sec_wic_centers">WIC-Zentren</h2><button class="icon-btn" onclick="cancelWicForm()" data-i18n-aria="nav_close">&times;</button></div>
+    <div class="dialog-heading"><h2 id="wicFormTitle" data-i18n="sec_wic_centers">WIC Centers</h2><button class="icon-btn" onclick="cancelWicForm()" data-i18n-aria="nav_close">&times;</button></div>
     <input type="hidden" id="wicEditId">
     <div class="wic-fields">
-      <label><span data-i18n="lbl_wic_city">Stadt *</span><input type="text" id="wicCity" class="form-input" data-i18n-ph="ph_wic_city" placeholder="Stadt" style="min-width:160px"></label>
-      <label><span data-i18n="lbl_wic_loc_id">Standort-ID</span><input type="text" id="wicLocation" class="form-input" data-i18n-ph="ph_wic_loc_id" placeholder="z.B. DE~45131~Essen~…" style="min-width:240px"></label>
-      <label><span data-i18n="lbl_wic_address">Adresse</span><input type="text" id="wicAddress" class="form-input" data-i18n-ph="ph_wic_street" placeholder="Straße" style="min-width:200px"></label>
+      <label><span data-i18n="lbl_wic_city">City *</span><input type="text" id="wicCity" class="form-input" data-i18n-ph="ph_wic_city" placeholder="Stadt" style="min-width:160px"></label>
+      <label><span data-i18n="lbl_wic_loc_id">Location ID</span><input type="text" id="wicLocation" class="form-input" data-i18n-ph="ph_wic_loc_id" placeholder="z.B. DE~45131~Essen~…" style="min-width:240px"></label>
+      <label><span data-i18n="lbl_wic_address">Address</span><input type="text" id="wicAddress" class="form-input" data-i18n-ph="ph_wic_street" placeholder="Straße" style="min-width:200px"></label>
     </div>
     <div class="wic-fields" style="margin-top:16px">
-      <label><span data-i18n="lbl_mon">Mo</span><input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_tue">Di</span><input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_wed">Mi</span><input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_thu">Do</span><input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_fri">Fr</span><input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
-      <label><span data-i18n="lbl_sat">Sa</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
-      <label><span data-i18n="lbl_sun">So</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_mon">Mon</span><input type="text" id="wicMon" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_tue">Tue</span><input type="text" id="wicTue" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_wed">Wed</span><input type="text" id="wicWed" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_thu">Thu</span><input type="text" id="wicThu" class="form-input" placeholder="09:00 - 17:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_fri">Fri</span><input type="text" id="wicFri" class="form-input" placeholder="08:00 - 13:00" style="min-width:140px"></label>
+      <label><span data-i18n="lbl_sat">Sat</span><input type="text" id="wicSat" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
+      <label><span data-i18n="lbl_sun">Sun</span><input type="text" id="wicSun" class="form-input" placeholder="Geschlossen" style="min-width:110px"></label>
     </div>
     <div id="wicFormError" class="err-list" role="alert"></div>
     <div class="dialog-actions">
-      <button onclick="cancelWicForm()" data-i18n="btn_cancel">Abbrechen</button>
-      <button id="wicSaveBtn" onclick="saveWicCenter()" class="btn-primary" data-i18n="btn_save">Speichern</button>
+      <button onclick="cancelWicForm()" data-i18n="btn_cancel">Cancel</button>
+      <button id="wicSaveBtn" onclick="saveWicCenter()" class="btn-primary" data-i18n="btn_save">Save</button>
     </div>
   </dialog>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_wic_city">Stadt</th><th data-i18n="th_wic_location">Standort</th><th data-i18n="th_wic_address">Adresse</th>
-    <th data-i18n="th_mon_fri">Mo–Fr</th><th data-i18n="th_wic_actions">Aktionen</th>
+    <th data-i18n="th_wic_city">City</th><th data-i18n="th_wic_location">Location</th><th data-i18n="th_wic_address">Address</th>
+    <th data-i18n="th_mon_fri">Mon–Fri</th><th data-i18n="th_wic_actions">Actions</th>
   </tr></thead><tbody id="wicCentersBody"></tbody></table></div>
 </div>
 
 <!-- AUDIT TAB -->
 <div id="tab-audit" class="tab-content">
   <div class="toolbar">
-    <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Aktualisieren</button>
+    <button onclick="loadAuditLog()" data-i18n="btn_audit_refresh">↻ Refresh</button>
   </div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_time">Zeit</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Aktion</th><th data-i18n="th_performed_by">Durchgeführt von</th><th data-i18n="th_note">Notiz</th>
+    <th data-i18n="th_time">Time</th><th data-i18n="th_agent">Agent</th><th data-i18n="th_action">Action</th><th data-i18n="th_performed_by">Performed by</th><th data-i18n="th_note">Note</th>
   </tr></thead><tbody id="auditBody"></tbody></table></div>
 </div>
 
 <!-- WIC AGENTEN TAB -->
 <div id="tab-wicagents" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_search">Suche</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
-    <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Aktualisieren</button>
+    <label><span data-i18n="lbl_search">Search</span>: <input type="text" id="wicAgentsFilter" oninput="filterWicAgents(this.value)" data-i18n-ph="ph_city_agent" placeholder="Stadt oder Agent" style="width:220px"></label>
+    <button onclick="loadWicAgents()" class="btn-primary" data-i18n="btn_wicagents_refresh">↻ Refresh</button>
     <span id="wicAgentsInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;margin-left:8px"></span>
   </div>
   <div class="table-wrap"><table>
     <thead><tr>
-      <th data-i18n="th_wic_city">Stadt</th>
-      <th data-i18n="th_opening_days">Öffnungstage</th>
+      <th data-i18n="th_wic_city">City</th>
+      <th data-i18n="th_opening_days">Opening Days</th>
       <th style="color:rgb(var(--st-good-fg))">MAIN</th>
       <th style="color:rgb(var(--st-info-fg))">BACKUP</th>
       <th style="color:rgb(var(--st-learn-fg))">REGIONAL</th>
@@ -2223,19 +2758,19 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- WIC ATTENDANCE REPORT TAB -->
 <div id="tab-wicreport" class="tab-content">
   <div class="toolbar">
-    <button onclick="setWicRptToday();loadWicReport()" data-i18n="btn_today">Heute</button>
-    <button onclick="setWicRptWeek();loadWicReport()" data-i18n="btn_this_week">Diese Woche</button>
-    <label><span data-i18n="lbl_date_from">Von</span>: <input type="date" id="wicRptFrom"></label>
-    <label><span data-i18n="lbl_date_to">Bis</span>: <input type="date" id="wicRptTo"></label>
-    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
+    <button onclick="setWicRptToday();loadWicReport()" data-i18n="btn_today">Today</button>
+    <button onclick="setWicRptWeek();loadWicReport()" data-i18n="btn_this_week">This Week</button>
+    <label><span data-i18n="lbl_date_from">From</span>: <input type="date" id="wicRptFrom"></label>
+    <label><span data-i18n="lbl_date_to">To</span>: <input type="date" id="wicRptTo"></label>
+    <label><span data-i18n="lbl_wic_center">WIC Center</span>:
       <select id="wicRptCenter" style="min-width:180px">
-        <option value="" data-i18n="opt_all_wic">Alle WIC-Zentren</option>
+        <option value="" data-i18n="opt_all_wic">All WIC Centers</option>
       </select>
     </label>
-    <button onclick="loadWicReport()" data-i18n="btn_filter">Filtern</button>
-    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="btn_by_agent">Nach Agent</span></button>
-    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="btn_by_center">Nach Zentrum</span></button>
-    <button onclick="exportWicRptCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">CSV</span></button>
+    <button onclick="loadWicReport()" data-i18n="btn_filter">Filter</button>
+    <button id="wicRptBtnAgent" class="btn-toggle active" onclick="setWicRptView('agent')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M20 21v-2a4 4 0 0 0-4-4H8a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg><span data-i18n="btn_by_agent">By Agent</span></button>
+    <button id="wicRptBtnCenter" class="btn-toggle" onclick="setWicRptView('center')"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M3 21h18"/><path d="M5 21V7l8-4v18"/><path d="M19 21V11l-6-4"/></svg><span data-i18n="btn_by_center">By Center</span></button>
+    <button onclick="exportWicRptCSV()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_csv">Export CSV</span></button>
     <button onclick="exportWicRptXLSX()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><line x1="18" y1="20" x2="18" y2="10"/><line x1="12" y1="20" x2="12" y2="4"/><line x1="6" y1="20" x2="6" y2="14"/></svg><span data-i18n="btn_export_xlsx">XLSX</span></button>
   </div>
   <div id="wicRptInfo" style="color:rgb(var(--text-secondary));font-size:.78rem;padding:4px 0 8px 0"></div>
@@ -2248,21 +2783,21 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
 <!-- WIC COVERAGE TAB -->
 <div id="tab-wic" class="tab-content">
   <div class="toolbar">
-    <label><span data-i18n="lbl_wic_date">Datum</span>: <input type="date" id="wicDate"></label>
-    <label><span data-i18n="lbl_wic_center">WIC-Zentrum</span>:
+    <label><span data-i18n="lbl_wic_date">Date</span>: <input type="date" id="wicDate"></label>
+    <label><span data-i18n="lbl_wic_center">WIC Center</span>:
       <select id="wicSelect" style="min-width:200px">
-        <option value="" data-i18n="opt_select_wic">-- Auswählen --</option>
+        <option value="" data-i18n="opt_select_wic">-- Select --</option>
       </select>
     </label>
-    <button onclick="loadWicCoverage()" class="btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span data-i18n="btn_load">Laden</span></button>
-    <button onclick="exportWicXlsx()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_excel">Excel exportieren</span></button>
+    <button onclick="loadWicCoverage()" class="btn-primary"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg><span data-i18n="btn_load">Load</span></button>
+    <button onclick="exportWicXlsx()"><svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align:middle;margin-right:3px"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg><span data-i18n="btn_export_excel">Export Excel</span></button>
   </div>
   <div id="wicCoverageInfo" style="padding:8px 20px;font-size:.82rem;color:rgb(var(--text-secondary))"></div>
   <div class="table-wrap"><table><thead><tr>
-    <th data-i18n="th_full_name">Name</th><th data-i18n="th_tl">Team Leader</th>
-    <th data-i18n="th_checkin">Einchecken</th><th data-i18n="th_checkout">Abmelden</th>
-    <th data-i18n="th_wic_open">WIC Öffnung</th><th data-i18n="th_wic_close">WIC Schließung</th>
-    <th data-i18n="th_covered">Abgedeckt</th>
+    <th data-i18n="th_full_name">Full Name</th><th data-i18n="th_tl">Team Leader</th>
+    <th data-i18n="th_checkin">Check-in</th><th data-i18n="th_checkout">Check-out</th>
+    <th data-i18n="th_wic_open">WIC Open</th><th data-i18n="th_wic_close">WIC Close</th>
+    <th data-i18n="th_covered">Covered</th>
   </tr></thead><tbody id="wicCoverageBody"></tbody></table></div>
 </div>
 
@@ -2275,7 +2810,7 @@ body.light .wa-present small{color:rgba(255,255,255,.7)}
   <h2 id="confirmTitle"></h2>
   <p id="confirmMessage" class="dialog-description"></p>
   <form method="dialog" class="dialog-actions">
-    <button value="cancel" autofocus data-i18n="btn_cancel">Abbrechen</button>
+    <button value="cancel" autofocus data-i18n="btn_cancel">Cancel</button>
     <button id="confirmAccept" value="confirm" class="btn-primary"></button>
   </form>
 </dialog>
@@ -2305,13 +2840,14 @@ de:{
   lbl_light:'Hell',lbl_dark:'Dunkel',
   banner_emergency:'NOTFALL — zum Anzeigen klicken',
   banner_reconnect:'Verbindung getrennt — wird wiederhergestellt…',
-  credit_line:'Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterst\xFCtzung von Ion Ciuceanu.',
+  credit_line:'Entwickelt von Nebojsa Stojnic — mit der selbstlosen Unterst\xFCtzung von Ion Ciuceanu — gesponsert von Sankar.',
   cnt_on_lbl:'Im Dienst',cnt_sick_lbl:'Krank',cnt_off_lbl:'Abwesend',
   cnt_emerg_lbl:'Notfall',cnt_notchecked_lbl:'Nicht eingecheckt',cnt_pause_lbl:'Pause',
   tab_live:'Anwesenheit',tab_summary:'Schicht\xFCbersicht',
   tab_import:'Import / Admin',tab_audit:'Audit-Protokoll',
   tab_wic:'WIC-Abdeckung',tab_wicagents:'WIC-Agenten',
   lbl_tl_filter:'TL Filter',opt_all_teams:'Alle Teams',
+  lbl_group_filter:'Gruppe',th_group:'Gruppe',grp_all:'Alle',grp_voice:'Voice',grp_unassigned:'Nicht zugeordnet',
   lbl_status:'Status',opt_all:'Alle',
   opt_not_checked:'Nicht eingecheckt',opt_active:'Aktiv',opt_sick:'Krank',
   opt_off:'Abwesend',opt_emergency:'Notfall',opt_auto_logout:'Auto-Abmeldung',opt_pause:'Pause',
@@ -2423,13 +2959,14 @@ en:{
   lbl_light:'Light',lbl_dark:'Dark',
   banner_emergency:'EMERGENCY — click to view',
   banner_reconnect:'Connection lost — reconnecting…',
-  credit_line:'Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu.',
+  credit_line:'Developed by Nebojsa Stojnic — with the selfless support of Ion Ciuceanu — sponsored by Sankar.',
   cnt_on_lbl:'On Shift',cnt_sick_lbl:'Sick',cnt_off_lbl:'Off',
   cnt_emerg_lbl:'Emergency',cnt_notchecked_lbl:'Not checked in',cnt_pause_lbl:'Pause',
   tab_live:'Live',tab_summary:'Shift Summary',
   tab_import:'Import / Admin',tab_audit:'Audit Log',
   tab_wic:'WIC Coverage',tab_wicagents:'WIC Agents',
   lbl_tl_filter:'TL Filter',opt_all_teams:'All Teams',
+  lbl_group_filter:'Group',th_group:'Group',grp_all:'All',grp_voice:'Voice',grp_unassigned:'Unassigned',
   lbl_status:'Status',opt_all:'All',
   opt_not_checked:'Not Checked In',opt_active:'Active',opt_sick:'Sick',
   opt_off:'Off',opt_emergency:'Emergency',opt_auto_logout:'Auto Logout',opt_pause:'Pause',
@@ -2630,7 +3167,7 @@ function setLang(lang){
 }
 
 let muted=false, liveMode=true, ws, audioCtx;
-let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='';
+let allAgents=[], currentTLFilter='', currentStatusFilter='', currentAgentFilter='', currentGroupFilter='';
 let SESSION_TOKEN = '';
 let HEADERS = {'Content-Type':'application/json','X-API-Key':''};
 function showError(msg){
@@ -2695,9 +3232,29 @@ function filterByStatus(s){
   renderLive(allAgents);
 }
 
-function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);}
+function applyTLFilter(v){currentTLFilter=v;renderLive(allAgents);updateCounters(allAgents);}
 function applyStatusFilter(v){currentStatusFilter=v;renderLive(allAgents);}
 function applyAgentFilter(v){currentAgentFilter=v;renderLive(allAgents);}
+function setGroupFilter(v){
+  currentGroupFilter=v;
+  document.querySelectorAll('#groupTabs .group-tab').forEach(b=>{
+    b.classList.toggle('active',b.dataset.group===v);
+  });
+  renderLive(allAgents);
+  updateCounters(allAgents);
+}
+function groupScoped(agents){
+  let scoped=agents;
+  if(currentGroupFilter==='UNASSIGNED')scoped=scoped.filter(a=>!a.agent_group);
+  else if(currentGroupFilter)scoped=scoped.filter(a=>a.agent_group===currentGroupFilter);
+  if(currentTLFilter)scoped=scoped.filter(a=>a.team_leader===currentTLFilter);
+  return scoped;
+}
+function groupLabel(g){
+  if(!g)return t('grp_unassigned')||'Unassigned';
+  if(g==='VOICE')return t('grp_voice')||'Voice';
+  return g;
+}
 function setThemeMode(mode){
   const isLight=mode==='light';
   document.body.classList.toggle('light',isLight);
@@ -2710,15 +3267,14 @@ function setThemeMode(mode){
 
 function renderLive(agents){
   allAgents=agents;
-  let filtered=agents;
-  if(currentTLFilter)filtered=filtered.filter(a=>a.team_leader===currentTLFilter);
+  let filtered=groupScoped(agents);
   if(currentStatusFilter)filtered=filtered.filter(a=>a.attendance_status===currentStatusFilter);
   if(currentAgentFilter)filtered=filtered.filter(a=>(a.full_name||'').toLowerCase().includes(currentAgentFilter.toLowerCase()));
 
   const body=document.getElementById('liveBody');
   body.innerHTML='';
   const hasEmerg=agents.some(a=>a.attendance_status==='EMERGENCY'&&!a.emergency_acked);
-  document.querySelectorAll('.counter').forEach(button=>{
+  document.querySelectorAll('.counter:not(.group-tab)').forEach(button=>{
     const selected=button.dataset.status===currentStatusFilter;
     button.classList.toggle('active',selected);
     button.setAttribute('aria-pressed',String(selected));
@@ -2760,6 +3316,7 @@ function renderLive(agents){
     tr.innerHTML=
       '<td><b>'+a.full_name+'</b></td>'+
       '<td><span class="tl-badge">'+a.team_leader+'</span></td>'+
+      '<td>'+groupLabel(a.agent_group)+'</td>'+
       '<td><span class="pill '+(a.attendance_status||'')+'">'+t(attStatusKey(a.attendance_status||'NOT_CHECKED_IN'))+'</span>'+((['ACTIVE','PAUSE'].includes(a.attendance_status))?locBadge:'')+'</td>'+
       '<td>'+checkin+'</td>'+
       '<td>'+onShift+'</td>'+
@@ -2769,21 +3326,46 @@ function renderLive(agents){
     body.appendChild(tr);
   });
 
-  if(!filtered.length)body.innerHTML='<tr><td colspan="8">'+t('no_data')+'</td></tr>';
+  if(!filtered.length)body.innerHTML='<tr><td colspan="9">'+t('no_data')+'</td></tr>';
   document.getElementById('emerg-banner').style.display=hasEmerg?'block':'none';
   if(hasEmerg)playAlert();
   document.getElementById('last-update').textContent=t('last_updated')+new Date().toLocaleTimeString(locale());
 }
 
+function groupCounts(agents){
+  // Size of each group tab. The Team-Leader filter applies (so the numbers agree with
+  // the table), the group tab itself and the status/name filters do not -- every tab
+  // always reports its own group.
+  let scoped=agents||[];
+  if(currentTLFilter)scoped=scoped.filter(a=>a.team_leader===currentTLFilter);
+  const c={TOTAL:scoped.length};
+  scoped.forEach(a=>{const g=a.agent_group||'UNASSIGNED';c[g]=(c[g]||0)+1;});
+  return c;
+}
+function renderGroupCounts(agents){
+  const gc=groupCounts(agents||allAgents);
+  document.querySelectorAll('#groupTabs .group-count').forEach(el=>{
+    const g=el.dataset.countGroup||'';
+    el.textContent=(g==='')?gc.TOTAL:(gc[g]||0);
+  });
+  document.querySelectorAll('option[data-group-opt]').forEach(o=>{
+    const g=o.dataset.groupOpt||'';
+    const n=(g==='')?gc.TOTAL:(gc[g]||0);
+    const base=o.dataset.i18n?t(o.dataset.i18n):(o.dataset.glabel||o.textContent);
+    o.textContent=base+' ('+n+')';
+  });
+}
 function updateCounters(agents){
+  const scoped=groupScoped(agents);
   const cnt={};
-  agents.forEach(a=>{cnt[a.attendance_status]=(cnt[a.attendance_status]||0)+1;});
+  scoped.forEach(a=>{cnt[a.attendance_status]=(cnt[a.attendance_status]||0)+1;});
   document.getElementById('cnt-on').textContent=cnt['ACTIVE']||0;
   document.getElementById('cnt-sick').textContent=cnt['SICK']||0;
   document.getElementById('cnt-off').textContent=cnt['DONE']||0;
   document.getElementById('cnt-emerg').textContent=cnt['EMERGENCY']||0;
   document.getElementById('cnt-notchecked').textContent=cnt['NOT_CHECKED_IN']||0;
   document.getElementById('cnt-pause').textContent=cnt['PAUSE']||0;
+  renderGroupCounts(agents);
 }
 
 async function ensureToken(){
@@ -2868,7 +3450,7 @@ async function ackEmergency(statusLogId){
 function renderSummary(rows){
   const body=document.getElementById('summaryBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="8" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
@@ -2894,6 +3476,7 @@ function renderSummary(rows){
       '<td>'+dateStr+'</td>'+
       '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
       '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+groupLabel(r.agent_group)+'</td>'+
       '<td>'+login+'</td>'+
       '<td>'+logout+'</td>'+
       '<td>'+dur+'</td>'+
@@ -2916,10 +3499,12 @@ async function loadSummary(){
   const from=document.getElementById('summaryFrom').value;
   const to=document.getElementById('summaryTo').value;
   const tl=document.getElementById('summaryTLFilter').value;
+  const grp=document.getElementById('summaryGroupFilter').value;
   let q='';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   const r=await fetch('/api/summary?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
   renderSummary(await r.json());
 }
@@ -2933,14 +3518,38 @@ async function loadAgentList(){
   const r=await fetch(url,{headers:{'X-API-Key':SESSION_TOKEN}});
   const agents=await r.json();
   const body=document.getElementById('agentListBody');body.innerHTML='';
-  if(!agents.length)emptyTable(body,6);
+  if(!agents.length)emptyTable(body,7);
   agents.forEach(a=>{
     const tr=document.createElement('tr');
-    tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+a.employee_id+'</td>'+
-      '<td>'+a.windows_username+'</td><td>'+a.location+'</td>'+
+    // These two columns are stripped for unauthenticated callers once
+    // anon_identifiers is enforced; they return in full under a supervisor
+    // session. Render a dash rather than the literal "undefined".
+    const _f=v=>(v===undefined||v===null||v==='')?'—':v;
+    const _groups=['WIC','VOICE','VWIC','BO'];
+    const _groupSel=document.createElement('select');
+    _groupSel.className='form-input';_groupSel.style.cssText='padding:2px 4px;font-size:.85rem';
+    _groupSel.add(new Option(t('grp_unassigned')||'Unassigned',''));
+    _groups.forEach(g=>_groupSel.add(new Option(g,g)));
+    _groupSel.value=a.agent_group||'';
+    _groupSel.onchange=()=>updateAgentGroup(a.id,_groupSel.value,_groupSel);
+    tr.innerHTML='<td>'+a.full_name+'</td><td>'+a.team_leader+'</td><td>'+_f(a.employee_id)+'</td>'+
+      '<td>'+_f(a.windows_username)+'</td><td>'+a.location+'</td>'+
+      '<td></td>'+
       '<td>'+(a.active?'<span style="color:rgb(var(--st-good-fg))">'+t('agent_active')+'</span>':'<span style="color:rgb(var(--text-secondary))">'+t('agent_inactive')+'</span>')+'</td>';
+    tr.children[5].appendChild(_groupSel);
     body.appendChild(tr);
   });
+}
+
+async function updateAgentGroup(agentId,value,selectEl){
+  selectEl.disabled=true;
+  try{
+    const r=await fetch('/api/agents/'+agentId+'/group',{method:'PATCH',
+      headers:{'Content-Type':'application/json','X-API-Key':SESSION_TOKEN},
+      body:JSON.stringify({agent_group:value||null})});
+    if(!r.ok)throw new Error('save failed');
+  }catch(e){showError(t('err_generic')+'group');console.error(e);}
+  finally{selectEl.disabled=false;}
 }
 
 async function importAgents(event){
@@ -2995,6 +3604,7 @@ async function loadAuditLog(){
 
 function exportAttendanceCSV(){
   let q=currentTLFilter?'tl='+encodeURIComponent(currentTLFilter):'';
+  if(currentGroupFilter){if(q)q+='&';q+='group='+encodeURIComponent(currentGroupFilter);}
   if(q)q+='&';
   window.open('/api/export/attendance/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
@@ -3002,10 +3612,12 @@ function exportSummaryCSV(){
   const from=document.getElementById('summaryFrom').value;
   const to=document.getElementById('summaryTo').value;
   const tl=document.getElementById('summaryTLFilter').value;
+  const grp=document.getElementById('summaryGroupFilter').value;
   let q='lang='+LANG+'&';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   window.open('/api/export/summary/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 function exportAgentsCSV(){
@@ -3029,7 +3641,7 @@ function setWorkedThisWeek(){
 function renderWorkedReport(rows){
   const body=document.getElementById('workedBody');body.innerHTML='';
   if(!rows||!rows.length){
-    body.innerHTML='<tr><td colspan="6" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
+    body.innerHTML='<tr><td colspan="7" style="text-align:center;color:rgb(var(--text-secondary));padding:20px">'+t('no_data')+'</td></tr>';
     return;
   }
   rows.forEach(r=>{
@@ -3037,6 +3649,7 @@ function renderWorkedReport(rows){
     tr.innerHTML=
       '<td><b>'+(r.full_name||r.agent_username)+'</b></td>'+
       '<td><span class="tl-badge">'+(r.team_leader||'')+'</span></td>'+
+      '<td>'+groupLabel(r.agent_group)+'</td>'+
       '<td>'+r.days_worked+'</td>'+
       '<td>'+(r.total_hours!=null?r.total_hours.toFixed(2):'--')+'</td>'+
       '<td>'+(r.avg_hours_day!=null?r.avg_hours_day.toFixed(2):'--')+'</td>'+
@@ -3048,10 +3661,12 @@ async function loadWorkedReport(){
   const from=document.getElementById('workedFrom').value;
   const to=document.getElementById('workedTo').value;
   const tl=document.getElementById('workedTLFilter').value;
+  const grp=document.getElementById('workedGroupFilter').value;
   let q='';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   const r=await fetch('/api/worked-report?'+q,{headers:{'X-API-Key':SESSION_TOKEN}});
   renderWorkedReport(await r.json());
 }
@@ -3059,10 +3674,12 @@ function exportWorkedCSV(){
   const from=document.getElementById('workedFrom').value;
   const to=document.getElementById('workedTo').value;
   const tl=document.getElementById('workedTLFilter').value;
+  const grp=document.getElementById('workedGroupFilter').value;
   let q='lang='+LANG+'&';
   if(from)q+='date_from='+from+'&';
   if(to)q+='date_to='+to+'&';
   if(tl)q+='tl='+encodeURIComponent(tl)+'&';
+  if(grp)q+='group='+encodeURIComponent(grp)+'&';
   window.open('/api/worked-report/csv?'+q+'token='+encodeURIComponent(SESSION_TOKEN),'_blank');
 }
 
@@ -3580,6 +4197,7 @@ function applyI18n(){
   updateSidebar();updatePageHeading();
   // re-render dynamic content
   renderLive(allAgents);
+  renderGroupCounts(allAgents);
   if(currentTab==='summary')loadSummary();
   if(currentTab==='import'){loadAgentList();renderWicCenters();}
   if(currentTab==='audit')loadAuditLog();
