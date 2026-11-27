@@ -67,12 +67,21 @@ python main_kiosk.py
 
 ### 4. Deploy
 
-The `deploy/` folder contains a PowerShell deployment script for pushing the kiosk to workstations:
+Transfer `install_kiosk.bat` and the `Files\` subdirectory to `C:\Users\<KID>\Downloads\KIOSK\` on the agent laptop (TeamViewer File Transfer). Open an elevated CMD (right-click Command Prompt → "Als Administrator ausführen") and run:
 
-```powershell
-Set-ExecutionPolicy -Scope Process Bypass
-.\deploy\Deploy-Application.ps1
+```cmd
+"C:\Users\<KID>\Downloads\KIOSK\install_kiosk.bat"
 ```
+
+Replace `<KID>` with the agent's Windows login. The script runs 6 steps unattended and exits automatically on success. After the installer completes, run the mandatory ACL grant as admin:
+
+```cmd
+icacls "C:\ShiftKiosk" /grant "*S-1-5-32-545:(OI)(CI)RX" /T
+```
+
+See `DEPLOY_AGENT_LAPTOPS.md` for the full procedure (including prior-install cleanup, ACL verification, and the logoff/logon final test).
+
+**Alternative:** `Deploy-Application.ps1` performs 7 steps and self-elevates from PowerShell. It has not completed successfully on a corporate E.ON laptop.
 
 ---
 
@@ -201,4 +210,4 @@ The server is intended for internal network / dev-tunnel use. Do not expose it p
 | Kiosk queues all events, never sends | Tunnel down or URL changed | Check `ShiftKioskTunnel` task; verify `[Server] url` in `kiosk/config.ini` |
 | Agent not appearing on dashboard | `windows_username` in `agents` table does not match Windows login | `UPDATE agents SET windows_username=? WHERE id=?` |
 | Kiosk shows wrong language or `[key]` placeholders | `[settings]` section absent from `config.ini` after re-deploy | Ensure `config.ini` contains `[settings]` with `language = auto` |
-| Kiosk not starting at logon on agent machine | `\ShiftKiosk` task not registered or Python path wrong | Run `deploy\install_kiosk.bat` as Administrator on the agent machine |
+| Kiosk not starting at logon on agent machine | `ShiftKiosk` task not registered, Python path wrong, or ACL grant missing | Transfer `install_kiosk.bat` + `Files\` and run as admin (see §4 above); then run the mandatory icacls grant |

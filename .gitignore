@@ -9,3 +9,8 @@ server_config.ini
 *_b_*.py
 *.backup_*.py
 *_backup_*.md
+
+vendor/
+*.bak
+*.bak-*
+*.orig

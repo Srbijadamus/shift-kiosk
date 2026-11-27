@@ -17,14 +17,43 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+# Early breadcrumb + stdout/stderr redirect — stdlib only.
+# Must precede every third-party import so an ImportError leaves evidence in the log.
+_LOG_FILE_EARLY = Path(__file__).resolve().parent / "kiosk.log"
+try:
+    _LOG_FILE_EARLY.parent.mkdir(parents=True, exist_ok=True)
+    with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
+        _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") + " [BOOT] main_kiosk.py loading\n")
+except Exception:
+    pass
+if sys.stdout is None:
+    try:
+        sys.stdout = open(_LOG_FILE_EARLY, "a", encoding="utf-8", buffering=1)
+    except Exception:
+        sys.stdout = open(os.devnull, "w")
+if sys.stderr is None:
+    sys.stderr = sys.stdout
+
+# Vendor directory populated by the installer — machine-wide, readable by all users.
+# Resolved relative to this file so it works on any machine without hardcoded paths.
+# Must be inserted before any third-party import.
+_VENDOR_DIR = Path(__file__).resolve().parent.parent / "vendor"
+if _VENDOR_DIR.exists():
+    sys.path.insert(0, str(_VENDOR_DIR))
+else:
+    try:
+        with open(_LOG_FILE_EARLY, "a", encoding="utf-8") as _f:
+            _f.write(datetime.now().strftime("%Y-%m-%d %H:%M:%S") +
+                     f" [BOOT] WARNING: vendor dir missing at {_VENDOR_DIR}\n")
+    except Exception:
+        pass
+
 import tkinter as tk
 from tkinter import messagebox, simpledialog, font as tkfont
 
-try:
-    import requests
-except ImportError:
-    subprocess.call([sys.executable, "-m", "pip", "install", "requests", "--quiet"])
-    import requests
+import requests
+import urllib3
+urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
 
 BASE_DIR    = Path(__file__).resolve().parent
 CONFIG_FILE = BASE_DIR / "config.ini"
@@ -231,15 +260,29 @@ _CONFIRM_MAP = {
 def log(msg):
     ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     line = f"{ts} {msg}"
-    try:
-        print(line)
-    except UnicodeEncodeError:
-        print(line.encode("ascii", "replace").decode("ascii"))
+    if sys.stdout is not None:
+        try:
+            print(line)
+        except UnicodeEncodeError:
+            print(line.encode("ascii", "replace").decode("ascii"))
     try:
         with open(LOG_FILE, "a", encoding="utf-8") as f:
             f.write(line + "\n")
     except Exception:
         pass
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    import traceback
+    log("UNHANDLED EXCEPTION: " + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip())
+
+
+sys.excepthook = _excepthook
+
+
+def _tk_report_error(exc_type, exc_value, exc_tb):
+    import traceback
+    log("TK CALLBACK ERROR: " + "".join(traceback.format_exception(exc_type, exc_value, exc_tb)).rstrip())
 
 cfg = configparser.ConfigParser()
 cfg.read(CONFIG_FILE, encoding="utf-8")
@@ -682,6 +725,7 @@ def _install_key_hook():
             return ctypes.windll.user32.CallNextHookEx(_hook_handle, nCode, wParam, lParam)
         _hook_proc_ref = HOOKPROC(_hook)
         _hook_handle = ctypes.windll.user32.SetWindowsHookExW(WH_KEYBOARD_LL, _hook_proc_ref, None, 0)
+        log("[hook] Key hook installed — Win/Alt+F4/Alt+Tab blocked (Phase1 active)")
         msg = ctypes.wintypes.MSG()
         while ctypes.windll.user32.GetMessageW(ctypes.byref(msg), None, 0, 0):
             ctypes.windll.user32.TranslateMessage(ctypes.byref(msg))
@@ -702,6 +746,7 @@ def logoff_windows():
 def _unhook():
     global _blocking_keys
     _blocking_keys = False
+    log("[hook] Key hook released — Win key restored")
     try:
         if _hook_handle:
             ctypes.windll.user32.UnhookWindowsHookEx(_hook_handle)
@@ -731,6 +776,9 @@ class Phase1Kiosk:
     def __init__(self, on_shift_callback):
         self.root = tk.Tk()
         self.on_shift_callback = on_shift_callback
+        self._clock_after    = None
+        self._feedback_after = None
+        self._action_after   = None
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -751,6 +799,7 @@ class Phase1Kiosk:
         r.attributes("-fullscreen", True); r.attributes("-topmost", True)
         r.overrideredirect(True); r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.focus_force()
+        r.report_callback_exception = _tk_report_error
 
     def _build_ui(self):
         r = self.root
@@ -805,12 +854,15 @@ class Phase1Kiosk:
 
     def _start_clock(self):
         def tick():
+            if not self.root.winfo_exists():
+                self._clock_after = None
+                return
             now = datetime.now()
             self.clock_lbl.config(text=now.strftime("%H:%M:%S"))
             self.date_lbl.config(text=now.strftime("%A, %d. %B %Y"))
             n = len(queue_load())
             self.queue_lbl.config(text=t("queue_pending").format(n=n) if n else "")
-            self.root.after(1000, tick)
+            self._clock_after = self.root.after(1000, tick)
         tick()
 
     def _on_button(self, status):
@@ -830,15 +882,25 @@ class Phase1Kiosk:
         ok = send_status(status, note, work_location, wic_center_id)
         self._show_feedback(t("feedback_ok") if ok else t("feedback_offline"),
                             tok("st-good-solid") if ok else tok("st-warn-solid"))
-        self.root.after(2000, lambda: self._post_action(status))
+        if self._action_after:
+            self.root.after_cancel(self._action_after)
+        self._action_after = self.root.after(2000, lambda: self._post_action(status))
 
     def _show_feedback(self, msg, color):
         self.feedback_lbl.config(text=msg, fg=color)
-        self.root.after(3000, lambda: self.feedback_lbl.config(text=""))
+        if self._feedback_after:
+            self.root.after_cancel(self._feedback_after)
+        def _clear():
+            self._feedback_after = None
+            if self.root.winfo_exists():
+                self.feedback_lbl.config(text="")
+        self._feedback_after = self.root.after(3000, _clear)
 
     def _post_action(self, status):
         if status == "ON_SHIFT":
             log("Phase1 ON_SHIFT: closing fullscreen")
+            _unhook()
+            self._cancel_all_afters()
             try: self.root.destroy()
             except Exception: pass
             self.on_shift_callback()
@@ -864,6 +926,14 @@ class Phase1Kiosk:
         send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
+    def _cancel_all_afters(self):
+        for attr in ("_clock_after", "_feedback_after", "_action_after"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try: self.root.after_cancel(after_id)
+                except Exception: pass
+            setattr(self, attr, None)
+
     def _bind_exit(self):
         self.root.bind("<Control-Shift-Alt-a>", lambda e: self._supervisor_exit())
         self.root.bind("<Control-Shift-Alt-A>", lambda e: self._supervisor_exit())
@@ -873,6 +943,7 @@ class Phase1Kiosk:
 
     def _exit(self):
         _unhook()
+        self._cancel_all_afters()
         try: self.root.destroy()
         except Exception: pass
         sys.exit(0)
@@ -890,6 +961,9 @@ class Phase2Widget:
         self._drag_moved = False
         self._paused = False
         self.pause_btn = None
+        self._clock_after        = None
+        self._keep_on_top_after  = None
+        self._action_after       = None
         self._setup_window()
         self._build_ui()
         self._bind_exit()
@@ -904,9 +978,14 @@ class Phase2Widget:
         r.protocol("WM_DELETE_WINDOW", lambda: None)
         r.geometry(f"{W}x{H}+{(sw-W)//2}+{sh-H-40}")
         r.resizable(False, False)
+        r.report_callback_exception = _tk_report_error
         def keep_on_top():
-            try: r.attributes("-topmost", True); r.lift(); r.after(3000, keep_on_top)
-            except Exception: pass
+            try:
+                r.attributes("-topmost", True)
+                r.lift()
+                self._keep_on_top_after = r.after(3000, keep_on_top)
+            except Exception:
+                self._keep_on_top_after = None
         keep_on_top()
         self.warn_win = None
 
@@ -985,16 +1064,22 @@ class Phase2Widget:
         self.buttons_visible = not self.buttons_visible
 
     def update_clock(self):
+        if not self.root.winfo_exists():
+            self._clock_after = None
+            return
         try:
             now = datetime.now()
             self.clock_time_lbl.config(text=now.strftime("%H:%M:%S"))
             self.clock_date_lbl.config(text=now.strftime("%d.%m.%Y"))
-            self.root.after(1000, self.update_clock)
+            self._clock_after = self.root.after(1000, self.update_clock)
         except Exception:
-            pass
+            self._clock_after = None
 
     def _start_auto_timer(self):
-        _start_auto_timer(lambda: self.root.after(0, self.trigger_auto_logout))
+        def _trigger():
+            if self.root.winfo_exists():
+                self.root.after(0, self.trigger_auto_logout)
+        _start_auto_timer(_trigger)
 
     def _on_button(self, status):
         if status == "PAUSE":
@@ -1026,7 +1111,9 @@ class Phase2Widget:
         _cancel_auto_timer()
         ok = send_status(status, note)
         log(f"Phase2 status sent: {status} online={ok}")
-        self.root.after(1500, lambda: self._post_action(status))
+        if self._action_after:
+            self.root.after_cancel(self._action_after)
+        self._action_after = self.root.after(1500, lambda: self._post_action(status))
 
     def _post_action(self, status):
         if status == "OFF":
@@ -1058,6 +1145,14 @@ class Phase2Widget:
         send_status("AUTO_LOGOUT", "Auto-logout: agent did not sign out")
         self._exit(); time.sleep(0.5); lock_workstation()
 
+    def _cancel_all_afters(self):
+        for attr in ("_clock_after", "_keep_on_top_after", "_action_after"):
+            after_id = getattr(self, attr, None)
+            if after_id:
+                try: self.root.after_cancel(after_id)
+                except Exception: pass
+            setattr(self, attr, None)
+
     def _bind_exit(self):
         self.root.bind("<Control-Shift-Alt-a>", lambda e: self._supervisor_exit())
         self.root.bind("<Control-Shift-Alt-A>", lambda e: self._supervisor_exit())
@@ -1067,6 +1162,7 @@ class Phase2Widget:
 
     def _exit(self):
         _unhook()
+        self._cancel_all_afters()
         try: self.root.destroy()
         except Exception: pass
         sys.exit(0)

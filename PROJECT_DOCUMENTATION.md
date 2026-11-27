@@ -94,7 +94,7 @@ ShiftKiosk je dvodelni sistem za evidenciju prisustva na smeni za tim **Infosys 
 | `deploy/SupportFiles/install_requirements.bat` | mali | Batch skripta za pip install requests |
 | `deploy/install_kiosk.bat` | mali | **Novi agent installer** — admin bat za MWP uređaje; registruje samo `\ShiftKiosk` task (ne server/tunel taskove) |
 | `fix_bash_aslr.ps1` | mali | ASLR exclusion skripta — popravlja Cygwin fork problem (`0xC0000142`) na mašinama sa Mandatory ASLR (Intune/GPO) |
-| `deploy/Files/main_kiosk.py` | kopija | Kiosk za deploy (Deploy-Application.ps1) |
+| `deploy/Files/main_kiosk.py` | kopija | Kiosk za deploy (install_kiosk.bat) |
 | `deploy/Files/config.ini` | kopija | Config za deploy |
 | `deploy/Files/python-3.12.10-amd64.exe` | ~25 MB | Python installer (stariji deploy) |
 | `README.md` | srednji | Opšti opis projekta |
@@ -699,7 +699,7 @@ UPSERT-uje 68 agenata (match po `full_name`) i 43 WIC centra (match po `city+loc
 | Agent ne pojavljuje se na dashboardu | `windows_username` u `agents` tabeli ne odgovara Windows loginu agenta | UPDATE agents SET windows_username=? WHERE id=? |
 | `SyntaxError: Invalid or unexpected token` na `/dashboard` | Python `\n` u JS string unutar triple-quoted stringa | Popravljeno 2026-06-17: `\\n` u `confirm()` pozivima |
 | Server ne starta / crash | Greška pri čitanju `server_config.ini` (nema fajla ili pogrešan key) | Proveri `C:\ShiftKiosk\server\server_config.ini` |
-| Kiosk se ne pokreće pri logovanju | Task `ShiftKiosk` nije registrovan / Python nije na pravoj putanji | Pokreni `deploy\install_kiosk.bat` (ili `install.ps1`) ponovo kao admin |
+| Kiosk se ne pokreće pri logovanju | Task `ShiftKiosk` nije registrovan, Python nije na pravoj putanji, ili ACL grant nije primijenjen | Pokreni `deploy\install_kiosk.bat` ponovo (vidi §12.4), zatim izvrši obavezni icacls grant |
 | `dofork: child died unexpectedly, exit code 0xC0000142` pri pokretanju bash/git | Mandatory ASLR (`ForceRelocateImages`) iz Intune/GPO politike blokira Cygwin `fork()` | Pokrenuti `C:\ShiftKiosk\fix_bash_aslr.ps1` kao Administrator. Može se ponoviti nakon Intune sinhronizacije — pokrenuti skriptu ponovo. |
 | Notifikacije se ne šalju | `teams_enabled = False` u config | Postavi `teams_enabled = True` i `teams_webhook_url` |
 | `charset_normalizer` offline install pada | cp312-win32 wheel ne radi sa 64-bit Pythonom | Koristi online install (install.ps1 ima fallback) |
@@ -826,7 +826,7 @@ Confirm both at once:
 
 ### 12.3 Package transfer — hard rules
 
-- Transfer target must be `C:\Users\<KID>\Downloads` or `C:\Temp`. **Never a OneDrive Desktop folder.** Observed repeatedly: the file "transfers" successfully but the destination keeps old bytes, or a synced copy is restored later. OneDrive files carry ReparsePoint attributes; a stale copy is indistinguishable from a fresh one by name and timestamp alone.
+- Transfer target must be `C:\Users\<KID>\Downloads\KIOSK`. **Never a OneDrive Desktop folder, never `C:\ShiftKiosk_Deploy`.** Observed repeatedly: the file "transfers" successfully but the destination keeps old bytes, or a synced copy is restored later. OneDrive files carry ReparsePoint attributes; a stale copy is indistinguishable from a fresh one by name and timestamp alone.
 - **Verify byte size after every transfer**, never just existence.
   `theme.py` must be **1281 B**. 968 B is the old version that reads `C:\GSDDashboard\Frontend\src\styles\tokens.css` at runtime and raises `FileNotFoundError` on any machine without GSDDashboard.
 - Delete every `*_backup_*` file from the package before running anything. Clicking the wrong `.ps1` happened and silently installed with stale LAPSADMIN paths, logging `S2:FAIL` with an empty kiosk folder.
@@ -834,15 +834,22 @@ Confirm both at once:
 
 ### 12.4 Running the installer
 
-Must be an **elevated PowerShell** with the policy line first:
-```powershell
-Set-ExecutionPolicy Bypass -Scope Process -Force
-& "<pkg>\Deploy-Application.ps1"
+Transfer `install_kiosk.bat` and the `Files\` subdirectory to `C:\Users\<KID>\Downloads\KIOSK\` (TeamViewer File Transfer). Open an elevated CMD (right-click Command Prompt → "Als Administrator ausführen") and run:
+```cmd
+"C:\Users\<KID>\Downloads\KIOSK\install_kiosk.bat"
 ```
 
-Do **not** use double-click or right-click → Run with PowerShell. Execution policy blocks the file before the script's own `Set-ExecutionPolicy` line can run. The self-elevation block opens a new window that the policy rejects, and the window closes with no message — it looks exactly like a crash.
+All 6 steps must report OK. Step [1/6] must show `C:\Program Files\Python312\python.exe` — if it shows a path under `C:\Users\`, stop: Python is installed per-user and the scheduled task cannot reach it. Follow the launcher cleanup procedure in `DEPLOY_AGENT_LAPTOPS.md` B2 Step 2 before continuing.
 
-All 7 steps must report OK. Log: `C:\ShiftKiosk\deploy_log.txt` (format: `timestamp | COMPUTERNAME | USERNAME | python path | S1..S7 | overall`). The `USERNAME` field shows which account actually elevated — use it to confirm.
+After the installer completes, run the **mandatory ACL grant** in the same elevated CMD:
+```cmd
+icacls "C:\ShiftKiosk" /grant "*S-1-5-32-545:(OI)(CI)RX" /T
+```
+Use the SID form — `"BUILTIN\Users"` fails silently on German Windows (group is `Benutzer`). Without this step the agent gets `PermissionError: [Errno 13] Permission denied: 'C:\ShiftKiosk\vendor\requests\__init__.py'` at logon.
+
+Log: `C:\ShiftKiosk\deploy_log.txt` (format: `date time | COMPUTERNAME | USERNAME | pythonw path | install_kiosk.bat | SUCCESS`).
+
+**Alternative:** `Deploy-Application.ps1` performs 7 steps and self-elevates from PowerShell. It has not completed successfully on a corporate E.ON laptop.
 
 ### 12.5 First start
 
@@ -850,9 +857,18 @@ Task trigger is AtLogon with PT1M delay, principal `BUILTIN\Users` (S-1-5-32-545
 
 Correct action: agent signs out and signs back in. A restart is not required and does not help — after a restart the machine sits at the lock screen and the kiosk still waits for sign-in.
 
-Do **not** start the kiosk manually from an elevated admin console for testing; run it in the agent's own session, otherwise the identity context differs from normal operation.
+`schtasks /Run /TN "ShiftKiosk"` returns `"Zugriff verweigert"` (Access denied) when invoked by the non-admin agent. This is expected and does not indicate a broken install — the task fires correctly at logon.
+
+To test before the logon cycle, run directly from an elevated CMD:
+```cmd
+"C:\Program Files\Python312\pythonw.exe" "C:\ShiftKiosk\kiosk\main_kiosk.py"
+```
 
 `pythonw.exe` writes nothing on failure. For diagnostics use `python.exe` with a console — that is how the `tokens.css` dependency was found.
+
+**"Dieser Computer ist nicht im System registriert"** — not an install error. The kiosk reached the server; the Windows account is not in the `agents` table. Add it via the dashboard Import/Admin tab.
+
+**"Letztes Ergebnis: 1" in Task Scheduler** — may be from a run predating the current install. Check "Letzte Laufzeit" against the install time before treating it as a current failure.
 
 ### 12.6 Acceptance test
 
